@@ -509,6 +509,14 @@ impl AlignedBuf {
         Self::new(len)
     }
 
+    /// Deprecated safe forwarding wrapper for [`Self::ensure_len`]; prefer [`Scratch`] for
+    /// reusable codec workspaces.
+    #[deprecated(note = "Use Scratch instead")]
+    #[inline]
+    pub fn ensure_scratch(&mut self, min_len: usize) -> Result<(), Error> {
+        self.ensure_len(min_len)
+    }
+
     /// Ensure `self.len() >= min_len`, preserving existing `0..self.len` prefix bytes and
     /// zero-initializing any newly exposed bytes in `self.len..min_len`.
     pub fn ensure_len(&mut self, min_len: usize) -> Result<(), Error> {
@@ -1212,15 +1220,34 @@ impl Plan {
             return Err(Error::InvalidArgument);
         }
 
-        // Bind `as_mut()` at most once per element across present and erased slots.
+        // Stage all present & destination pointers in a SINGLE mutable traversal of `shards`
+        // so inline fixed arrays (e.g. `[[u8; 64]; 6]`) never suffer Stacked-Borrows invalidation
+        // from a second `shards.iter_mut()`, while deferring destination-size errors until C-5
+        // erasure-count checks complete.
+        let rec_all = (recover_flags & RECOVER_ALL) != 0;
         scratch.clear_transient();
         let mut present_len: Option<usize> = None;
+        let mut first_erased_dst_len: Option<usize> = None;
+        let mut erased_dst_mismatch = false;
         let mut missing_total = 0usize;
-        for (sh, &is_er) in shards.iter_mut().zip(erased.iter()) {
+        for (i, (sh, &is_er)) in shards.iter_mut().zip(erased.iter()).enumerate() {
             scratch.erased_u8.push(u8::from(is_er));
             if is_er {
                 missing_total += 1;
-                scratch.mut_ptrs_a.push(ptr::null_mut());
+                if i < k || rec_all {
+                    let sl = sh.as_mut();
+                    let len_i = sl.len();
+                    if let Some(prev_dst) = first_erased_dst_len {
+                        if len_i != prev_dst {
+                            erased_dst_mismatch = true;
+                        }
+                    } else {
+                        first_erased_dst_len = Some(len_i);
+                    }
+                    scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
+                } else {
+                    scratch.mut_ptrs_a.push(ptr::null_mut());
+                }
             } else {
                 let sl = sh.as_mut();
                 let len_i = sl.len();
@@ -1250,19 +1277,9 @@ impl Plan {
                 return Err(Error::NeedMoreData);
             }
         };
-
-        let rec_all = (recover_flags & RECOVER_ALL) != 0;
-        if missing_total > 0 {
-            for (i, (sh, &is_er)) in shards.iter_mut().zip(erased.iter()).enumerate() {
-                if is_er && (i < k || rec_all) {
-                    let sl = sh.as_mut();
-                    if sl.len() != s {
-                        scratch.clear_transient();
-                        return Err(Error::InvalidSize);
-                    }
-                    scratch.mut_ptrs_a[i] = sl.as_mut_ptr().cast();
-                }
-            }
+        if erased_dst_mismatch || first_erased_dst_len.is_some_and(|d| d != s) {
+            scratch.clear_transient();
+            return Err(Error::InvalidSize);
         }
 
         let req_ws = match self.scratch_bytes(s, OP_RECOVER, 0) {
@@ -1559,17 +1576,36 @@ impl Plan {
             return Err(Error::InvalidCounts);
         }
 
-        // Mirror native C cheetah_plan_correct C-5 validation order (W4-P1-17):
-        // Step 1: Validate present shard sizes/granularity (binding `as_mut()` once per present shard).
+        // Mirror native C cheetah_plan_correct C-5 validation order in a SINGLE `shards.iter_mut()`
+        // traversal (avoiding Stacked-Borrows invalidation on inline arrays like `[[u8; 64]; 6]`):
+        // Step 1: Validate present shard sizes/granularity while staging active erased destinations.
+        let allowed = CORRECT_ALL | CORRECT_COLLABORATIVE_IRS | FLAG_PREVALIDATED;
+        let flags_valid = (correct_flags & !allowed) == 0;
+        let corr_all = flags_valid && ((correct_flags & CORRECT_ALL) != 0);
         scratch.clear_transient();
         let mut present_len: Option<usize> = None;
+        let mut first_erased_dst_len: Option<usize> = None;
+        let mut erased_dst_mismatch = false;
         let mut missing_total = 0usize;
         for (i, sh) in shards.iter_mut().enumerate() {
             let is_er = !erased.is_empty() && erased[i];
             scratch.erased_u8.push(u8::from(is_er));
             if is_er {
                 missing_total += 1;
-                scratch.mut_ptrs_a.push(ptr::null_mut());
+                if flags_valid && (i < k || corr_all) {
+                    let sl = sh.as_mut();
+                    let len_i = sl.len();
+                    if let Some(prev_dst) = first_erased_dst_len {
+                        if len_i != prev_dst {
+                            erased_dst_mismatch = true;
+                        }
+                    } else {
+                        first_erased_dst_len = Some(len_i);
+                    }
+                    scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
+                } else {
+                    scratch.mut_ptrs_a.push(ptr::null_mut());
+                }
             } else {
                 let sl = sh.as_mut();
                 let len_i = sl.len();
@@ -1590,8 +1626,7 @@ impl Plan {
         }
 
         // Step 2: Validate correct_flags (AFTER present shard size check, BEFORE erasure counts / R==0).
-        let allowed = CORRECT_ALL | CORRECT_COLLABORATIVE_IRS | FLAG_PREVALIDATED;
-        if (correct_flags & !allowed) != 0 {
+        if !flags_valid {
             scratch.clear_transient();
             return Err(Error::InvalidArgument);
         }
@@ -1613,20 +1648,10 @@ impl Plan {
             }
         };
 
-        // Step 4: Bind writable erased destination slots once and validate length == s.
-        let corr_all = (correct_flags & CORRECT_ALL) != 0;
-        if missing_total > 0 {
-            for (i, sh) in shards.iter_mut().enumerate() {
-                let is_er = !erased.is_empty() && erased[i];
-                if is_er && (i < k || corr_all) {
-                    let sl = sh.as_mut();
-                    if sl.len() != s {
-                        scratch.clear_transient();
-                        return Err(Error::InvalidSize);
-                    }
-                    scratch.mut_ptrs_a[i] = sl.as_mut_ptr().cast();
-                }
-            }
+        // Step 4: Enforce destination length == s after C-5 precedence checks.
+        if erased_dst_mismatch || first_erased_dst_len.is_some_and(|d| d != s) {
+            scratch.clear_transient();
+            return Err(Error::InvalidSize);
         }
 
         if scratch.error_indices.len() < r {
@@ -2328,7 +2353,7 @@ mod tests {
         }
         assert_eq!(shards, golden);
 
-        // Verify legacy bogus 0x100 is rejected by both Rust and raw C FFI!
+        // Verify legacy bogus 0x100 is rejected by both safe Rust wrappers and direct raw C FFI!
         assert_eq!(
             plan.recover_with_flags(&mut shards, &[false; 12], 0x100, &mut sc)
                 .unwrap_err(),
@@ -2338,6 +2363,90 @@ mod tests {
             plan.correct(&mut shards, &[], 0x100, &mut sc).unwrap_err(),
             Error::InvalidArgument
         );
+        let raw_ptrs: Vec<*mut c_void> = shards
+            .iter_mut()
+            .map(|v| v.as_mut_ptr().cast::<c_void>())
+            .collect();
+        let raw_erased = [0u8; 12];
+        let req_ws = plan.scratch_bytes(s, OP_ALL, 0).expect("scratch_bytes");
+        let (ws_ptr, ws_len) = sc.workspace_args(req_ws).expect("workspace_args");
+        let rc_rec = unsafe {
+            sys::cheetah_plan_recover(
+                plan.raw.as_ptr(),
+                s,
+                raw_ptrs.as_ptr(),
+                raw_erased.as_ptr(),
+                0x100,
+                ws_ptr,
+                ws_len,
+            )
+        };
+        assert_eq!(rc_rec, sys::CHEETAH_INVALID_ARGUMENT);
+        let mut raw_rep = sys::CheetahErrorReport {
+            error_indices: ptr::null_mut(),
+            max_locations: 0,
+            num_errors: 0,
+            num_erasures: 0,
+            flags_out: 0,
+        };
+        let rc_cor = unsafe {
+            sys::cheetah_plan_correct(
+                plan.raw.as_ptr(),
+                s,
+                raw_ptrs.as_ptr(),
+                ptr::null(),
+                0x100,
+                &mut raw_rep,
+                ws_ptr,
+                ws_len,
+            )
+        };
+        assert_eq!(rc_cor, sys::CHEETAH_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn inline_fixed_shard_arrays_recover_and_correct_single_borrow() {
+        let plan = Plan::new(4, 2).expect("4+2 plan");
+        let mut sc = Scratch::for_plan(&plan, 64).expect("scratch");
+        let mut shards = [[0u8; 64]; 6];
+        for (i, slot) in shards[..4].iter_mut().enumerate() {
+            fill_det(slot, i, 0x5150_0000);
+        }
+        {
+            let (d, p) = shards.split_at_mut(4);
+            plan.encode_mut_inputs(d, p, &mut sc).expect("encode inline");
+        }
+        let golden = shards;
+        assert!(plan.verify(&shards[..4], &shards[4..], &mut sc).expect("verify inline"));
+
+        // Erase 1 data + 1 parity shard in inline [[u8; 64]; 6] and recover all in place.
+        shards[1] = [0xEE; 64];
+        shards[5] = [0xEE; 64];
+        let erased = [false, true, false, false, false, true];
+        plan.recover(&mut shards, &erased, true, &mut sc)
+            .expect("recover inline [[u8; 64]; 6]");
+        assert_eq!(shards, golden);
+
+        // Corrupt 1 shard (2*1 + 0 <= 2) in inline [[u8; 64]; 6] and correct in place.
+        shards[2][17] ^= 0xA5;
+        {
+            let rep = plan
+                .correct(&mut shards, &[], CORRECT_ALL, &mut sc)
+                .expect("correct inline [[u8; 64]; 6]");
+            assert_eq!(rep.error_indices, &[2]);
+            assert_eq!(rep.num_errors, 1);
+            assert_eq!(rep.num_erasures, 0);
+        }
+        assert_eq!(shards, golden);
+
+        // Deprecated AlignedBuf::ensure_scratch safe forwarding wrapper check.
+        let mut ab = AlignedBuf::new(32).expect("alloc 32");
+        ab.as_mut_slice().fill(0x7B);
+        #[allow(deprecated)]
+        ab.ensure_scratch(96).expect("ensure_scratch 96");
+        assert_eq!(ab.len(), 96);
+        assert!(ab.as_slice()[..32].iter().all(|&b| b == 0x7B));
+        assert!(ab.as_slice()[32..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -2767,6 +2876,12 @@ mod tests {
                     &Options::new().with_engine(engine).with_cpu_isa(isa),
                 )
                 .unwrap();
+                assert_eq!(
+                    plan.isa(),
+                    isa,
+                    "vector {name} requested isa {isa}, got {}",
+                    plan.isa()
+                );
                 assert_eq!(
                     plan.engine().name(),
                     expected_resolved,

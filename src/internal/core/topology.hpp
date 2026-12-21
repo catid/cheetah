@@ -10,6 +10,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "core/nothrow_vec.hpp"
+
 #if defined(__linux__)
 # include <pthread.h>
 # include <sched.h>
@@ -107,6 +109,13 @@ struct HardwareTopology {
     std::vector<int> select_cpus_for_caller(int num_threads,
                                             PinningPolicy policy,
                                             int caller_cpu) const;
+    [[nodiscard]] bool try_select_cpus(int num_threads,
+                                       PinningPolicy policy,
+                                       NothrowVec<int>& out) const noexcept;
+    [[nodiscard]] bool try_select_cpus_for_caller(int num_threads,
+                                                  PinningPolicy policy,
+                                                  int caller_cpu,
+                                                  NothrowVec<int>& out) const noexcept;
     int cpu_to_ccd(int cpu_id) const noexcept;
 };
 
@@ -280,11 +289,16 @@ public:
     // Returns true if the barrier phase completed normally, false if aborted.
     [[nodiscard]] bool try_arrive_and_wait() noexcept;
 
-    // Waits for the barrier phase to complete (non-throwing under -fno-exceptions).
-    void arrive_and_wait() noexcept;
+    // Returns true if abort() has been signaled on this barrier since the last reset().
+    [[nodiscard]] bool is_aborted() const noexcept {
+        return (generation_.load(std::memory_order_acquire) & kAbortedBit) != 0u;
+    }
 
-    // Unblock all threads currently or subsequently calling arrive_and_wait() until
-    // reset() is called (used to prevent barrier deadlock if a peer callback throws).
+    // Waits for the barrier phase and returns false when aborted so callers skip dependent phases.
+    bool arrive_and_wait() noexcept { return try_arrive_and_wait(); }
+
+    // Unblock all threads currently or subsequently calling try_arrive_and_wait() until
+    // reset() is called.
     void abort() noexcept;
 
     // Clear aborted state and arrival count once no participants remain in the barrier.
@@ -371,6 +385,14 @@ public:
 #endif
     }
 
+    [[nodiscard]] static std::unique_ptr<PinnedThreadPool> create_nothrow(
+        const int* explicit_cpus,
+        size_t num_cpus,
+        const HardwareTopology& topo,
+        bool pin_caller_thread,
+        uint32_t spin_hold_us) noexcept;
+    [[nodiscard]] bool init_valid() const noexcept { return init_ok_; }
+
     uint32_t num_threads() const noexcept { return is_forked_child() ? 1u : num_threads_; }
     uint32_t num_active_ccds() const noexcept { return is_forked_child() ? 1u : num_active_ccds_; }
     uint32_t ccd0_team_size() const noexcept { return is_forked_child() ? 1u : contexts_[0].ccd_team_size; }
@@ -381,18 +403,18 @@ public:
     const ThreadContext& thread_context(uint32_t tid) const noexcept { return contexts_[tid]; }
 
     template <typename Fn>
-    void dispatch_all(Fn&& fn) {
+    bool dispatch_all(Fn&& fn) noexcept {
         if (num_threads_ <= 1u || is_forked_child()) {
             ThreadContext local_ctx = make_single_thread_context();
             fn(local_ctx);
-            return;
+            return true;
         }
         using FnObj = std::remove_reference_t<Fn>;
-        auto trampoline = [](void* raw_fn, uint32_t, uint32_t, const ThreadContext& ctx) {
+        auto trampoline = [](void* raw_fn, uint32_t, uint32_t, const ThreadContext& ctx) noexcept {
             (*static_cast<FnObj*>(raw_fn))(ctx);
         };
-        dispatch_subset_erased(num_threads_, trampoline,
-                               const_cast<void*>(static_cast<const void*>(std::addressof(fn))));
+        return dispatch_subset_erased(num_threads_, trampoline,
+                                      const_cast<void*>(static_cast<const void*>(std::addressof(fn))));
     }
 
     // CCD-aware true subset dispatch: wakes and joins ONLY `active_t - 1` helper threads
@@ -402,7 +424,7 @@ public:
     // barrier: `global_barrier` is nulled whenever `nt < num_threads_`, and `ccd_barrier` is
     // nulled whenever `nt` does not cover the full CCD team of `ctx.ccd_index`.
     template <typename Fn>
-    void dispatch_subset(uint32_t active_t, Fn&& fn) {
+    bool dispatch_subset(uint32_t active_t, Fn&& fn) noexcept {
         const uint32_t eff_cap = is_forked_child() ? 1u : num_threads_;
         const uint32_t nt = (active_t <= 1u) ? 1u : std::min<uint32_t>(active_t, eff_cap);
         if (nt <= 1u) {
@@ -410,7 +432,7 @@ public:
                                           ? make_single_thread_context()
                                           : sanitize_subset_context(contexts_[0], nt);
             fn(uint32_t{0}, uint32_t{1}, local_ctx);
-            return;
+            return true;
         }
         using FnObj = std::remove_reference_t<Fn>;
         struct Adapter {
@@ -418,12 +440,12 @@ public:
             uint32_t active_nt;
             FnObj* fn_ptr;
         } adapter{this, nt, std::addressof(fn)};
-        auto trampoline = [](void* raw, uint32_t rank, uint32_t count, const ThreadContext& ctx) {
+        auto trampoline = [](void* raw, uint32_t rank, uint32_t count, const ThreadContext& ctx) noexcept {
             auto* ad = static_cast<Adapter*>(raw);
             ThreadContext local_ctx = ad->pool->sanitize_subset_context(ctx, ad->active_nt);
             (*ad->fn_ptr)(rank, count, local_ctx);
         };
-        dispatch_subset_erased(nt, trampoline, static_cast<void*>(&adapter));
+        return dispatch_subset_erased(nt, trampoline, static_cast<void*>(&adapter));
     }
 
     template <typename Fn>
@@ -548,7 +570,7 @@ public:
     }
 
 private:
-    using ErasedSubsetTaskFn = void (*)(void*, uint32_t, uint32_t, const ThreadContext&);
+    using ErasedSubsetTaskFn = void (*)(void*, uint32_t, uint32_t, const ThreadContext&) noexcept;
 
     ThreadContext make_single_thread_context() const noexcept {
         ThreadContext out = contexts_[0];
@@ -582,6 +604,12 @@ private:
         detail::ForkTrackingCheckFn fork_tracking_fn,
         void* user);
 
+    PinnedThreadPool(const int* explicit_cpus,
+                     size_t num_cpus,
+                     const HardwareTopology& topo,
+                     bool pin_caller_thread,
+                     uint32_t spin_hold_us);
+
     PinnedThreadPool(const std::vector<int>& explicit_cpus,
                      const HardwareTopology& topo,
                      bool pin_caller_thread,
@@ -596,7 +624,7 @@ private:
     void restore_caller_affinity() noexcept;
     void abort_barriers() noexcept;
     void reset_barriers() noexcept;
-    void dispatch_subset_erased(uint32_t active_t, ErasedSubsetTaskFn fn, void* user_data);
+    bool dispatch_subset_erased(uint32_t active_t, ErasedSubsetTaskFn fn, void* user_data) noexcept;
     void worker_loop(uint32_t tid,
                      bool pin_caller_thread,
                      int initial_caller_cpu,
@@ -606,6 +634,7 @@ private:
     static void record_ccd0_team_dispatch() noexcept;
 #endif
 
+    bool init_ok_ = true;
     uint32_t num_threads_ = 1;
     uint64_t spin_hold_ns_ = 1500000ULL;
     [[maybe_unused]] bool explicit_spin_hold_ = false;

@@ -690,6 +690,69 @@ def find_artifact(build_dir: Path, name: str, config: Optional[str]) -> Optional
     return None
 
 
+BANNED_EXC_RTTI_SYM_RE = re.compile(
+    r"^_?(?:__cxa_(?:throw|rethrow|begin_catch|end_catch|allocate_exception|free_exception|"
+    r"call_unexpected|bad_cast|bad_typeid)|__gxx_personality_\w+|__dynamic_cast|_ZT[IS]\w+)(?:@.*)?$"
+)
+BANNED_EXC_SECTION_RE = re.compile(r"(?:__gcc_except_tab|\.gcc_except_table(?:\.\S*)?)\b")
+
+
+def audit_no_exceptions_rtti_artifact(
+    art_path: Path, label: str, errors: List[str], arch: str = "x86_64"
+) -> None:
+    """Fail closed if an object, archive, or shared library contains C++ exception tables or exc/RTTI symbols."""
+    if not art_path.is_file():
+        return
+    art_macho = is_macho_binary(art_path)
+    m_arch = macho_arch_args(arch, art_macho)
+    if art_macho:
+        objdump_bin = verify_simd_spills.find_objdump_for_target(art_path)
+        sec = run_cmd([objdump_bin, *m_arch, "-h", str(art_path)])
+        if BANNED_EXC_SECTION_RE.search(sec):
+            errors.append(f"{label}: contains banned C++ exception table (__gcc_except_tab)")
+    else:
+        readelf_bin = find_readelf_tool(arch)
+        sec = run_cmd([readelf_bin, "-SW", str(art_path)])
+        if BANNED_EXC_SECTION_RE.search(sec):
+            errors.append(f"{label}: contains banned C++ exception table (.gcc_except_table)")
+
+    nm_bin = find_nm_tool(arch, is_macho=art_macho)
+    nm_out = run_cmd([nm_bin, *m_arch, str(art_path)])
+    if (art_path.suffix == ".so" or ".so." in art_path.name) and not art_macho:
+        nm_out += "\n" + run_cmd([nm_bin, "-D", str(art_path)])
+    bad_syms: List[str] = []
+    for raw_ln in nm_out.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.endswith(":"):
+            continue
+        cols = ln.split()
+        sym = cols[-1] if cols else ""
+        if BANNED_EXC_RTTI_SYM_RE.match(sym):
+            if sym not in bad_syms:
+                bad_syms.append(sym)
+    if bad_syms:
+        errors.append(
+            f"{label}: contains banned C++ exception/RTTI symbol(s) (-fno-exceptions -fno-rtti violation): "
+            f"{bad_syms[:6]}"
+        )
+
+
+def discover_optional_target_objects(
+    build_dir: Path, target_dir_name: str, config: Optional[str]
+) -> Optional[Tuple[Path, List[Path]]]:
+    base_dir = build_dir / "CMakeFiles" / target_dir_name
+    if not base_dir.is_dir():
+        return None
+    search_root = base_dir
+    if config:
+        cfg_dir = base_dir / config
+        if not cfg_dir.is_dir():
+            return None
+        search_root = cfg_dir
+    objs = sorted(search_root.rglob("*.o"))
+    return (search_root, objs) if objs else None
+
+
 def discover_cheetah_objects(build_dir: Path, config: Optional[str]) -> Tuple[Path, List[Path]]:
     """Locate CMakeFiles/cheetah.dir (or /<config>) and return (root, sorted .o paths)."""
     base_dir = build_dir / "CMakeFiles" / "cheetah.dir"
@@ -967,6 +1030,7 @@ def audit_object(
     objdump_bin = verify_simd_spills.find_objdump_for_target(obj_path)
     is_macho_obj = is_macho_binary(obj_path)
     m_arch = macho_arch_args(arch, is_macho_obj)
+    audit_no_exceptions_rtti_artifact(obj_path, f"{rel_src} ({tier})", errors, arch=arch)
     if is_macho_obj:
         sec = run_cmd([objdump_bin, *m_arch, "-h", str(obj_path)])
         if re.search(r"(?:__bitcode|\.(?:gnu\.lto_|llvm\.lto)\S*)", sec):
@@ -1215,7 +1279,7 @@ def audit_object(
             insn_count += 1
             sec_insns += 1
             reason = check_instruction(
-                tier, raw, mnem, code, allow_xgetbv=(rel_src == "src/cheetah_cpu.cpp")
+                tier, raw, mnem, code, allow_xgetbv=(rel_src.split(":", 1)[-1] == "src/cheetah_cpu.cpp")
             )
             if reason is not None:
                 bad_count += 1
@@ -2355,6 +2419,46 @@ cheetah_avx512.o:     file format elf64-x86-64
                 failures.append(
                     "P1-3 FALSE NEGATIVE (macos_universal skipped ARM64 pmull.1q in regime2b_tower_lch32.cpp)"
                 )
+            # Restore clean cheetah.dir, then verify R2-P0-06 negative checks:
+            # (a) Banned __cxa_throw & _ZTI3Foo RTTI symbols in cheetah.dir -> FAIL CLOSED
+            (obj_root / f"{r2b32_rel}.o").write_bytes(clean_fat)
+            for bad_sym_b in (b"___cxa_throw", b"__ZTI3Foo"):
+                arm_exc_sl = _mk_macho64(
+                    MACHO_CPU_TYPE_ARM64,
+                    0,
+                    struct.pack("<I", 0xD65F03C0),
+                    bad_sym_b,
+                )
+                (obj_root / "src/cheetah.cpp.o").write_bytes(_mk_fat2(x86_sl, arm_exc_sl))
+                err_exc = io.StringIO()
+                with contextlib.redirect_stderr(err_exc), contextlib.redirect_stdout(io.StringIO()):
+                    rc_exc = main([str(ub_dir)])
+                if rc_exc == 0 or "exception/RTTI" not in err_exc.getvalue():
+                    failures.append(
+                        f"R2-P0-06 FALSE NEGATIVE (banned symbol {bad_sym_b!r} escaped audit_isa.py)"
+                    )
+            (obj_root / "src/cheetah.cpp.o").write_bytes(clean_fat)
+
+            # (b) Violation inside CMakeFiles/cheetah_internal_static.dir when cheetah.dir is clean -> FAIL CLOSED
+            int_obj_root = ub_dir / "CMakeFiles" / "cheetah_internal_static.dir"
+            for s_rel in univ_base_srcs + [
+                "src/internal/portable/kernels_neon.cpp",
+                "src/internal/portable/kernels_ssse3.cpp",
+            ]:
+                iop = int_obj_root / f"{s_rel}.o"
+                iop.parent.mkdir(parents=True, exist_ok=True)
+                iop.write_bytes(x86_only_fat if s_rel in X86_ONLY_BASELINE_SOURCES else clean_fat)
+            arm_rtti_sl = _mk_macho64(
+                MACHO_CPU_TYPE_ARM64, 0, struct.pack("<I", 0xD65F03C0), b"__ZTS7BadType"
+            )
+            (int_obj_root / "src/cheetah.cpp.o").write_bytes(_mk_fat2(x86_sl, arm_rtti_sl))
+            err_int = io.StringIO()
+            with contextlib.redirect_stderr(err_int), contextlib.redirect_stdout(io.StringIO()):
+                rc_int = main([str(ub_dir)])
+            if rc_int == 0 or "cheetah_internal_static" not in err_int.getvalue():
+                failures.append(
+                    "R2-P0-06 FALSE NEGATIVE (RTTI symbol in cheetah_internal_static.dir escaped audit_isa.py)"
+                )
 
             # P1-4d: Bare-filename (`nosym.o`) symbol-free universal Mach-O in cwd across ARM64 object-map,
             # ARM64 linked analyzer, and x86-64 object-map MUST all fail closed!
@@ -2921,13 +3025,61 @@ def run_audit(args: argparse.Namespace) -> int:
     # Pool-Diag-OFF symbol hygiene check across every declared architecture slice
     diag_off = args.hooks_off or (detect_pool_diag_off(build_dir) is True)
     diag_checked = 0
+    internal_target = discover_optional_target_objects(
+        build_dir, "cheetah_internal_static.dir", args.config
+    )
+    internal_objs: List[Path] = []
+    if internal_target is not None:
+        int_root, internal_objs = internal_target
+        int_seen: Set[str] = set()
+        for iobj in internal_objs:
+            irel = object_rel_source(int_root, iobj)
+            itier = src_to_tier.get(irel)
+            if itier is None:
+                errors.append(
+                    f"Unclassified cheetah_internal_static object file (not in cheetah_isa_manifest.json): {irel}"
+                )
+                continue
+            if arch == "macos_universal":
+                if itier in ("neon", "neon_sha3", "sve2"):
+                    i_specs: List[Tuple[str, bool]] = [("arm64", False)]
+                elif itier in ("ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni"):
+                    i_specs = [("x86_64", False)]
+                elif irel in X86_ONLY_BASELINE_SOURCES:
+                    i_specs = [("x86_64", False), ("arm64", True)]
+                else:
+                    i_specs = [("x86_64", False), ("arm64", False)]
+            else:
+                i_specs = [(arch, False)]
+            for i_arch, i_allow_empty in i_specs:
+                audit_object(
+                    iobj,
+                    f"cheetah_internal_static:{irel}",
+                    itier,
+                    errors,
+                    args.verbose,
+                    arch=i_arch,
+                    allow_empty_slice=i_allow_empty,
+                )
+            int_seen.add(irel)
+        missing_int = sorted(expected_all - int_seen)
+        if missing_int:
+            errors.append(
+                f"Missing expected manifested objects in {int_root}: {missing_int}"
+            )
+
     so_path = find_artifact(build_dir, "libcheetah.so", args.config) or find_artifact(
         build_dir, "libcheetah.dylib", args.config
     )
     a_path = find_artifact(build_dir, "libcheetah.a", args.config)
+    internal_a_path = find_artifact(build_dir, "libcheetah_internal_static.a", args.config)
+    for lib_art in (so_path, a_path, internal_a_path):
+        if lib_art is not None:
+            for ma in manifest_arches:
+                audit_no_exceptions_rtti_artifact(lib_art, lib_art.name, errors, arch=ma)
     if diag_off:
-        arts: List[Path] = list(objs)
-        for p in (a_path, so_path):
+        arts: List[Path] = list(objs) + list(internal_objs)
+        for p in (a_path, internal_a_path, so_path):
             if p is not None:
                 arts.append(p)
         for ma in manifest_arches:

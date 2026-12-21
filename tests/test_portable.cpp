@@ -1936,23 +1936,23 @@ static void test_wave1_legacy_clamp_and_portable_ds(const std::vector<IsaEntry>&
                     opts.cpu_isa = entry.isa;
                     opts.num_threads = 2u;
                     opts.hint_shard_bytes = hints[hi];
-                    CheetahPlan* plan = nullptr;
-                    CHECK_TRUE(::cheetah_plan_create(wc.K, wc.M, &opts, &plan) == CHEETAH_SUCCESS && plan != nullptr,
+                    PlanGuard pg;
+                    CHECK_TRUE(::cheetah_plan_create(wc.K, wc.M, &opts, &pg.plan) == CHEETAH_SUCCESS && pg.plan != nullptr,
                                "off-hint portable plan_create failed");
+                    CHECK_TRUE(cheetah_plan_isa(pg.plan) == entry.isa, "off-hint portable plan_isa mismatch");
                     for (size_t qi = 0u; qi < std::size(queries); ++qi) {
-                        const size_t ew = cheetah_test_v2::plan_ws_bytes(plan, queries[qi]);
-                        const size_t vw = cheetah_test_v2::plan_ver_ws_bytes(plan, queries[qi]);
+                        const size_t ew = cheetah_test_v2::plan_ws_bytes(pg.plan, queries[qi]);
+                        const size_t vw = cheetah_test_v2::plan_ver_ws_bytes(pg.plan, queries[qi]);
                         CHECK_TRUE(vw <= ew, "public verify_ws > encode_ws");
                         if (hi == 0u) {
                             ref_enc[qi] = ew;
                             ref_ver[qi] = vw;
                         } else {
-                            // Off-hint queries must never suffer bloated scratch vs hint=0 (or vs queries[5]=65536)!
-                            CHECK_TRUE(ew <= ref_enc[5], "off-hint encode scratch exceeded 64 KiB slab ceiling");
-                            CHECK_TRUE(vw <= ref_ver[5], "off-hint verify scratch exceeded 64 KiB slab ceiling");
+                            // R2-P1-28: queries[4] == 65536u is the 64 KiB streaming slab ceiling!
+                            CHECK_TRUE(ew <= ref_enc[4], "off-hint encode scratch exceeded 64 KiB slab ceiling");
+                            CHECK_TRUE(vw <= ref_ver[4], "off-hint verify scratch exceeded 64 KiB slab ceiling");
                         }
                     }
-                    cheetah_plan_destroy(plan);
                 }
             }
         }
@@ -4358,10 +4358,11 @@ static void test_arm64_multi_tier_and_direct_lch_fastpaths(const std::vector<Isa
             CheetahOptions opts = cheetah_options_default();
             opts.cpu_isa = forced_isa;
             opts.num_threads = 1u;
-            CheetahPlan* plan = nullptr;
-            CHECK_TRUE(cheetah_test_v2::plan_create_s(sh.first, sh.second, S, &opts, &plan) == CHEETAH_SUCCESS &&
-                           plan != nullptr,
+            PlanGuard pg;
+            CHECK_TRUE(cheetah_test_v2::plan_create_s(sh.first, sh.second, S, &opts, &pg.plan) == CHEETAH_SUCCESS &&
+                           pg.plan != nullptr,
                        "ARM64 forced-ISA plan_create failed");
+            CheetahPlan* plan = pg.plan;
             CHECK_TRUE(cheetah_plan_isa(plan) == forced_isa, "ARM64 cheetah_plan_isa exact dispatch mismatch");
             const uint32_t N = sh.first + sh.second;
             AlignedBuf slab(static_cast<size_t>(N) * S), truth(static_cast<size_t>(N) * S);
@@ -4401,7 +4402,6 @@ static void test_arm64_multi_tier_and_direct_lch_fastpaths(const std::vector<Isa
                        "ARM64 forced-ISA recover failed");
             CHECK_TRUE(std::memcmp(slab.ptr, truth.ptr, static_cast<size_t>(N) * S) == 0,
                        "ARM64 forced-ISA recover mismatch");
-            cheetah_plan_destroy(plan);
         }
     };
 

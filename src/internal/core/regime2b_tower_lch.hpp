@@ -172,6 +172,7 @@ public:
     std::vector<uint16_t> systematic_eval_points() const;
 
     bool init_valid() const noexcept override;
+    bool init_oom() const noexcept override { return oom_; }
     LCHProfile profile() const noexcept;
     bool is_unshortened() const noexcept;
     uint32_t parent_size() const noexcept;
@@ -182,6 +183,7 @@ public:
 private:
     struct Impl;
     ScheduleConfig cfg_{};
+    bool oom_ = false;
     std::unique_ptr<Impl> impl_;
 };
 
@@ -190,10 +192,10 @@ private:
 #endif
 
 // Factory hook matching src/optimizer/level2_systems_hc.cpp (`make_regime2b_codec(sc)`).
-std::unique_ptr<IErasureCodec> make_regime2b_codec(const ScheduleConfig& config);
+std::unique_ptr<IErasureCodec> make_regime2b_codec(const ScheduleConfig& config, bool* out_oom = nullptr);
 
 #if defined(CHEETAH_HAS_AVX512_GFNI)
-std::unique_ptr<IErasureCodec> make_regime2b_codec_avx512(const ScheduleConfig& config);
+std::unique_ptr<IErasureCodec> make_regime2b_codec_avx512(const ScheduleConfig& config, bool* out_oom = nullptr);
 #endif
 
 }  // namespace cheetah_core

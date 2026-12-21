@@ -3634,7 +3634,7 @@ static CHEETAH_NOINLINE void sub_r8_fwd_to_ptrs_t(const uint8_t* __restrict src_
                                                     const uint8_t* __restrict tw7,
                                                     size_t bytes) noexcept {
     if constexpr (NtStore) {
-        constexpr size_t kStageB = 512u;
+        constexpr size_t kStageB = 256u;
         alignas(64) uint8_t stage[8u * kStageB];
         uint8_t* stg = stage;
         CHEETAH_ASM_KEEP("+r"(stg));
@@ -3880,7 +3880,7 @@ static CHEETAH_NOINLINE void sub_r4_cantor_fwd_to_ptrs_t(const uint8_t* __restri
     const __m256i v01 = gf256_mulmat_256(m01);
     const __m256i v23 = gf256_mulmat_256(m23);
     if constexpr (NtStore) {
-        constexpr size_t kStageB = 512u;
+        constexpr size_t kStageB = 256u;
         alignas(64) uint8_t stage[4u * kStageB];
         uint8_t* stg = stage;
         CHEETAH_ASM_KEEP("+r"(stg));

@@ -17,6 +17,12 @@
 #include "cheetah_compiler.hpp"
 #include "core/gf256.hpp"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define CHEETAH_SEC_OPAQUE_REG(x) __asm__ volatile("" : "+r"(x))
+#else
+#define CHEETAH_SEC_OPAQUE_REG(x) ((void)(x))
+#endif
+
 namespace cheetah_core::shard_ec {
 
 namespace {
@@ -2342,7 +2348,7 @@ CHEETAH_NOINLINE void berlekamp_massey_gf16_gfni(uint16_t* C,
     uint8_t* pB_hi = buf_B_hi;
     uint8_t* sr_lo = buf_sr_lo;
     uint8_t* sr_hi = buf_sr_hi;
-    __asm__ volatile("" : "+r"(pC_lo), "+r"(pC_hi), "+r"(pB_lo), "+r"(pB_hi), "+r"(sr_lo), "+r"(sr_hi));
+    CHEETAH_SEC_OPAQUE_REG(pC_lo); CHEETAH_SEC_OPAQUE_REG(pC_hi); CHEETAH_SEC_OPAQUE_REG(pB_lo); CHEETAH_SEC_OPAQUE_REG(pB_hi); CHEETAH_SEC_OPAQUE_REG(sr_lo); CHEETAH_SEC_OPAQUE_REG(sr_hi);
     std::memset(pC_lo, 0, kCap);
     std::memset(pC_hi, 0, kCap);
     std::memset(pB_lo, 0, kCap);
@@ -2350,17 +2356,17 @@ CHEETAH_NOINLINE void berlekamp_massey_gf16_gfni(uint16_t* C,
     std::memset(sr_lo, 0, kCap);
     std::memset(sr_hi, 0, kCap);
     for (uint32_t k = 0u; k < c_len; ++k) {
-        __asm__ volatile("" : "+r"(k));
+        CHEETAH_SEC_OPAQUE_REG(k);
         pC_lo[k] = static_cast<uint8_t>(C[k] & 0xFFu);
         pC_hi[k] = static_cast<uint8_t>(C[k] >> 8u);
     }
     for (uint32_t k = 0u; k < b_len; ++k) {
-        __asm__ volatile("" : "+r"(k));
+        CHEETAH_SEC_OPAQUE_REG(k);
         pB_lo[k] = static_cast<uint8_t>(B[k] & 0xFFu);
         pB_hi[k] = static_cast<uint8_t>(B[k] >> 8u);
     }
     for (uint32_t k = 0u; k < n_target; ++k) {
-        __asm__ volatile("" : "+r"(k));
+        CHEETAH_SEC_OPAQUE_REG(k);
         const uint16_t sk = S[n_target - 1u - k];
         sr_lo[k] = t_iso(static_cast<uint8_t>(sk & 0xFFu));
         sr_hi[k] = t_iso(static_cast<uint8_t>(sk >> 8u));
@@ -2474,7 +2480,7 @@ CHEETAH_NOINLINE void bm_axpy_gf32_gfni(uint32_t* __restrict dst,
                                     vec_n * size_t{4u}, coef, alpha, beta, true);
     }
     for (size_t i = vec_n; i < n; ++i) {
-        __asm__ volatile("" : "+r"(i));
+        CHEETAH_SEC_OPAQUE_REG(i);
         dst[i] ^= s_gf32_mul(src[i], coef, alpha, beta);
     }
 }
@@ -2538,7 +2544,7 @@ CHEETAH_NOINLINE void scale4_gf16_gfni(uint8_t* const dsts[4],
     }
     for (size_t i = 0u; i + 64u <= len; i += 64u) {
         const K4* kp = &ck;
-        __asm__ volatile("" : "+r"(kp));
+        CHEETAH_SEC_OPAQUE_REG(kp);
         const __m256i xl = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
         const __m256i xh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32u));
         const __m256i xs = _mm256_xor_si256(xl, xh);

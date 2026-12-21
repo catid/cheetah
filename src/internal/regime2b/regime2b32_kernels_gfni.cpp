@@ -3159,6 +3159,33 @@ static CHEETAH_NOINLINE void avx2_gfni_toom7_precomp_exec_tail64(
 }
 
 template <uint32_t NR>
+static CHEETAH_NOINLINE void avx2_gfni_toom7_precomp_exec_128s(
+    uint8_t* const* __restrict dsts,
+    const uint8_t* const* __restrict srcs,
+    const uint8_t* const w7_planes[7],
+    uint32_t count, size_t off, size_t full128,
+    bool first_batch, bool nt_store) noexcept {
+    alignas(32) __m256i ev[7][kAvx2GfniPrecompJB];
+    alignas(32) __m256i acc[7][8];
+    for (size_t pos = 0u; full128 - pos >= 128u; pos += 128u) {
+        for (uint32_t j0 = 0u; j0 < count; ) {
+            const uint32_t rem_j = count - j0;
+            const uint32_t jb = (rem_j < kAvx2GfniPrecompJB) ? rem_j : kAvx2GfniPrecompJB;
+            avx2_gfni_toom7_eval_strip128(ev, srcs + j0, jb, off + pos);
+            const bool zi = (j0 == 0u);
+            for (uint32_t p = 0u; p < 7u; ++p) {
+                const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
+                avx2_gfni_precomp_accum_plane256<NR>(acc[p], ev[p], wp, jb, zi);
+            }
+            j0 += jb;
+        }
+        for (uint32_t r = 0u; r < NR; ++r) {
+            avx2_gfni_toom7_reconstruct_row128(dsts[r] + off + pos, acc, r, first_batch, nt_store);
+        }
+    }
+}
+
+template <uint32_t NR>
 static CHEETAH_NOINLINE void avx2_gfni_toom7_precomp_exec(
     uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
@@ -3167,24 +3194,7 @@ static CHEETAH_NOINLINE void avx2_gfni_toom7_precomp_exec(
     bool first_batch, bool nt_store) noexcept {
     const size_t full128 = len & ~size_t(127u);
     if (full128 > 0u) {
-        alignas(32) __m256i ev[7][kAvx2GfniPrecompJB];
-        alignas(32) __m256i acc[7][8];
-        for (size_t pos = 0u; full128 - pos >= 128u; pos += 128u) {
-            for (uint32_t j0 = 0u; j0 < count; ) {
-                const uint32_t rem_j = count - j0;
-                const uint32_t jb = (rem_j < kAvx2GfniPrecompJB) ? rem_j : kAvx2GfniPrecompJB;
-                avx2_gfni_toom7_eval_strip128(ev, srcs + j0, jb, off + pos);
-                const bool zi = (j0 == 0u);
-                for (uint32_t p = 0u; p < 7u; ++p) {
-                    const auto* wp = reinterpret_cast<const uint8_t (*)[8]>(w7_planes[p]) + j0;
-                    avx2_gfni_precomp_accum_plane256<NR>(acc[p], ev[p], wp, jb, zi);
-                }
-                j0 += jb;
-            }
-            for (uint32_t r = 0u; r < NR; ++r) {
-                avx2_gfni_toom7_reconstruct_row128(dsts[r] + off + pos, acc, r, first_batch, nt_store);
-            }
-        }
+        avx2_gfni_toom7_precomp_exec_128s<NR>(dsts, srcs, w7_planes, count, off, full128, first_batch, nt_store);
     }
     if ((len & size_t(64u)) != 0u) {
         avx2_gfni_toom7_precomp_exec_tail64<NR>(dsts, srcs, w7_planes, count, off + full128, first_batch);

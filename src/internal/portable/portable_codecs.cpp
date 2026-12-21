@@ -23,6 +23,7 @@
 
 #include "core/gf256.hpp"
 #include "core/gf65536_tower.hpp"
+#include "core/nothrow_vec.hpp"
 #include "core/shard_layout.hpp"
 #include "regime2b/regime2b_tower_lch32.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
@@ -36,8 +37,8 @@ bool arm64_has_sve2() noexcept;
 
 namespace cheetah_core {
 
-CHEETAH_NOINLINE_NOVEC TowerLogExpTables::TowerLogExpTables(uint8_t alpha_in)
-    : alpha(alpha_in), exp_tbl(65536u, 0u), log_tbl(65536u, 0u) {
+CHEETAH_NOINLINE_NOVEC TowerLogExpTables::TowerLogExpTables(uint8_t alpha_in) noexcept
+    : alpha(alpha_in) {
     constexpr uint32_t kOrd16 = 65536u;
     constexpr uint32_t kMod16 = 65535u;
     constexpr std::array<uint32_t, 4> kFactors = {3u, 5u, 17u, 257u};
@@ -72,7 +73,10 @@ const TowerLogExpTables* get_shared_tower_log_exp_tables(uint8_t alpha) {
     if (const TowerLogExpTables* hit = s_cache[alpha].load(std::memory_order_acquire)) {
         return hit;
     }
-    auto fresh = std::make_unique<TowerLogExpTables>(alpha);
+    std::unique_ptr<TowerLogExpTables> fresh(new (std::nothrow) TowerLogExpTables(alpha));
+    if (!fresh) {
+        return nullptr;
+    }
     const TowerLogExpTables* expected = nullptr;
     if (s_cache[alpha].compare_exchange_strong(expected, fresh.get(),
                                                std::memory_order_release,
@@ -419,8 +423,10 @@ bool gf65536_invert_matrix(uint16_t* mat, uint16_t* inv, uint32_t dim, uint8_t a
 
 class PortableDirectGF256 final : public IErasureCodec {
     bool valid_ = true;
+    bool oom_ = false;
 public:
     bool init_valid() const noexcept override { return valid_ && kt_ != nullptr; }
+    bool init_oom() const noexcept override { return oom_; }
 
     PortableDirectGF256(const ScheduleConfig& sc, const PortableKernelTable* kt)
         : cfg_(sc), kt_(kt) {
@@ -432,7 +438,11 @@ public:
         cfg_.family = CodecFamily::Regime0_AffineGFNI;
         cfg_.symbol_bits = 8;
         cfg_.chunk_bytes = static_cast<uint32_t>(clamp_tile_bytes(sc.chunk_bytes));
-        parity_mat_.assign(static_cast<size_t>(cfg_.M) * cfg_.K, 0u);
+        if (!parity_mat_.try_assign(static_cast<size_t>(cfg_.M) * cfg_.K, uint8_t{0u})) {
+            oom_ = true;
+            valid_ = false;
+            return;
+        }
         if (cfg_.M == 1u) {
             std::fill(parity_mat_.begin(), parity_mat_.end(), uint8_t{1});
         } else if (cfg_.M == 2u) {
@@ -447,7 +457,12 @@ public:
             const uint8_t k8 = static_cast<uint8_t>(cfg_.K);
             const uint8_t inv_k8 = gf256_inv(k8);
             const size_t total = static_cast<size_t>(cfg_.M) * cfg_.K;
-            std::vector<uint8_t> dens(total), inv_dens(total);
+            NothrowVec<uint8_t> dens, inv_dens;
+            if (!dens.try_resize(total) || !inv_dens.try_resize(total)) {
+                oom_ = true;
+                valid_ = false;
+                return;
+            }
             for (uint32_t r = 0; r < cfg_.M; ++r) {
                 const uint8_t xr = static_cast<uint8_t>(cfg_.K + r);
                 for (uint32_t j = 0; j < cfg_.K; ++j) {
@@ -1301,7 +1316,7 @@ public:
 private:
     ScheduleConfig cfg_{};
     const PortableKernelTable* kt_ = nullptr;
-    std::vector<uint8_t> parity_mat_;
+    NothrowVec<uint8_t> parity_mat_;
 };
 
 // ============================================================================
@@ -1310,8 +1325,10 @@ private:
 
 class PortableDirectGF65536 final : public IErasureCodec {
     bool valid_ = true;
+    bool oom_ = false;
 public:
     bool init_valid() const noexcept override { return valid_ && kt_ != nullptr; }
+    bool init_oom() const noexcept override { return oom_; }
 
     PortableDirectGF65536(const ScheduleConfig& sc, const PortableKernelTable* kt)
         : cfg_(sc), kt_(kt) {
@@ -1326,8 +1343,12 @@ public:
         cfg_.symbol_bits = 16;
         cfg_.chunk_bytes = static_cast<uint32_t>(clamp_tile_bytes(sc.chunk_bytes));
         cfg_.basis.tower_alpha = alpha_;
-        parity_mat_.assign(static_cast<size_t>(cfg_.M) * cfg_.K, 0u);
-        parity_tw_.resize(static_cast<size_t>(cfg_.M) * cfg_.K);
+        if (!parity_mat_.try_assign(static_cast<size_t>(cfg_.M) * cfg_.K, uint16_t{0u}) ||
+            !parity_tw_.try_resize(static_cast<size_t>(cfg_.M) * cfg_.K)) {
+            oom_ = true;
+            valid_ = false;
+            return;
+        }
         if (cfg_.M == 1u) {
             std::fill(parity_mat_.begin(), parity_mat_.end(), uint16_t{1});
         } else if (cfg_.M >= 2u) {
@@ -1338,7 +1359,12 @@ public:
             const uint16_t k16 = static_cast<uint16_t>(cfg_.K);
             const uint16_t inv_k16 = tower_inv(k16, alpha_);
             const size_t total = static_cast<size_t>(cfg_.M) * cfg_.K;
-            std::vector<uint16_t> prefix(total);
+            NothrowVec<uint16_t> prefix;
+            if (!prefix.try_resize(total)) {
+                oom_ = true;
+                valid_ = false;
+                return;
+            }
             uint16_t acc = 1u;
             for (uint32_t r = 0; r < cfg_.M; ++r) {
                 const uint16_t xr = static_cast<uint16_t>(cfg_.K + r);
@@ -2383,8 +2409,8 @@ private:
     const PortableKernelTable* kt_ = nullptr;
     uint8_t alpha_ = kDefaultTowerAlpha;
     bool planar_ = true;
-    std::vector<uint16_t> parity_mat_;
-    std::vector<TowerTwiddle> parity_tw_;
+    NothrowVec<uint16_t> parity_mat_;
+    NothrowVec<TowerTwiddle> parity_tw_;
 };
 
 // ============================================================================
@@ -2393,8 +2419,10 @@ private:
 
 class PortableLCHGF256 final : public IErasureCodec {
     bool valid_ = true;
+    bool oom_ = false;
 public:
     bool init_valid() const noexcept override { return valid_ && kt_ != nullptr; }
+    bool init_oom() const noexcept override { return oom_; }
 
     PortableLCHGF256(const ScheduleConfig& sc, const PortableKernelTable* kt)
         : cfg_(sc), kt_(kt) {
@@ -2541,7 +2569,11 @@ public:
                 (static_cast<uint64_t>(primary_dim) * static_cast<uint64_t>(spill_d_) <= 131072u);
             if (profile_ == PortableProfile::HighRate) {
                 if (spill_use_cauchy_) {
-                    spill_cauchy_.assign(static_cast<size_t>(M_) * spill_d_, 0u);
+                    if (!spill_cauchy_.try_assign(static_cast<size_t>(M_) * spill_d_, uint8_t{0u})) {
+                        oom_ = true;
+                        valid_ = false;
+                        return;
+                    }
                     std::array<uint8_t, 32> inv_den_j{};
                     for (uint32_t j = 0; j < spill_d_; ++j) {
                         uint8_t prod = 1u;
@@ -2568,8 +2600,11 @@ public:
                             if (x != e) logs[x] += kGF256Tables.log_table[subspace_pt_[x ^ e]];
                         }
                     }
-                    mini_lam_surv_.resize(spill_d_);
-                    mini_inv_lam_d_.resize(M_);
+                    if (!mini_lam_surv_.try_resize(spill_d_) || !mini_inv_lam_d_.try_resize(M_)) {
+                        oom_ = true;
+                        valid_ = false;
+                        return;
+                    }
                     for (uint32_t j = 0; j < spill_d_; ++j) {
                         mini_lam_surv_[j] = kGF256Tables.exp_table[logs[M_ + j] % kModulus8];
                     }
@@ -2579,7 +2614,11 @@ public:
                 }
             } else {
                 if (spill_use_cauchy_) {
-                    spill_cauchy_.assign(static_cast<size_t>(spill_d_) * K_, 0u);
+                    if (!spill_cauchy_.try_assign(static_cast<size_t>(spill_d_) * K_, uint8_t{0u})) {
+                        oom_ = true;
+                        valid_ = false;
+                        return;
+                    }
                     std::array<uint8_t, 32> inv_den_j{};
                     for (uint32_t j = 0; j < spill_d_; ++j) {
                         uint8_t prod = 1u;
@@ -2610,8 +2649,11 @@ public:
                             if (x != e) logs[x] += kGF256Tables.log_table[subspace_pt_[x ^ e]];
                         }
                     }
-                    mini_lam_surv_.resize(K_);
-                    mini_inv_lam_d_.resize(spill_d_);
+                    if (!mini_lam_surv_.try_resize(K_) || !mini_inv_lam_d_.try_resize(spill_d_)) {
+                        oom_ = true;
+                        valid_ = false;
+                        return;
+                    }
                     for (uint32_t i = 0; i < K_; ++i) {
                         mini_lam_surv_[i] = kGF256Tables.exp_table[logs[i] % kModulus8];
                     }
@@ -2625,9 +2667,18 @@ public:
         // once via Montgomery batch inversion instead of per-tile inside decode (XFER-14).
         {
             const uint32_t num_blocks = n_par_ / block_;
-            block_factor_.assign(num_blocks, 0u);
+            if (!block_factor_.try_assign(num_blocks, uint8_t{0u})) {
+                oom_ = true;
+                valid_ = false;
+                return;
+            }
             if (num_blocks > 1u) {
-                std::vector<uint8_t> dens(num_blocks - 1u), inv_dens(num_blocks - 1u);
+                NothrowVec<uint8_t> dens, inv_dens;
+                if (!dens.try_resize(num_blocks - 1u) || !inv_dens.try_resize(num_blocks - 1u)) {
+                    oom_ = true;
+                    valid_ = false;
+                    return;
+                }
                 for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
                     dens[blk - 1u] = eval_s(block_dim_, subspace_pt_[blk * block_]);
                 }
@@ -4689,7 +4740,7 @@ private:
     std::array<uint8_t, 256> subspace_pt_{};
     std::array<int64_t, 256> fwht_log_g_{};
     std::array<int32_t, 256> fwht_log_g32_{};
-    std::vector<uint8_t> spill_cauchy_, mini_lam_surv_, mini_inv_lam_d_, block_factor_;
+    NothrowVec<uint8_t> spill_cauchy_, mini_lam_surv_, mini_inv_lam_d_, block_factor_;
 };
 
 // ============================================================================
@@ -4698,8 +4749,10 @@ private:
 
 class PortableTowerLCH final : public IErasureCodec {
     bool valid_ = true;
+    bool oom_ = false;
 public:
     bool init_valid() const noexcept override { return valid_ && kt_ != nullptr; }
+    bool init_oom() const noexcept override { return oom_; }
 
     PortableTowerLCH(const ScheduleConfig& sc, const PortableKernelTable* kt)
         : cfg_(sc), kt_(kt) {
@@ -4805,7 +4858,11 @@ public:
         n_dim_ = log2_pow2_u32(n_par_);
         block_dim_ = log2_pow2_u32(block_);
 
-        subspace_pt_.assign(n_par_, 0u);
+        if (!subspace_pt_.try_assign(n_par_, uint16_t{0u})) {
+            oom_ = true;
+            valid_ = false;
+            return;
+        }
         for (uint32_t bit = 0; bit < n_dim_; ++bit) {
             const uint32_t w = uint32_t{1} << bit;
             const uint16_t vb = basis_v_[bit];
@@ -4814,14 +4871,18 @@ public:
 
         for (uint32_t st = 0; st < n_dim_; ++st) {
             const uint32_t num_cosets = n_par_ >> (st + 1u);
-            std::vector<uint16_t> raw(num_cosets, 0u);
+            NothrowVec<uint16_t> raw;
+            if (!raw.try_assign(num_cosets, uint16_t{0u}) || !stage_tw_[st].try_resize(num_cosets)) {
+                oom_ = true;
+                valid_ = false;
+                return;
+            }
             raw[0] = sbar_gamma_[st];
             for (uint32_t b_idx = 0; b_idx < (n_dim_ - st - 1u); ++b_idx) {
                 const uint32_t w = uint32_t{1} << b_idx;
                 const uint16_t delta = sbar_basis_[st][st + 1u + b_idx];
                 for (uint32_t i = 0; i < w; ++i) raw[i + w] = static_cast<uint16_t>(raw[i] ^ delta);
             }
-            stage_tw_[st].resize(num_cosets);
             for (uint32_t i = 0; i < num_cosets; ++i) stage_tw_[st][i] = make_tower_twiddle(raw[i], alpha_);
         }
 
@@ -4847,9 +4908,18 @@ public:
         pure_gf8_st2_lo1024_ = check_pure_gf8(2u, 10u);
 
         log_exp_ = get_portable_tower_log_exp(alpha_);
+        if (!log_exp_) {
+            oom_ = true;
+            valid_ = false;
+            return;
+        }
         if (M_ > 0u && !(profile_ == PortableProfile::HighRate && M_ == 1u)) {
-            subspace_log_.assign(n_par_, 0u);
-            active_walsh_kernel_.assign(n_par_, 0u);
+            if (!subspace_log_.try_assign(n_par_, uint16_t{0u}) ||
+                !active_walsh_kernel_.try_assign(n_par_, uint16_t{0u})) {
+                oom_ = true;
+                valid_ = false;
+                return;
+            }
             for (uint32_t i = 1u; i < n_par_; ++i) {
                 const uint16_t lg = log_exp_->log_tbl[subspace_pt_[i]];
                 subspace_log_[i] = lg;
@@ -4868,7 +4938,14 @@ public:
                 (static_cast<uint64_t>(primary_dim) * static_cast<uint64_t>(spill_d_) <= 131072u);
             if (profile_ == PortableProfile::HighRate) {
                 if (spill_use_cauchy_) {
-                    spill_cauchy_tw_.resize(static_cast<size_t>(M_) * spill_d_);
+                    const size_t total = static_cast<size_t>(M_) * spill_d_;
+                    NothrowVec<uint16_t> diffs, inv_diffs;
+                    if (!spill_cauchy_tw_.try_resize(total) ||
+                        !diffs.try_resize(total) || !inv_diffs.try_resize(total)) {
+                        oom_ = true;
+                        valid_ = false;
+                        return;
+                    }
                     std::array<uint16_t, 32> den_j{}, inv_den_j{};
                     for (uint32_t j = 0; j < spill_d_; ++j) {
                         uint16_t prod = 1u;
@@ -4878,8 +4955,6 @@ public:
                         den_j[j] = prod;
                     }
                     gf16_montgomery_batch_inv(den_j.data(), inv_den_j.data(), spill_d_, alpha_);
-                    const size_t total = static_cast<size_t>(M_) * spill_d_;
-                    std::vector<uint16_t> diffs(total), inv_diffs(total);
                     for (uint32_t i = 0; i < M_; ++i) {
                         for (uint32_t j = 0; j < spill_d_; ++j) {
                             diffs[static_cast<size_t>(i) * spill_d_ + j] = subspace_pt_[i ^ (M_ + j)];
@@ -4899,18 +4974,23 @@ public:
                         }
                     }
                 } else {
-                    std::vector<uint16_t> blk_kernel(block_, 0u);
+                    NothrowVec<uint16_t> blk_kernel, logs;
+                    if (!blk_kernel.try_assign(block_, uint16_t{0u}) ||
+                        !logs.try_assign(block_, uint16_t{0u}) ||
+                        !mini_lam_surv_tw_.try_resize(spill_d_) ||
+                        !mini_inv_lam_d_tw_.try_resize(M_)) {
+                        oom_ = true;
+                        valid_ = false;
+                        return;
+                    }
                     for (uint32_t i = 1u; i < block_; ++i) blk_kernel[i] = subspace_log_[i];
                     run_fwht_65535(blk_kernel.data(), block_);
                     const uint16_t inv_b = static_cast<uint16_t>((kOrder16 / block_) % kModulus16);
                     for (uint32_t i = 0; i < block_; ++i) blk_kernel[i] = mul_mod_65535(blk_kernel[i], inv_b);
-                    std::vector<uint16_t> logs(block_, 0u);
                     for (uint32_t i = 0; i < M_; ++i) logs[i] = 1u;
                     run_fwht_65535(logs.data(), block_);
                     run_fwht_mul_65535(logs.data(), blk_kernel.data(), block_);
                     run_fwht_65535(logs.data(), block_);
-                    mini_lam_surv_tw_.resize(spill_d_);
-                    mini_inv_lam_d_tw_.resize(M_);
                     for (uint32_t j = 0; j < spill_d_; ++j) {
                         mini_lam_surv_tw_[j] = make_tower_twiddle(log_exp_->exp_tbl[logs[M_ + j]], alpha_);
                     }
@@ -4921,7 +5001,15 @@ public:
                 }
             } else {
                 if (spill_use_cauchy_) {
-                    spill_cauchy_tw_.resize(static_cast<size_t>(spill_d_) * K_);
+                    const size_t total = static_cast<size_t>(spill_d_) * K_;
+                    NothrowVec<uint16_t> num_i, diffs, inv_diffs;
+                    if (!spill_cauchy_tw_.try_resize(total) ||
+                        !num_i.try_assign(K_, uint16_t{1u}) ||
+                        !diffs.try_resize(total) || !inv_diffs.try_resize(total)) {
+                        oom_ = true;
+                        valid_ = false;
+                        return;
+                    }
                     std::array<uint16_t, 32> den_j{}, inv_den_j{};
                     for (uint32_t j = 0; j < spill_d_; ++j) {
                         uint16_t prod = 1u;
@@ -4931,7 +5019,6 @@ public:
                         den_j[j] = prod;
                     }
                     gf16_montgomery_batch_inv(den_j.data(), inv_den_j.data(), spill_d_, alpha_);
-                    std::vector<uint16_t> num_i(K_, 1u);
                     for (uint32_t i = 0; i < K_; ++i) {
                         uint16_t p = 1u;
                         for (uint32_t l = 0; l < spill_d_; ++l) {
@@ -4939,8 +5026,6 @@ public:
                         }
                         num_i[i] = p;
                     }
-                    const size_t total = static_cast<size_t>(spill_d_) * K_;
-                    std::vector<uint16_t> diffs(total), inv_diffs(total);
                     for (uint32_t j = 0; j < spill_d_; ++j) {
                         for (uint32_t i = 0; i < K_; ++i) {
                             diffs[static_cast<size_t>(j) * K_ + i] = subspace_pt_[(K_ + j) ^ i];
@@ -4956,18 +5041,23 @@ public:
                         }
                     }
                 } else {
-                    std::vector<uint16_t> blk_kernel(block_, 0u);
+                    NothrowVec<uint16_t> blk_kernel, logs;
+                    if (!blk_kernel.try_assign(block_, uint16_t{0u}) ||
+                        !logs.try_assign(block_, uint16_t{0u}) ||
+                        !mini_lam_surv_tw_.try_resize(K_) ||
+                        !mini_inv_lam_d_tw_.try_resize(spill_d_)) {
+                        oom_ = true;
+                        valid_ = false;
+                        return;
+                    }
                     for (uint32_t i = 1u; i < block_; ++i) blk_kernel[i] = subspace_log_[i];
                     run_fwht_65535(blk_kernel.data(), block_);
                     const uint16_t inv_b = static_cast<uint16_t>((kOrder16 / block_) % kModulus16);
                     for (uint32_t i = 0; i < block_; ++i) blk_kernel[i] = mul_mod_65535(blk_kernel[i], inv_b);
-                    std::vector<uint16_t> logs(block_, 0u);
                     for (uint32_t i = K_; i < block_; ++i) logs[i] = 1u;
                     run_fwht_65535(logs.data(), block_);
                     run_fwht_mul_65535(logs.data(), blk_kernel.data(), block_);
                     run_fwht_65535(logs.data(), block_);
-                    mini_lam_surv_tw_.resize(K_);
-                    mini_inv_lam_d_tw_.resize(spill_d_);
                     for (uint32_t i = 0; i < K_; ++i) {
                         mini_lam_surv_tw_[i] = make_tower_twiddle(log_exp_->exp_tbl[logs[i]], alpha_);
                     }
@@ -4982,10 +5072,19 @@ public:
         // once via Montgomery batch inversion instead of per-tile inside decode (XFER-14).
         if (M_ > 0u) {
             const uint32_t num_blocks = n_par_ / block_;
-            block_factor_.assign(num_blocks, 0u);
-            block_factor_tw_.resize(num_blocks);
+            if (!block_factor_.try_assign(num_blocks, uint16_t{0u}) ||
+                !block_factor_tw_.try_resize(num_blocks)) {
+                oom_ = true;
+                valid_ = false;
+                return;
+            }
             if (num_blocks > 1u) {
-                std::vector<uint16_t> dens(num_blocks - 1u), inv_dens(num_blocks - 1u);
+                NothrowVec<uint16_t> dens, inv_dens;
+                if (!dens.try_resize(num_blocks - 1u) || !inv_dens.try_resize(num_blocks - 1u)) {
+                    oom_ = true;
+                    valid_ = false;
+                    return;
+                }
                 for (uint32_t blk = 1u; blk < num_blocks; ++blk) {
                     dens[blk - 1u] = eval_s(block_dim_, subspace_pt_[blk * block_]);
                 }
@@ -7137,10 +7236,10 @@ private:
     std::array<uint16_t, 17> c_{};
     std::array<TowerTwiddle, 16> deriv_tw_{};
     std::array<std::array<uint16_t, 16>, 16> sbar_basis_{};
-    std::array<std::vector<TowerTwiddle>, 16> stage_tw_{};
-    std::vector<uint16_t> subspace_pt_, subspace_log_, active_walsh_kernel_, block_factor_;
+    std::array<NothrowVec<TowerTwiddle>, 16> stage_tw_{};
+    NothrowVec<uint16_t> subspace_pt_, subspace_log_, active_walsh_kernel_, block_factor_;
     const PortableTowerLogExp* log_exp_ = nullptr;
-    std::vector<TowerTwiddle> spill_cauchy_tw_, mini_lam_surv_tw_, mini_inv_lam_d_tw_, block_factor_tw_;
+    NothrowVec<TowerTwiddle> spill_cauchy_tw_, mini_lam_surv_tw_, mini_inv_lam_d_tw_, block_factor_tw_;
 };
 
 }  // namespace
@@ -7177,7 +7276,11 @@ const PortableKernelTable* get_portable_kernels_for_isa(CheetahCpuIsa isa) noexc
 }
 
 std::unique_ptr<IErasureCodec> make_portable_codec(const ScheduleConfig& sc,
-                                                   CheetahCpuIsa isa) {
+                                                   CheetahCpuIsa isa,
+                                                   bool* out_oom,
+                                                   bool* out_invalid) {
+    if (out_oom) *out_oom = false;
+    if (out_invalid) *out_invalid = false;
     const PortableKernelTable* kt = get_portable_kernels_for_isa(isa);
     if (!kt) {
         return nullptr;
@@ -7204,9 +7307,19 @@ std::unique_ptr<IErasureCodec> make_portable_codec(const ScheduleConfig& sc,
             }
             break;
         default:
+            if (out_invalid) *out_invalid = true;
             return nullptr;
     }
-    if (!codec || !codec->init_valid()) {
+    if (!codec) {
+        if (out_oom) *out_oom = true;
+        return nullptr;
+    }
+    if (!codec->init_valid()) {
+        if (codec->init_oom()) {
+            if (out_oom) *out_oom = true;
+        } else {
+            if (out_invalid) *out_invalid = true;
+        }
         return nullptr;
     }
     return codec;

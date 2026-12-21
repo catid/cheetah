@@ -1059,7 +1059,7 @@ public:
         FailPreflight = 1,          // preflight_encode_slice_zero_null returns false
         FailPass1Call = 2,          // encode_slice_zero_null returns InternalError on target_call
         FailPass2ReturnError = 3,   // encode_slice_zero_null returns InternalError on Pass-2 replay
-        FailPass2Throw = 4,         // encode_slice_zero_null throws std::runtime_error on Pass-2 replay
+        FailPass2InvalidArgs = 4,   // encode_slice_zero_null returns InvalidArguments on Pass-2 replay
     };
 
     explicit FaultInjectCodec(std::unique_ptr<IErasureCodec> inner)
@@ -1150,7 +1150,7 @@ public:
             pass2_faults_injected_.fetch_add(1u, std::memory_order_relaxed);
             return CodecStatus::InternalError;
         }
-        if (mode_ == FaultMode::FailPass2Throw && c >= trigger_call_) {
+        if (mode_ == FaultMode::FailPass2InvalidArgs && c >= trigger_call_) {
             pass2_faults_injected_.fetch_add(1u, std::memory_order_relaxed);
             return CodecStatus::InvalidArguments;
         }
@@ -1296,32 +1296,32 @@ void test_t51_bug17_mode2_atomicity(CheetahCpuIsa isa, PinnedThreadPool* pool) {
             CHECK(fcodec.encode_slice_calls() >= trig && fcodec.pass2_faults_injected() >= 1u);
         }
 
-        // Path B (e = 20 > 16) with Pass-2 replay throwing std::runtime_error mid-commit (trigger=5)!
+        // Path B (e = 20 > 16) with Pass-2 replay returning InvalidArguments mid-commit (trigger=5)!
         {
             std::vector<CorruptionSpec> e20;
             for (uint32_t i = 0u; i < 20u; ++i) {
                 e20.push_back({i * 3u, (i % 3u) * tile, 64u, 70u + i});
             }
             for (uint32_t trig : {4u, 5u}) {
-                fcodec.arm(FaultInjectCodec::FaultMode::FailPass2Throw, trig);
+                fcodec.arm(FaultInjectCodec::FaultMode::FailPass2InvalidArgs, trig);
                 run_correct_case(&fcodec, isa, S, {}, e20,
                                  CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 24u, pool, 0xB170Au + trig);
                 CHECK(fcodec.encode_slice_calls() >= trig && fcodec.pass2_faults_injected() >= 1u);
             }
         }
 
-        // (g) Whitebox BUG-17 Fault Injection: Pass-2 replay THROWS std::runtime_error on ALGO-06,
+        // (g) Whitebox BUG-17 Fault Injection: Pass-2 replay returns InvalidArguments on ALGO-06,
         //     Path A (trigger=4 & mid-commit trigger=5), AND mixed erasures + errors (s=4, e=2, trigger=5)
-        //     -> caught by encode_slice_zero_null_noexcept, heals all shards + recovered_* bit-exact!
+        //     -> handled by encode_slice_zero_null_noexcept fallback, heals all shards + recovered_* bit-exact!
         for (uint32_t trig : {4u, 5u}) {
-            fcodec.arm(FaultInjectCodec::FaultMode::FailPass2Throw, trig);
+            fcodec.arm(FaultInjectCodec::FaultMode::FailPass2InvalidArgs, trig);
             run_correct_case(&fcodec, isa, S, {},
                              {{55u, 0u, 128u, 40u + trig}, {55u, tile, 128u, 41u + trig},
                               {55u, 2u * tile, 128u, 42u + trig}},
                              CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xB170Bu + trig);
             CHECK(fcodec.encode_slice_calls() >= trig && fcodec.pass2_faults_injected() >= 1u);
 
-            fcodec.arm(FaultInjectCodec::FaultMode::FailPass2Throw, trig);
+            fcodec.arm(FaultInjectCodec::FaultMode::FailPass2InvalidArgs, trig);
             run_correct_case(&fcodec, isa, S, {},
                              {{55u, 0u, 128u, 43u + trig}, {66u, tile, 128u, 44u + trig},
                               {55u, 2u * tile, 128u, 45u + trig}},
@@ -1329,7 +1329,7 @@ void test_t51_bug17_mode2_atomicity(CheetahCpuIsa isa, PinnedThreadPool* pool) {
             CHECK(fcodec.encode_slice_calls() >= trig && fcodec.pass2_faults_injected() >= 1u);
         }
 
-        fcodec.arm(FaultInjectCodec::FaultMode::FailPass2Throw, 5u);
+        fcodec.arm(FaultInjectCodec::FaultMode::FailPass2InvalidArgs, 5u);
         run_correct_case(&fcodec, isa, S, {0u, 10u, K + 2u, K + 15u},
                          {{55u, 0u, 128u, 51u}, {66u, tile, 128u, 52u}, {55u, 2u * tile, 128u, 53u}},
                          CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 4u, pool, 0xB1716u);
@@ -4810,17 +4810,35 @@ int main(int argc, char** argv) {
     // asserting identical CheetahErrorReport and byte-for-byte identical repaired shards!
     {
         std::vector<CheetahCpuIsa> cmp_isas;
-        cmp_isas.push_back(CHEETAH_ISA_SCALAR);
+        auto add_cmp_isa = [&](CheetahCpuIsa cand) {
+            if (cand == CHEETAH_ISA_SCALAR || host_supports_isa(cand)) {
+                if (std::find(cmp_isas.begin(), cmp_isas.end(), cand) == cmp_isas.end()) {
+                    cmp_isas.push_back(cand);
+                }
+            }
+        };
+        add_cmp_isa(CHEETAH_ISA_SCALAR);
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        add_cmp_isa(CHEETAH_ISA_SSSE3);
+        add_cmp_isa(CHEETAH_ISA_AVX2);
+        add_cmp_isa(CHEETAH_ISA_AVX2_GFNI);
 # if defined(CHEETAH_HAS_AVX512_PORTABLE)
-        if (host_supports_isa(CHEETAH_ISA_AVX512) && isa != CHEETAH_ISA_AVX512) {
-            cmp_isas.push_back(CHEETAH_ISA_AVX512);
-        }
+        add_cmp_isa(CHEETAH_ISA_AVX512);
+# endif
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+        add_cmp_isa(CHEETAH_ISA_AVX512_GFNI);
 # endif
 #endif
-        if (isa != CHEETAH_ISA_SCALAR) {
-            cmp_isas.push_back(isa);
-        }
+#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+        add_cmp_isa(CHEETAH_ISA_NEON);
+# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
+        add_cmp_isa(CHEETAH_ISA_NEON_SHA3);
+# endif
+# if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
+        add_cmp_isa(CHEETAH_ISA_SVE2);
+# endif
+#endif
+        add_cmp_isa(isa);
         if (cmp_isas.size() >= 2u) {
             std::printf("[CrossISA] Verifying Scalar == AVX512 == host ISA parity (Mode-1 & Mode-2)...\n");
             auto check_cross_isa = [&](ShardECFamily fam,

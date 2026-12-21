@@ -650,9 +650,9 @@ fs::path path_from_utf8(std::string_view sv) {
 // plan and CLI allocations BEFORE cheetah_plan_create allocates.
 bool estimate_plan_mem_bytes(uint32_t k, uint32_t r, CheetahEngine engine, uint64_t& out_bytes) noexcept {
     const uint64_t n = static_cast<uint64_t>(k) + static_cast<uint64_t>(r);
-    // CLI vectors: up to 4 pointer arrays (c_orig/m_orig/c_rec/m_rec/out_ptrs) + present/dirty flags.
+    // CLI vectors + CliStageBuffers (shards_mut, shards_ro, erased + orig/rec/out ptrs & flags, >= 49N B on LP64).
     uint64_t cli_overhead = 0u;
-    if (!checked_mul_u64(n, static_cast<uint64_t>(4u * sizeof(void*) + 8u), cli_overhead)) {
+    if (!checked_mul_u64(n, static_cast<uint64_t>(7u * sizeof(void*) + 16u), cli_overhead)) {
         return false;
     }
     uint64_t tables = 0u;

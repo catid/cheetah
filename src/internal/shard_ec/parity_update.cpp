@@ -524,23 +524,28 @@ CHEETAH_NOINLINE void execute_1src_gf8_replace_equal_head_tile(const PuPanelExec
                                                                const uint8_t* base_b,
                                                                size_t pos,
                                                                size_t tile4k) noexcept {
-    alignas(64) uint8_t stack_delta[kUpdateTileBytes];
-    detail_pu_leaf::pu_kt_mem_xor3(*c->kt, stack_delta, base_a + pos, base_b + pos, tile4k);
-    if (detail_pu_leaf::pu_kt_or_reduce(*c->kt, stack_delta, tile4k) == 0u) {
-        return;
-    }
-    for (uint32_t rl = 0u; rl < c->r_cnt; rl += 8u) {
-        const uint32_t r_take = std::min<uint32_t>(8u, c->r_cnt - rl);
-        const uint32_t r = c->r_lo + rl;
-        uint8_t* dsts8[8] = {};
-        uint8_t coeffs8[8] = {};
-        for (uint32_t k = 0u; k < r_take; ++k) {
-            dsts8[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + pos;
-            coeffs8[k] = static_cast<uint8_t>(c->coeff_panel[rl + k]);
+    constexpr size_t kSub = 1024u;
+    alignas(64) uint8_t stack_delta[kSub];
+    for (size_t sub_off = 0u; sub_off < tile4k; sub_off += kSub) {
+        const size_t sub = std::min<size_t>(kSub, tile4k - sub_off);
+        const size_t cur = pos + sub_off;
+        detail_pu_leaf::pu_kt_mem_xor3(*c->kt, stack_delta, base_a + cur, base_b + cur, sub);
+        if (detail_pu_leaf::pu_kt_or_reduce(*c->kt, stack_delta, sub) == 0u) {
+            continue;
         }
-        const bool r0_ones = (c->row0_is_ones && c->r_lo == 0u && rl == 0u);
-        detail_pu_leaf::pu_gf8_mac_rmw_1src_8out(
-            c->isa_tier, *c->kt, dsts8, r_take, stack_delta, nullptr, coeffs8, r0_ones, tile4k);
+        for (uint32_t rl = 0u; rl < c->r_cnt; rl += 8u) {
+            const uint32_t r_take = std::min<uint32_t>(8u, c->r_cnt - rl);
+            const uint32_t r = c->r_lo + rl;
+            uint8_t* dsts8[8] = {};
+            uint8_t coeffs8[8] = {};
+            for (uint32_t k = 0u; k < r_take; ++k) {
+                dsts8[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + cur;
+                coeffs8[k] = static_cast<uint8_t>(c->coeff_panel[rl + k]);
+            }
+            const bool r0_ones = (c->row0_is_ones && c->r_lo == 0u && rl == 0u);
+            detail_pu_leaf::pu_gf8_mac_rmw_1src_8out(
+                c->isa_tier, *c->kt, dsts8, r_take, stack_delta, nullptr, coeffs8, r0_ones, sub);
+        }
     }
 }
 
@@ -1315,15 +1320,8 @@ CHEETAH_NOINLINE void exec_sorted_unique_wave(const PuBatchEntryArgs* e,
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((aligned(64)))
 #endif
-CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e) noexcept {
-    UpdateWorkspaceView ws_view{};
-    const CheetahResult vrc = validate_and_carve_update_batch(
-        e->codec, e->plan_span, e->K, e->R, e->granularity, e->col_cache, e->col_cache_bytes,
-        e->buffer_bytes, e->num_updates, e->updates, e->recovery_data,
-        e->workspace, e->workspace_bytes, ws_view);
-    if (vrc != CHEETAH_SUCCESS || e->num_updates == 0u || e->R == 0u) {
-        return vrc;
-    }
+CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e,
+                                                       UpdateWorkspaceView& ws_view) noexcept {
 
     const ShardECWireDescriptor desc = detail_pu_leaf::pu_codec_describe(e->codec);
     if (desc.family == ShardECFamily::Unsupported || desc.is_midrate_full ||
@@ -1366,15 +1364,48 @@ CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e
         return CHEETAH_SUCCESS;
     }
 
-    CheetahParityUpdate stack_sorted[64];
-    CheetahParityUpdate stack_wave[64];
-    UpdateDupRun stack_runs[33];
-    CheetahParityUpdate* sorted_buf =
-        (e->num_updates <= 64u) ? stack_sorted : ws_view.sorted_updates_a;
-    CheetahParityUpdate* wave_buf =
-        (e->num_updates <= 64u) ? stack_wave : ws_view.sorted_updates_b;
-    UpdateDupRun* runs =
-        (e->num_updates <= 64u) ? stack_runs : ws_view.dup_runs;
+    if (e->num_updates <= 64u) {
+        CheetahParityUpdate stack_sorted[64];
+        uint32_t rem = 0u;
+        for (uint32_t u = 0u; u < e->num_updates; ++u) {
+            const CheetahParityUpdate& d = e->updates[u];
+            if ((d.old_data != nullptr) && d.old_data == d.new_data) {
+                continue;
+            }
+            stack_sorted[rem++] = d;
+        }
+        heapsort_parity_updates(stack_sorted, rem);
+        while (rem > 0u) {
+            uint32_t w_cnt = 1u;
+            uint32_t last_idx = stack_sorted[0].original_index;
+            for (uint32_t i = 1u; i < rem; ++i) {
+                if (stack_sorted[i].original_index != last_idx) {
+                    last_idx = stack_sorted[i].original_index;
+                    if (i != w_cnt) {
+                        const CheetahParityUpdate tmp = stack_sorted[w_cnt];
+                        stack_sorted[w_cnt] = stack_sorted[i];
+                        stack_sorted[i] = tmp;
+                    }
+                    ++w_cnt;
+                }
+            }
+            exec_sorted_unique_wave(e, desc, kt, L, num_bulk_tiles, ws_view, stack_sorted, w_cnt, w_cnt);
+            const uint32_t left = rem - w_cnt;
+            if (left == 0u) break;
+            for (uint32_t i = 0u; i < left; ++i) {
+                stack_sorted[i] = stack_sorted[w_cnt + i];
+            }
+            rem = left;
+            if (rem > 1u) {
+                heapsort_parity_updates(stack_sorted, rem);
+            }
+        }
+        return CHEETAH_SUCCESS;
+    }
+
+    CheetahParityUpdate* sorted_buf = ws_view.sorted_updates_a;
+    CheetahParityUpdate* wave_buf = ws_view.sorted_updates_b;
+    UpdateDupRun* runs = ws_view.dup_runs;
     if (!sorted_buf || !wave_buf || !runs) {
         return CHEETAH_INTERNAL_ERROR;
     }
@@ -1508,11 +1539,19 @@ CheetahResult execute_plan_update_parity_batch(const IErasureCodec* codec,
                                                void* workspace,
                                                size_t workspace_bytes,
                                                PinnedThreadPool* pool) noexcept {
+    UpdateWorkspaceView ws_view{};
+    const CheetahResult vrc = validate_and_carve_update_batch(
+        codec, plan_span, K, R, granularity, col_cache, col_cache_bytes,
+        buffer_bytes, num_updates, updates, recovery_data,
+        workspace, workspace_bytes, ws_view);
+    if (vrc != CHEETAH_SUCCESS || num_updates == 0u || R == 0u) {
+        return vrc;
+    }
     const PuBatchEntryArgs e{
         codec, plan_span, col_cache, col_cache_bytes, buffer_bytes, updates, recovery_data,
         workspace, workspace_bytes, pool, K, R, num_updates, resolved_isa, granularity
     };
-    return exec_update_batch_entry(&e);
+    return exec_update_batch_entry(&e, ws_view);
 }
 
 }  // namespace cheetah_core::parity_update

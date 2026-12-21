@@ -359,7 +359,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
                     CHEETAH_RECOVER_DATA_ONLY, erased parity slots `shards[K..K+R-1]` are not
                     written and may be NULL.
    - erased:        required array of N bytes (`0` = surviving, any non-zero byte = erased);
-                    total erased count s must satisfy s <= R (else CHEETAH_TOO_MANY_ERASURES).
+                    total erased count s must satisfy s <= R (else CHEETAH_NEED_MORE_DATA).
    - recover_flags: CHEETAH_RECOVER_DATA_ONLY (0) or CHEETAH_RECOVER_ALL (1), optionally ORed
                     with CHEETAH_FLAG_PREVALIDATED. */
 CHEETAH_EXPORT CheetahResult cheetah_plan_recover(const CheetahPlan* plan,
@@ -392,8 +392,8 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_verify(const CheetahPlan* plan,
                  NULL when 0 erasures are present).
    - out_report: required non-NULL CheetahErrorReport receiving sorted corrupted shard indices
                  in [0, N), full `num_errors`, `num_erasures`, and CHEETAH_REPORT_TRUNCATED
-                 if `num_errors > max_locations`. Returns CHEETAH_UNCORRECTABLE if syndromes
-                 exceed the unique bounded-distance radius `2*e + s <= R`. */
+                 if `num_errors > max_locations`. Returns CHEETAH_UNCORRECTABLE whenever no
+                 codeword lies within the bounded-distance radius `2*e + s <= R`. */
 CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
                                                  size_t shard_bytes,
                                                  const void* const* shards,
@@ -414,8 +414,9 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
                         random multi-byte shard corruptions; requires full simultaneous key-equation
                         column rank and full-stripe syndrome verification before committing any write
                         (returns CHEETAH_UNCORRECTABLE with 0 shard mutations whenever ambiguous).
-                        Without this flag, decoding enforces deterministic unique bounded-distance
-                        `2*e + s <= R`.
+                        Without this flag, decoding enforces bounded-distance `2*e + s <= R`
+                        (returning CHEETAH_UNCORRECTABLE whenever no codeword lies within distance
+                        `floor((R - s)/2)` of the surviving stripe).
                       * CHEETAH_FLAG_PREVALIDATED: trusted-caller span prevalidation fastpath.
    - out_report:    optional CheetahErrorReport (may be NULL). */
 CHEETAH_EXPORT CheetahResult cheetah_plan_correct(const CheetahPlan* plan,

@@ -177,10 +177,13 @@ struct PreparedRepairPlan {
 
 // 7.5a Shared Immutable Multi-Stripe Decode Plan handle:
 //   A read-only `std::shared_ptr<const PreparedRepairPlan>` intended to be shared
-//   across lockstep multi-chunk stripes with zero per-stripe locator/matrix rebuilds
-//   and zero synchronization overhead on the plan itself. Concurrent callers MUST pass
-//   disjoint writable outputs, disjoint `CodecWorkspace` instances, and `pool == nullptr`
-//   (or disjoint / externally-serialized `PinnedThreadPool*` instances).
+//   across lockstep multi-chunk stripes without per-stripe erasure-locator inversion
+//   (except GF(2^16) shapes whose coefficient/twiddle tables exceed the 4 MiB cap
+//   `kPreparedDirectMaxCoeffBytes`, which fall back to workspace-resident `FallbackDecode`
+//   or streaming twiddle reconstruction to bound persistent plan memory) and zero synchronization
+//   overhead on the plan itself. Concurrent callers MUST pass disjoint writable outputs,
+//   disjoint `CodecWorkspace` instances, and `pool == nullptr` (or disjoint /
+//   externally-serialized `PinnedThreadPool*` instances).
 using SharedDecodePlan = std::shared_ptr<const PreparedRepairPlan>;
 
 // Validate `erased_mask` and populate canonical geometry & index vectors in `out`.
@@ -269,8 +272,8 @@ inline CodecStatus build_repair_descriptor(uint32_t K,
 // Contract for custom `prepare` hooks:
 //   - On `CodecStatus::Ok`, MUST set `out_plan.owner_codec = static_cast<const void*>(codec)`
 //     and `out_plan.codec_tag = static_cast<uint64_t>(codec->family())` with `out_plan.valid() == true`.
-//   - `IErasureCodec::prepare_repair_plan()` stages into a temporary `PreparedRepairPlan`
-//     before assigning the caller's `out_plan`, preserving self-reprepare safety.
+//   - `build_repair_descriptor()` snapshots `erased_mask` before `IErasureCodec::prepare_repair_plan()`
+//     resets `out_plan` header/payload fields in place, preserving self-reprepare safety.
 struct RepairPlanVtable {
     size_t (*workspace_bytes)(const IErasureCodec* codec,
                               const void* ctx,

@@ -122,6 +122,18 @@ jobs:
             -DCHEETAH_WARNINGS_AS_ERRORS=ON
           cmake --build build-shared -j
           ctest --test-dir build-shared --output-on-failure
+          shared_so_dyn="$(readelf -d build-shared/libcheetah.so)"
+          if ! grep -F '(SONAME)' <<< "${shared_so_dyn}" | grep -Fq '[libcheetah.so.3]'; then
+            echo "FAIL: build-shared/libcheetah.so missing exact DT_SONAME [libcheetah.so.3]!"
+            echo "${shared_so_dyn}"
+            exit 1
+          fi
+          shared_test_dyn="$(readelf -d build-shared/cheetah_tests)"
+          if ! grep -F '(NEEDED)' <<< "${shared_test_dyn}" | grep -Fq '[libcheetah.so.3]'; then
+            echo "FAIL: build-shared/cheetah_tests missing exact DT_NEEDED [libcheetah.so.3]!"
+            echo "${shared_test_dyn}"
+            exit 1
+          fi
           python3 -B scripts/verify_simd_spills.py build-shared
           python3 -B tests/audit_isa.py build-shared --hooks-off --require-shared --check-linked-elfs -v
 
@@ -346,12 +358,23 @@ jobs:
           pc_ver="$(pkg-config --modversion cheetah)"
           echo "pkg-config shared cheetah version: ${pc_ver}"
           test "${pc_ver}" = "3.0.0"
+          installed_so="$(find /tmp/cheetah-shared-relocated -name 'libcheetah.so' | head -n 1)"
+          if [[ -z "${installed_so}" || ! -e "${installed_so}" ]]; then
+            echo "FAIL: could not locate installed libcheetah.so under /tmp/cheetah-shared-relocated"
+            exit 1
+          fi
+          so_dyn="$(readelf -d "${installed_so}")"
+          if ! grep -F '(SONAME)' <<< "${so_dyn}" | grep -Fq '[libcheetah.so.3]'; then
+            echo "FAIL: installed libcheetah.so missing exact DT_SONAME [libcheetah.so.3]!"
+            echo "${so_dyn}"
+            exit 1
+          fi
           cc -std=c11 -fshort-enums -Wall -Wextra -Werror /tmp/cheetah_pkg_src/c_consumer.c \
             $(pkg-config --cflags --libs cheetah) -o /tmp/pc_shared_smoke
-          ldd_out="$(ldd /tmp/pc_shared_smoke)"
-          if ! grep -Eq "libcheetah\.so\.3([^0-9]|$)" <<< "${ldd_out}"; then
-            echo "FAIL: shared pkg-config binary did not link SONAME libcheetah.so.3!"
-            echo "${ldd_out}"
+          pc_dyn="$(readelf -d /tmp/pc_shared_smoke)"
+          if ! grep -F '(NEEDED)' <<< "${pc_dyn}" | grep -Fq '[libcheetah.so.3]'; then
+            echo "FAIL: shared pkg-config binary missing exact DT_NEEDED [libcheetah.so.3]!"
+            echo "${pc_dyn}"
             exit 1
           fi
           /tmp/pc_shared_smoke
@@ -369,6 +392,12 @@ jobs:
           CXX=/nonexistent/no_cxx cmake -S /tmp/cm_shared_c -B /tmp/cm_shared_c/build \
             -DCMAKE_PREFIX_PATH=/tmp/cheetah-shared-relocated
           cmake --build /tmp/cm_shared_c/build -j
+          cm_c_dyn="$(readelf -d /tmp/cm_shared_c/build/c_consumer)"
+          if ! grep -F '(NEEDED)' <<< "${cm_c_dyn}" | grep -Fq '[libcheetah.so.3]'; then
+            echo "FAIL: shared CMake C consumer missing exact DT_NEEDED [libcheetah.so.3]!"
+            echo "${cm_c_dyn}"
+            exit 1
+          fi
           /tmp/cm_shared_c/build/c_consumer
 
           mkdir -p /tmp/cm_shared_cpp
@@ -383,6 +412,12 @@ jobs:
           cmake -S /tmp/cm_shared_cpp -B /tmp/cm_shared_cpp/build \
             -DCMAKE_PREFIX_PATH=/tmp/cheetah-shared-relocated
           cmake --build /tmp/cm_shared_cpp/build -j
+          cm_cpp_dyn="$(readelf -d /tmp/cm_shared_cpp/build/cpp_consumer)"
+          if ! grep -F '(NEEDED)' <<< "${cm_cpp_dyn}" | grep -Fq '[libcheetah.so.3]'; then
+            echo "FAIL: shared CMake C++ consumer missing exact DT_NEEDED [libcheetah.so.3]!"
+            echo "${cm_cpp_dyn}"
+            exit 1
+          fi
           /tmp/cm_shared_cpp/build/cpp_consumer
 
   python-package:

@@ -258,9 +258,15 @@ def cmd_heal(shard_dir: Path, output_file: Path) -> None:
     if shard_dir.is_symlink() or not shard_dir.is_dir():
         raise ValueError(f"invalid shard directory: {shard_dir}")
     resolved_dir = shard_dir.resolve()
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-    resolved_out = output_file.parent.resolve() / output_file.name
-    if resolved_out == resolved_dir or resolved_dir in resolved_out.parents:
+    resolved_out_pre = output_file.resolve(strict=False)
+    abs_dir = Path(os.path.abspath(shard_dir))
+    abs_out = Path(os.path.abspath(output_file))
+    if (
+        resolved_out_pre == resolved_dir
+        or resolved_dir in resolved_out_pre.parents
+        or abs_out == abs_dir
+        or abs_dir in abs_out.parents
+    ):
         raise ValueError(
             f"output_file ({output_file}) must not collide with shard directory ({shard_dir})"
         )
@@ -274,6 +280,13 @@ def cmd_heal(shard_dir: Path, output_file: Path) -> None:
             raise RuntimeError(f"missing repaired data shard {i}")
         repaired_data.append(s_i)
     restored = cheetah.join_bytes(repaired_data, orig_len)
+
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    resolved_out = output_file.parent.resolve() / output_file.name
+    if resolved_out == resolved_dir or resolved_dir in resolved_out.parents:
+        raise ValueError(
+            f"output_file ({output_file}) must not collide with shard directory ({shard_dir})"
+        )
 
     # Write output file exclusively first so an output path collision never mutates shard_dir.
     _atomic_write_bytes(output_file, restored, allow_replace=False)

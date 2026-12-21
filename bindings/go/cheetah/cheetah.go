@@ -617,11 +617,14 @@ func (a *AlignedBuf) Close() {
 }
 
 func (a *AlignedBuf) validateShardLocked(shardBytes int) (unsafe.Pointer, error) {
-	if a == nil || a.state == nil || a.state.closed || a.state.ptr == nil {
+	if a == nil || a.state == nil || a.state.closed {
 		return nil, fmt.Errorf("nil or closed shard buffer: %w", ErrInvalidArgument)
 	}
 	if a.state.n != shardBytes {
 		return nil, fmt.Errorf("shard buffer length %d != %d: %w", a.state.n, shardBytes, ErrInvalidSize)
+	}
+	if a.state.ptr == nil {
+		return nil, fmt.Errorf("nil shard buffer pointer: %w", ErrInvalidArgument)
 	}
 	return a.state.ptr, nil
 }
@@ -645,10 +648,11 @@ type scratchState struct {
 	updCap   int
 	errIdx   unsafe.Pointer // *C.uint32_t[errCap]
 	errCap   int
-	scalars  *C.cheetah_go_scalars_t
-	goErrIdx []uint32
-	lockBuf  []*alignedBufState
-	pin      runtime.Pinner
+	scalars     *C.cheetah_go_scalars_t
+	cAllocCount int
+	goErrIdx    []uint32
+	lockBuf     []*alignedBufState
+	pin         runtime.Pinner
 }
 
 func (s *scratchState) finalize() {
@@ -721,10 +725,11 @@ func (s *scratchState) ensureWsLocked(req int) (unsafe.Pointer, C.size_t, error)
 	}
 	s.wsPtr = p
 	s.wsCap = req
+	s.cAllocCount++
 	return s.wsPtr, C.size_t(s.wsCap), nil
 }
 
-func ensureCSlab(cur *unsafe.Pointer, curCap *int, need int, elemSize uintptr) ([]byte, error) {
+func ensureCSlab(cur *unsafe.Pointer, curCap *int, need int, elemSize uintptr, allocCounter *int) ([]byte, error) {
 	if need <= 0 {
 		return nil, nil
 	}
@@ -741,6 +746,9 @@ func ensureCSlab(cur *unsafe.Pointer, curCap *int, need int, elemSize uintptr) (
 		}
 		*cur = raw
 		*curCap = need
+		if allocCounter != nil {
+			*allocCounter++
+		}
 	}
 	return unsafe.Slice((*byte)(*cur), need*int(elemSize)), nil
 }
@@ -749,7 +757,7 @@ func (s *scratchState) ensurePtrsALocked(n int) ([]unsafe.Pointer, unsafe.Pointe
 	if n <= 0 {
 		return nil, nil, nil
 	}
-	if _, err := ensureCSlab(&s.ptrsA, &s.ptrsACap, n, unsafe.Sizeof(unsafe.Pointer(nil))); err != nil {
+	if _, err := ensureCSlab(&s.ptrsA, &s.ptrsACap, n, unsafe.Sizeof(unsafe.Pointer(nil)), &s.cAllocCount); err != nil {
 		return nil, nil, err
 	}
 	return unsafe.Slice((*unsafe.Pointer)(s.ptrsA), n), s.ptrsA, nil
@@ -759,7 +767,7 @@ func (s *scratchState) ensurePtrsBLocked(n int) ([]unsafe.Pointer, unsafe.Pointe
 	if n <= 0 {
 		return nil, nil, nil
 	}
-	if _, err := ensureCSlab(&s.ptrsB, &s.ptrsBCap, n, unsafe.Sizeof(unsafe.Pointer(nil))); err != nil {
+	if _, err := ensureCSlab(&s.ptrsB, &s.ptrsBCap, n, unsafe.Sizeof(unsafe.Pointer(nil)), &s.cAllocCount); err != nil {
 		return nil, nil, err
 	}
 	return unsafe.Slice((*unsafe.Pointer)(s.ptrsB), n), s.ptrsB, nil
@@ -769,7 +777,7 @@ func (s *scratchState) ensureErasedLocked(n int) ([]C.uint8_t, *C.uint8_t, error
 	if n <= 0 {
 		return nil, nil, nil
 	}
-	if _, err := ensureCSlab(&s.erased, &s.erCap, n, 1); err != nil {
+	if _, err := ensureCSlab(&s.erased, &s.erCap, n, 1, &s.cAllocCount); err != nil {
 		return nil, nil, err
 	}
 	return unsafe.Slice((*C.uint8_t)(s.erased), n), (*C.uint8_t)(s.erased), nil
@@ -779,7 +787,7 @@ func (s *scratchState) ensureUpdatesLocked(n int) ([]C.CheetahParityUpdate, *C.C
 	if n <= 0 {
 		return nil, nil, nil
 	}
-	if _, err := ensureCSlab(&s.updates, &s.updCap, n, unsafe.Sizeof(C.CheetahParityUpdate{})); err != nil {
+	if _, err := ensureCSlab(&s.updates, &s.updCap, n, unsafe.Sizeof(C.CheetahParityUpdate{}), &s.cAllocCount); err != nil {
 		return nil, nil, err
 	}
 	return unsafe.Slice((*C.CheetahParityUpdate)(s.updates), n), (*C.CheetahParityUpdate)(s.updates), nil
@@ -789,7 +797,7 @@ func (s *scratchState) ensureErrIdxLocked(n int) ([]C.uint32_t, *C.uint32_t, err
 	if n <= 0 {
 		return nil, nil, nil
 	}
-	if _, err := ensureCSlab(&s.errIdx, &s.errCap, n, 4); err != nil {
+	if _, err := ensureCSlab(&s.errIdx, &s.errCap, n, 4, &s.cAllocCount); err != nil {
 		return nil, nil, err
 	}
 	if cap(s.goErrIdx) < n {
@@ -807,6 +815,7 @@ func (s *scratchState) ensureScalarsLocked() (*C.cheetah_go_scalars_t, error) {
 			return nil, ErrOutOfMemory
 		}
 		s.scalars = (*C.cheetah_go_scalars_t)(raw)
+		s.cAllocCount++
 	}
 	return s.scalars, nil
 }
@@ -890,6 +899,7 @@ func (s *scratchState) sortDedupAndRLock(buf []*alignedBufState) {
 				w++
 			}
 		}
+		clear(buf[w:])
 		buf = buf[:w]
 	}
 	for _, st := range buf {
@@ -1049,6 +1059,26 @@ func (sc *Scratch) WorkspaceCapacity() int {
 	sc.state.mu.Lock()
 	defer sc.state.mu.Unlock()
 	return sc.state.wsCap
+}
+
+// UpdateCapacity returns the number of pre-allocated C CheetahParityUpdate descriptor slots in sc.
+func (sc *Scratch) UpdateCapacity() int {
+	if sc == nil || sc.state == nil {
+		return 0
+	}
+	sc.state.mu.Lock()
+	defer sc.state.mu.Unlock()
+	return sc.state.updCap
+}
+
+// CAllocCount returns the cumulative number of C workspace/staging slab allocations performed on sc.
+func (sc *Scratch) CAllocCount() int {
+	if sc == nil || sc.state == nil {
+		return 0
+	}
+	sc.state.mu.Lock()
+	defer sc.state.mu.Unlock()
+	return sc.state.cAllocCount
 }
 
 func (sc *Scratch) Close() {
@@ -1365,6 +1395,13 @@ func (p *Plan) Encode(shardBytes int, data []*AlignedBuf, parity []*AlignedBuf, 
 	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
 	k, r := int(p.state.k), int(p.state.r)
 	if len(data) != k || len(parity) != r {
 		return fmt.Errorf("counts (%d,%d) != (%d,%d): %w", len(data), len(parity), k, r, ErrInvalidCounts)
@@ -1372,13 +1409,6 @@ func (p *Plan) Encode(shardBytes int, data []*AlignedBuf, parity []*AlignedBuf, 
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return err
 	}
-
-	st, isTemp, err := acquireScratch(scratch)
-	if err != nil {
-		return err
-	}
-	defer releaseScratch(st, isTemp)
-	defer runtime.KeepAlive(scratch)
 
 	reqWs, err := p.scratchBytesWithLocked(st, shardBytes, OpEncode, 0)
 	if err != nil {
@@ -1438,6 +1468,13 @@ func (p *Plan) Verify(shardBytes int, data []*AlignedBuf, parity []*AlignedBuf, 
 	if p.state.raw == nil {
 		return false, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return false, err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
 	k, r := int(p.state.k), int(p.state.r)
 	if len(data) != k || len(parity) != r {
 		return false, fmt.Errorf("counts (%d,%d) != (%d,%d): %w", len(data), len(parity), k, r, ErrInvalidCounts)
@@ -1445,13 +1482,6 @@ func (p *Plan) Verify(shardBytes int, data []*AlignedBuf, parity []*AlignedBuf, 
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return false, err
 	}
-
-	st, isTemp, err := acquireScratch(scratch)
-	if err != nil {
-		return false, err
-	}
-	defer releaseScratch(st, isTemp)
-	defer runtime.KeepAlive(scratch)
 
 	st.lockAligned2(data, parity)
 	defer st.unlockAligned()
@@ -1525,6 +1555,13 @@ func (p *Plan) Recover(shardBytes int, shards []*AlignedBuf, erased []bool, flag
 	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
 	k, r := int(p.state.k), int(p.state.r)
 	n := k + r
 	if len(shards) != n || len(erased) != n {
@@ -1536,13 +1573,6 @@ func (p *Plan) Recover(shardBytes int, shards []*AlignedBuf, erased []bool, flag
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return err
 	}
-
-	st, isTemp, err := acquireScratch(scratch)
-	if err != nil {
-		return err
-	}
-	defer releaseScratch(st, isTemp)
-	defer runtime.KeepAlive(scratch)
 
 	st.lockAligned1(shards)
 	defer st.unlockAligned()
@@ -1619,6 +1649,13 @@ func (p *Plan) LocateInto(shardBytes int, shards []*AlignedBuf, erased []bool, d
 	if p.state.raw == nil {
 		return LocateSummary{}, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return LocateSummary{}, err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
 	k, r := int(p.state.k), int(p.state.r)
 	n := k + r
 	if len(shards) != n || (len(erased) != 0 && len(erased) != n) {
@@ -1627,13 +1664,6 @@ func (p *Plan) LocateInto(shardBytes int, shards []*AlignedBuf, erased []bool, d
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return LocateSummary{}, err
 	}
-
-	st, isTemp, err := acquireScratch(scratch)
-	if err != nil {
-		return LocateSummary{}, err
-	}
-	defer releaseScratch(st, isTemp)
-	defer runtime.KeepAlive(scratch)
 
 	st.lockAligned1(shards)
 	defer st.unlockAligned()
@@ -1790,30 +1820,22 @@ func (p *Plan) Correct(shardBytes int, shards []*AlignedBuf, erased []bool, flag
 	if p.state.raw == nil {
 		return LocateReport{}, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return LocateReport{}, err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
 	k, r := int(p.state.k), int(p.state.r)
 	n := k + r
 	if len(shards) != n || (len(erased) != 0 && len(erased) != n) {
 		return LocateReport{}, fmt.Errorf("shards/erased len != %d: %w", n, ErrInvalidCounts)
 	}
-	// Mirror native C cheetah_plan_correct C-5 precedence: shardBytes BEFORE flags.
+	// Mirror native C cheetah_plan_correct C-5 precedence: present shard sizes BEFORE flags!
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return LocateReport{}, err
 	}
-	allowed := CorrectAll | CorrectCollaborativeIRS | CorrectFlagPrevalidated
-	if (flags &^ allowed) != 0 {
-		return LocateReport{}, fmt.Errorf("invalid correct flags 0x%x: %w", uint32(flags), ErrInvalidArgument)
-	}
-
-	st, isTemp, err := acquireScratch(scratch)
-	if err != nil {
-		return LocateReport{}, err
-	}
-	var tempOut []uint32
-	if isTemp && r > 0 {
-		tempOut = make([]uint32, r)
-	}
-	defer releaseScratch(st, isTemp)
-	defer runtime.KeepAlive(scratch)
 
 	st.lockAligned1(shards)
 	defer st.unlockAligned()
@@ -1826,11 +1848,19 @@ func (p *Plan) Correct(shardBytes int, shards []*AlignedBuf, erased []bool, flag
 			return LocateReport{}, err
 		}
 	}
+	allowed := CorrectAll | CorrectCollaborativeIRS | CorrectFlagPrevalidated
+	if (flags &^ allowed) != 0 {
+		return LocateReport{}, fmt.Errorf("invalid correct flags 0x%x: %w", uint32(flags), ErrInvalidArgument)
+	}
 	if missing > r {
 		return LocateReport{}, ErrNeedMoreData
 	}
 	if r == 0 {
 		return LocateReport{}, ErrUnsupported
+	}
+	var tempOut []uint32
+	if isTemp && r > 0 {
+		tempOut = make([]uint32, r)
 	}
 
 	reqWs, err := p.scratchBytesWithLocked(st, shardBytes, OpCorrect, 0)
@@ -1930,6 +1960,13 @@ func (p *Plan) UpdateParity(shardBytes int, updates []AlignedParityUpdate, parit
 	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
 	k, r := int(p.state.k), int(p.state.r)
 	if len(parity) != r {
 		return fmt.Errorf("parity count %d != %d: %w", len(parity), r, ErrInvalidCounts)
@@ -1941,13 +1978,6 @@ func (p *Plan) UpdateParity(shardBytes int, updates []AlignedParityUpdate, parit
 	if len(updates) > k {
 		return fmt.Errorf("updates count %d > %d: %w", len(updates), k, ErrInvalidArgument)
 	}
-
-	st, isTemp, err := acquireScratch(scratch)
-	if err != nil {
-		return err
-	}
-	defer releaseScratch(st, isTemp)
-	defer runtime.KeepAlive(scratch)
 
 	reqWs, err := p.scratchBytesWithLocked(st, shardBytes, OpUpdate, uint32(len(updates)))
 	if err != nil {

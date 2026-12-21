@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <limits>
 
+#include "cheetah.h"
 #include "core/codec_api.hpp"
 
 namespace cheetah_core::parity_update {

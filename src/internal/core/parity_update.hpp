@@ -10,6 +10,7 @@
 
 #include "cheetah.h"
 #include "core/codec_api.hpp"
+#include "core/nothrow_vec.hpp"
 #include "core/update_layout.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
@@ -20,11 +21,11 @@ uint8_t resolve_plan_granularity(const IErasureCodec* codec,
                                  uint32_t R,
                                  CheetahEngine resolved_engine) noexcept;
 
-void init_plan_update_cache(const IErasureCodec* codec,
+bool init_plan_update_cache(const IErasureCodec* codec,
                             uint32_t K,
                             uint32_t R,
                             uint8_t granularity,
-                            std::vector<uint8_t>& out_cache);
+                            NothrowVec<uint8_t>& out_cache) noexcept;
 
 bool layout_update_workspace_checked(const IErasureCodec* codec,
                                      uint32_t K,

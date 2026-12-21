@@ -302,12 +302,25 @@ func TestZeroAllocsAlignedBufScratchAndU128Heapsort(t *testing.T) {
 		t.Fatalf("AlignedBuf Recover allocs = %.1f, want 0", allocsRec)
 	}
 
-	// Build U = 128 AlignedParityUpdate items (exercise NewScratchOps with explicit maxUpdates = 128 too)
+	// Verify NewScratch pre-allocated full K = 300 (> 64) C update descriptors up front.
+	if sc.UpdateCapacity() != k {
+		t.Fatalf("NewScratch UpdateCapacity = %d, want %d", sc.UpdateCapacity(), k)
+	}
+
+	// Build U = 128 AlignedParityUpdate items (exercise NewScratchOps with explicit maxUpdates = 128
+	// WITHOUT pre-warming UpdateParity so any C.calloc descriptor cap regression is caught on run #1!).
 	scU128, err := cheetah.NewScratchOps(plan, s, cheetah.OpUpdate|cheetah.OpVerify, u)
 	if err != nil {
 		t.Fatalf("NewScratchOps(U=128): %v", err)
 	}
 	defer scU128.Close()
+	if scU128.UpdateCapacity() != u {
+		t.Fatalf("NewScratchOps(U=128) UpdateCapacity = %d, want %d", scU128.UpdateCapacity(), u)
+	}
+	baseCAllocs := scU128.CAllocCount()
+	if baseCAllocs == 0 {
+		t.Fatalf("expected non-zero initial C slab allocations in NewScratchOps")
+	}
 
 	zeroDeltas := make([]*cheetah.AlignedBuf, u)
 	upds := make([]cheetah.AlignedParityUpdate, u)
@@ -320,20 +333,48 @@ func TestZeroAllocsAlignedBufScratchAndU128Heapsort(t *testing.T) {
 		zeroDeltas[i] = zb
 		upds[i] = cheetah.AlignedDeltaUpdate(uint32((u-1-i)*2), zb)
 	}
-	if err := plan.UpdateParity(s, upds, shards[k:], scU128); err != nil {
-		t.Fatalf("warm UpdateParity(U=128): %v", err)
-	}
 	allocsUpd := testing.AllocsPerRun(50, func() {
 		if err := plan.UpdateParity(s, upds, shards[k:], scU128); err != nil {
 			t.Fatalf("UpdateParity(U=128): %v", err)
 		}
 	})
 	if allocsUpd != 0 {
-		t.Fatalf("AlignedBuf UpdateParity(U=128) allocs = %.1f, want 0", allocsUpd)
+		t.Fatalf("AlignedBuf UpdateParity(U=128) Go allocs = %.1f, want 0", allocsUpd)
+	}
+	if scU128.CAllocCount() != baseCAllocs {
+		t.Fatalf("UpdateParity(U=128) performed %d unexpected C slab allocation(s) after NewScratchOps",
+			scU128.CAllocCount()-baseCAllocs)
 	}
 	ok, err := plan.Verify(s, shards[:k], shards[k:], scU128)
 	if err != nil || !ok {
 		t.Fatalf("Verify after U=128 UpdateParity: ok=%v err=%v", ok, err)
+	}
+	if scU128.CAllocCount() != baseCAllocs {
+		t.Fatalf("Verify performed %d unexpected C slab allocation(s) after NewScratchOps",
+			scU128.CAllocCount()-baseCAllocs)
+	}
+
+	// Positive control: lazy NewEmptyScratch grows C descriptor capacity once on first U=128 call, then 0 times.
+	lazySc := cheetah.NewEmptyScratch()
+	defer lazySc.Close()
+	if lazySc.UpdateCapacity() != 0 || lazySc.CAllocCount() != 0 {
+		t.Fatalf("expected empty lazy Scratch before first call")
+	}
+	if err := plan.UpdateParity(s, upds, shards[k:], lazySc); err != nil {
+		t.Fatalf("first lazy UpdateParity(U=128): %v", err)
+	}
+	lazyAfterFirst := lazySc.CAllocCount()
+	if lazySc.UpdateCapacity() != u || lazyAfterFirst == 0 {
+		t.Fatalf("lazy Scratch did not record C descriptor growth: cap=%d allocs=%d", lazySc.UpdateCapacity(), lazyAfterFirst)
+	}
+	lazyAllocs := testing.AllocsPerRun(20, func() {
+		if err := plan.UpdateParity(s, upds, shards[k:], lazySc); err != nil {
+			t.Fatalf("steady lazy UpdateParity(U=128): %v", err)
+		}
+	})
+	if lazyAllocs != 0 || lazySc.CAllocCount() != lazyAfterFirst {
+		t.Fatalf("steady lazy UpdateParity(U=128): Go allocs=%.1f, C alloc delta=%d",
+			lazyAllocs, lazySc.CAllocCount()-lazyAfterFirst)
 	}
 }
 
@@ -398,6 +439,11 @@ func TestFrozenWireVectorsGo(t *testing.T) {
 			plan, err := cheetah.NewPlan(v.K, v.R, &opts)
 			if err != nil {
 				t.Fatalf("%s [%s] NewPlan: %v", v.Name, isa, err)
+			}
+			if plan.ISA() != isa {
+				gotISA := plan.ISA()
+				plan.Close()
+				t.Fatalf("%s [%s] resolved ISA = %s, want %s", v.Name, isa, gotISA, isa)
 			}
 			if plan.Engine() != wantResolved {
 				gotEng := plan.Engine()
@@ -502,11 +548,78 @@ func TestC8MaxUpdatesAndC5Precedence(t *testing.T) {
 		t.Fatalf("NewAlignedBuf(32): %v", err)
 	}
 	defer ab32.Close()
-	if _, err := p0.Verify(64, []*cheetah.AlignedBuf{ab64, ab64, ab64, ab64}, nil, nil); !errors.Is(err, cheetah.ErrUnsupported) {
+	ab0, err := cheetah.NewAlignedBuf(0)
+	if err != nil {
+		t.Fatalf("NewAlignedBuf(0): %v", err)
+	}
+	defer ab0.Close()
+	abClosed, err := cheetah.NewAlignedBuf(64)
+	if err != nil {
+		t.Fatalf("NewAlignedBuf(64 closed): %v", err)
+	}
+	abClosed.Close()
+	closedSc := cheetah.NewEmptyScratch()
+	closedSc.Close()
+
+	validAB := []*cheetah.AlignedBuf{ab64, ab64, ab64, ab64}
+	zeroLenAB := []*cheetah.AlignedBuf{ab64, ab0, ab64, ab64}
+	zeroLenBytes := [][]byte{make([]byte, 64), {}, make([]byte, 64), make([]byte, 64)}
+	closedShardAB := []*cheetah.AlignedBuf{ab64, abClosed, ab64, ab64}
+
+	// Valid args on R=0 -> ErrUnsupported consistently across AlignedBuf and []byte APIs
+	if _, err := p0.Verify(64, validAB, nil, nil); !errors.Is(err, cheetah.ErrUnsupported) {
 		t.Fatalf("R=0 Verify(intact) = %v, want ErrUnsupported", err)
 	}
+	if _, err := p0.Locate(64, validAB, nil, nil); !errors.Is(err, cheetah.ErrUnsupported) {
+		t.Fatalf("R=0 Locate(intact) = %v, want ErrUnsupported", err)
+	}
+	if _, err := p0.Correct(64, validAB, nil, cheetah.CorrectDataOnly, nil); !errors.Is(err, cheetah.ErrUnsupported) {
+		t.Fatalf("R=0 Correct(intact) = %v, want ErrUnsupported", err)
+	}
+	if _, err := p0.CorrectBytes(shards, nil, cheetah.CorrectDataOnly, nil); !errors.Is(err, cheetah.ErrUnsupported) {
+		t.Fatalf("R=0 CorrectBytes(intact) = %v, want ErrUnsupported", err)
+	}
+
+	// Open 0-length NewAlignedBuf(0) and 0-length []byte{} -> ErrInvalidSize consistently
 	if _, err := p0.Verify(64, []*cheetah.AlignedBuf{ab64, ab32, ab64, ab64}, nil, nil); !errors.Is(err, cheetah.ErrInvalidSize) {
 		t.Fatalf("R=0 Verify(mismatched len) = %v, want ErrInvalidSize", err)
+	}
+	if _, err := p0.Verify(64, zeroLenAB, nil, nil); !errors.Is(err, cheetah.ErrInvalidSize) {
+		t.Fatalf("R=0 Verify(NewAlignedBuf(0)) = %v, want ErrInvalidSize", err)
+	}
+	if _, err := p0.VerifyBytes(zeroLenBytes, nil, nil); !errors.Is(err, cheetah.ErrInvalidSize) {
+		t.Fatalf("R=0 VerifyBytes(0-len slice) = %v, want ErrInvalidSize", err)
+	}
+	if _, err := p0.Locate(64, zeroLenAB, nil, nil); !errors.Is(err, cheetah.ErrInvalidSize) {
+		t.Fatalf("R=0 Locate(NewAlignedBuf(0)) = %v, want ErrInvalidSize", err)
+	}
+	if _, err := p0.LocateBytes(zeroLenBytes, nil, nil); !errors.Is(err, cheetah.ErrInvalidSize) {
+		t.Fatalf("R=0 LocateBytes(0-len slice) = %v, want ErrInvalidSize", err)
+	}
+	if _, err := p0.Correct(64, zeroLenAB, nil, cheetah.CorrectDataOnly, nil); !errors.Is(err, cheetah.ErrInvalidSize) {
+		t.Fatalf("R=0 Correct(NewAlignedBuf(0)) = %v, want ErrInvalidSize", err)
+	}
+	if _, err := p0.CorrectBytes(zeroLenBytes, nil, cheetah.CorrectDataOnly, nil); !errors.Is(err, cheetah.ErrInvalidSize) {
+		t.Fatalf("R=0 CorrectBytes(0-len slice) = %v, want ErrInvalidSize", err)
+	}
+
+	// Closed AlignedBuf / closed Scratch on R=0 -> ErrInvalidArgument BEFORE ErrUnsupported!
+	if _, err := p0.Verify(64, closedShardAB, nil, nil); !errors.Is(err, cheetah.ErrInvalidArgument) {
+		t.Fatalf("R=0 Verify(closed AlignedBuf) = %v, want ErrInvalidArgument", err)
+	}
+	for name, gotErr := range map[string]error{
+		"Verify":          func() error { _, e := p0.Verify(64, validAB, nil, closedSc); return e }(),
+		"VerifyBytes":     func() error { _, e := p0.VerifyBytes(shards, nil, closedSc); return e }(),
+		"Locate":          func() error { _, e := p0.Locate(64, validAB, nil, closedSc); return e }(),
+		"LocateBytes":     func() error { _, e := p0.LocateBytes(shards, nil, closedSc); return e }(),
+		"LocateInto":      func() error { _, e := p0.LocateInto(64, validAB, nil, nil, closedSc); return e }(),
+		"LocateBytesInto": func() error { _, e := p0.LocateBytesInto(shards, nil, nil, closedSc); return e }(),
+		"Correct":         func() error { _, e := p0.Correct(64, validAB, nil, cheetah.CorrectDataOnly, closedSc); return e }(),
+		"CorrectBytes":    func() error { _, e := p0.CorrectBytes(shards, nil, cheetah.CorrectDataOnly, closedSc); return e }(),
+	} {
+		if !errors.Is(gotErr, cheetah.ErrInvalidArgument) {
+			t.Fatalf("R=0 %s(closed Scratch) = %v, want ErrInvalidArgument", name, gotErr)
+		}
 	}
 
 	// C-5: all-erased empty slices -> ErrNeedMoreData (not ErrInvalidSize)

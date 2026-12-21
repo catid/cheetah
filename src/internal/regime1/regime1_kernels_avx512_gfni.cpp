@@ -2580,7 +2580,7 @@ CHEETAH_NOINLINE void gf256_r8_fwd_to_ptrs_t(uint8_t* const* __restrict dst_ptrs
         // parity shard sequentially via contiguous 512-bit NT stores, eliminating 8-way
         // WC-buffer & DRAM row-buffer thrashing on cold-DRAM egress!
         if ((bytes & size_t{63u}) == 0u && bytes >= size_t{256u}) {
-            constexpr size_t kStageB = size_t{512u};
+            constexpr size_t kStageB = size_t{256u};
             alignas(64) uint8_t stg[8u * kStageB];
             for (size_t base = 0u; base < bytes; base += kStageB) {
                 const size_t cur = (bytes - base < kStageB) ? (bytes - base) : kStageB;
@@ -4512,7 +4512,7 @@ CHEETAH_NOINLINE void gf256_r8_fwd_scale_to_ptrs_t(uint8_t* const* __restrict ds
                                                    size_t bytes) noexcept {
     if constexpr (DoNt) {
         if ((bytes & size_t{63u}) == 0u && bytes >= size_t{256u}) {
-            constexpr size_t kStageB = size_t{512u};
+            constexpr size_t kStageB = size_t{256u};
             alignas(64) uint8_t stage[8u * kStageB];
             uint8_t* stg = stage;
             CHEETAH_ASM_KEEP("+r"(stg));
@@ -4763,7 +4763,7 @@ CHEETAH_NOINLINE void gf256_r8_fwd_scale_to_ptrs_from_t16_t(uint8_t* const* __re
                                                             size_t bytes) noexcept {
     if constexpr (DoNt) {
         if ((bytes & size_t{63u}) == 0u && bytes >= size_t{256u}) {
-            constexpr size_t kStageB = size_t{512u};
+            constexpr size_t kStageB = size_t{256u};
             alignas(64) uint8_t stage[8u * kStageB];
             uint8_t* stg = stage;
             CHEETAH_ASM_KEEP("+r"(stg));

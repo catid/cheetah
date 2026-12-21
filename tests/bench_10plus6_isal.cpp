@@ -206,17 +206,27 @@ std::vector<int> get_initial_allowed_cpus() {
     return cpus;
 }
 
-void set_thread_cpus(const std::vector<int>& cpus) noexcept {
+[[nodiscard]] bool set_thread_cpus(const std::vector<int>& cpus) noexcept {
 #if defined(__linux__)
-    if (cpus.empty()) return;
+    if (cpus.empty()) return false;
     cpu_set_t mask;
     CPU_ZERO(&mask);
+    bool any = false;
     for (int c : cpus) {
-        if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &mask);
+        if (c >= 0 && c < CPU_SETSIZE) {
+            CPU_SET(c, &mask);
+            any = true;
+        }
     }
-    (void)sched_setaffinity(0, sizeof(mask), &mask);
+    if (!any) return false;
+    if (sched_setaffinity(0, sizeof(mask), &mask) != 0) {
+        std::fprintf(stderr, "ERROR: sched_setaffinity failed (errno=%d)\n", errno);
+        return false;
+    }
+    return true;
 #else
     (void)cpus;
+    return true;
 #endif
 }
 
@@ -348,7 +358,10 @@ public:
         for (uint32_t t = 1u; t < nthreads_; ++t) {
             const int cpu = cpus[t % cpus.size()];
             workers_.emplace_back([this, t, cpu]() {
-                set_thread_cpus({cpu});
+                if (!set_thread_cpus({cpu})) {
+                    pin_failed_.store(true, std::memory_order_release);
+                }
+                ready_cnt_.fetch_add(1u, std::memory_order_release);
                 uint64_t seen = 0u;
                 for (;;) {
                     uint64_t e = epoch_.load(std::memory_order_acquire);
@@ -366,6 +379,15 @@ public:
                 }
             });
         }
+        while (ready_cnt_.load(std::memory_order_acquire) != nthreads_ - 1u) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
+    }
+
+    [[nodiscard]] bool pin_ok() const noexcept {
+        return !pin_failed_.load(std::memory_order_acquire);
     }
 
     ~IsalPinnedSlicePool() {
@@ -412,6 +434,8 @@ private:
     void* ctx_ = nullptr;
     std::atomic<uint64_t> epoch_{0u};
     std::atomic<uint32_t> done_cnt_{0u};
+    std::atomic<uint32_t> ready_cnt_{0u};
+    std::atomic<bool> pin_failed_{false};
     std::atomic<bool> stop_{false};
     std::vector<std::thread> workers_;
 };
@@ -512,7 +536,10 @@ int main(int argc, char** argv) {
         ec_init_tables(kK, kR, &a[kK * kK], g_auto);
         ec_encode_data(64, kK, kR, g_auto, dptrs, cptrs);
         ec_encode_data_update(64, kK, kR, 0, g_auto, dptrs[0], cptrs);
-        (void)xor_gen(3, 64, xptrs);
+        if (xor_gen(3, 64, xptrs) != 0) {
+            std::fprintf(stderr, "ERROR: ISA-L xor_gen preflight failed\n");
+            return 1;
+        }
 
         const MbinTarget t_init = resolve_mbin_target(reinterpret_cast<void*>(&ec_init_tables));
         const MbinTarget t_enc  = resolve_mbin_target(reinterpret_cast<void*>(&ec_encode_data));
@@ -526,7 +553,10 @@ int main(int argc, char** argv) {
             ec_init_tables_gfni(kK, kR, &a[kK * kK], g_gfni);
             ec_encode_data_avx512_gfni(64, kK, kR, g_gfni, dptrs, cptrs);
             ec_encode_data_update_avx512_gfni(64, kK, kR, 0, g_gfni, dptrs[0], cptrs);
-            (void)xor_gen_avx512(3, 64, xptrs);
+            if (xor_gen_avx512(3, 64, xptrs) != 0) {
+                std::fprintf(stderr, "ERROR: ISA-L xor_gen_avx512 preflight failed\n");
+                return 1;
+            }
 
             const MbinTarget r_enc = resolve_mbin_target(reinterpret_cast<void*>(&ec_encode_data_avx512_gfni));
             const MbinTarget r_upd = resolve_mbin_target(reinterpret_cast<void*>(&ec_encode_data_update_avx512_gfni));
@@ -621,9 +651,9 @@ int main(int argc, char** argv) {
 
     for (uint32_t nt : thread_modes) {
         if (nt == 1u) {
-            set_thread_cpus({initial_cpus[0]});
+            if (!set_thread_cpus({initial_cpus[0]})) return 1;
         } else {
-            set_thread_cpus(mt_cpus);
+            if (!set_thread_cpus(mt_cpus)) return 1;
         }
 
 
@@ -698,7 +728,7 @@ int main(int argc, char** argv) {
                         continue;
                     }
 
-                    if (nt > 1u) set_thread_cpus(mt_cpus);
+                    if (nt > 1u && !set_thread_cpus(mt_cpus)) return 1;
                     CheetahOptions opts = cheetah_options_default();
                     opts.engine = ct.engine;
                     opts.cpu_isa = ct.isa;
@@ -810,11 +840,15 @@ int main(int argc, char** argv) {
                         }
                     }
 
+                    // Monotonic ring cursor skips slot 0 (just touched in preflight) and never
+                    // rewinds between ops, preserving the full >=512 MiB cold-ring reuse distance!
+                    size_t slot_cursor = (rot > 1u) ? size_t{1u} : size_t{0u};
                     auto time_cheetah_op = [&](const char* op_name, auto&& body) -> bool {
-                        size_t cursor = 0u;
+                        size_t mask_cursor = 0u;
                         for (uint32_t w = 0u; w < cli.warmup; ++w) {
-                            const size_t seq = cursor++;
-                            const CheetahResult rc = body(seq % rot, seq);
+                            const size_t sl = (slot_cursor++) % rot;
+                            const size_t seq = mask_cursor++;
+                            const CheetahResult rc = body(sl, seq);
                             if (rc != CHEETAH_SUCCESS) {
                                 std::fprintf(stderr, "ERROR: Cheetah warmup %s failed (%s): %s\n",
                                              op_name, ct.name, cheetah_result_string(rc));
@@ -826,8 +860,9 @@ int main(int argc, char** argv) {
                         for (uint32_t rep = 0u; rep < cli.reps; ++rep) {
                             const auto t0 = Clock::now();
                             for (uint32_t it = 0u; it < iters_per_rep; ++it) {
-                                const size_t seq = cursor++;
-                                const CheetahResult rc = body(seq % rot, seq);
+                                const size_t sl = (slot_cursor++) % rot;
+                                const size_t seq = mask_cursor++;
+                                const CheetahResult rc = body(sl, seq);
                                 if (rc != CHEETAH_SUCCESS) {
                                     std::fprintf(stderr, "ERROR: Cheetah timed %s failed (%s): %s\n",
                                                  op_name, ct.name, cheetah_result_string(rc));
@@ -854,7 +889,8 @@ int main(int argc, char** argv) {
                         return cheetah_plan_encode(plan, S, d_in, p_out, ws, ws_b);
                     })) return 1;
 
-                    // Restore valid parities on all slots before decode timings
+                    // Restore valid parities on all slots before decode timings (ends at rot - 1,
+                    // so slot 0 is at maximum 512 MiB reuse distance!).
                     for (size_t sl = 0u; sl < rot; ++sl) {
                         const void* d_in[kK];
                         void* p_out[kR];
@@ -867,6 +903,7 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                     }
+                    slot_cursor = 0u;
 
                     if (!time_cheetah_op("repair_1loss", [&](size_t sl, size_t) -> CheetahResult {
                         void* shards[16];
@@ -947,10 +984,11 @@ int main(int argc, char** argv) {
                 //    so spin-waiting ISA-L workers never contend with Cheetah's PinnedThreadPool!
                 // -----------------------------------------------------------------
                 IsalPinnedSlicePool isal_pool(nt, (nt == 1u) ? std::vector<int>{initial_cpus[0]} : mt_cpus);
+                if (!isal_pool.pin_ok()) return 1;
                 if (nt == 1u) {
-                    set_thread_cpus({initial_cpus[0]});
+                    if (!set_thread_cpus({initial_cpus[0]})) return 1;
                 } else {
-                    set_thread_cpus({mt_cpus[0]});
+                    if (!set_thread_cpus({mt_cpus[0]})) return 1;
                 }
 
                 alignas(64) uint8_t cauchy_mat[kN * kK];
@@ -1009,7 +1047,10 @@ int main(int argc, char** argv) {
                             std::memcpy(p_tmp[r], par_slab + r * S, S);
                         }
                         void* xarr[3] = {data_slab, new0_slab, scratch_delta};
-                        (void)it.xor_3way(3, static_cast<int>(S), xarr);
+                        if (it.xor_3way(3, static_cast<int>(S), xarr) != 0) {
+                            std::fprintf(stderr, "ERROR: ISA-L xor_3way preflight failed (%s)\n", it.name);
+                            return 1;
+                        }
                         it.encode_update(static_cast<int>(S), kK, kR, 0, g_tbls, scratch_delta, p_tmp);
                         it.encode_update(static_cast<int>(S), kK, kR, 0, g_tbls, del0_slab, p_tmp);
                         for (uint32_t r = 0u; r < kR; ++r) {
@@ -1092,7 +1133,7 @@ int main(int argc, char** argv) {
                                             unsigned char* new_p,
                                             unsigned char* del_p,
                                             unsigned char* const* par_base,
-                                            size_t chunk_b) noexcept {
+                                            size_t chunk_b) noexcept -> bool {
                         struct UpdCtx {
                             const IsalTier* tier;
                             bool need_xor;
@@ -1103,19 +1144,24 @@ int main(int argc, char** argv) {
                             unsigned char* scratch_base;
                             unsigned char* const* par_base;
                             size_t chunk_b;
+                            std::atomic<bool> xor_failed{false};
                         } ctx{&it, need_xor, g_tbls, old_p, new_p, del_p, scratch_delta, par_base, chunk_b};
 
                         isal_pool.dispatch(
                             S,
                             [](void* vctx, uint32_t tid, size_t off, size_t len) {
-                                const auto& c = *static_cast<const UpdCtx*>(vctx);
+                                auto& c = *static_cast<UpdCtx*>(vctx);
                                 unsigned char* d_p[kR];
-                                if (c.chunk_b == 0u || c.chunk_b >= len) {
+                                // R2-P0-13: Never mix offset-addressed and tid-addressed scratch across workers!
+                                if (c.chunk_b == 0u) {
                                     unsigned char* dp = c.del_p + off;
                                     if (c.need_xor) {
                                         dp = c.scratch_base + off;
                                         void* xarr[3] = {c.old_p + off, c.new_p + off, dp};
-                                        (void)c.tier->xor_3way(3, static_cast<int>(len), xarr);
+                                        if (c.tier->xor_3way(3, static_cast<int>(len), xarr) != 0) {
+                                            c.xor_failed.store(true, std::memory_order_release);
+                                            return;
+                                        }
                                     }
                                     for (uint32_t r = 0u; r < kR; ++r) d_p[r] = c.par_base[r] + off;
                                     c.tier->encode_update(static_cast<int>(len), kK, kR, 0, c.tbls, dp, d_p);
@@ -1127,7 +1173,10 @@ int main(int argc, char** argv) {
                                         if (c.need_xor) {
                                             dp = l1_buf;
                                             void* xarr[3] = {c.old_p + off + co, c.new_p + off + co, dp};
-                                            (void)c.tier->xor_3way(3, static_cast<int>(step), xarr);
+                                            if (c.tier->xor_3way(3, static_cast<int>(step), xarr) != 0) {
+                                                c.xor_failed.store(true, std::memory_order_release);
+                                                return;
+                                            }
                                         }
                                         for (uint32_t r = 0u; r < kR; ++r) d_p[r] = c.par_base[r] + off + co;
                                         c.tier->encode_update(static_cast<int>(step), kK, kR, 0, c.tbls, dp, d_p);
@@ -1135,16 +1184,19 @@ int main(int argc, char** argv) {
                                 }
                             },
                             &ctx);
+                        return !ctx.xor_failed.load(std::memory_order_acquire) && isal_pool.pin_ok();
                     };
 
+                    // Monotonic ring slot cursor skips slot 0 (just touched by ISA-L preflight) and never
+                    // rewinds across ops or chunk widths, while mask_cursor resets per measurement!
+                    size_t isal_slot_cursor = (rot > 1u) ? size_t{1u} : size_t{0u};
                     auto measure_isal_chunks = [&](const char* op_name, auto&& single_call) -> bool {
-                        // Reset cursor = 0 identically for unchunked and each chunk width so ISA-L
-                        // and Cheetah observe the exact same (slot, mask_seq) sequence on every op!
                         {
-                            size_t cursor = 0u;
+                            size_t mask_cursor = 0u;
                             for (uint32_t w = 0u; w < cli.warmup; ++w) {
-                                const size_t seq = cursor++;
-                                if (!single_call(seq % rot, seq, 0u)) {
+                                const size_t sl = (isal_slot_cursor++) % rot;
+                                const size_t seq = mask_cursor++;
+                                if (!single_call(sl, seq, 0u)) {
                                     std::fprintf(stderr, "ERROR: ISA-L warmup %s failed (%s)\n", op_name, it.name);
                                     return false;
                                 }
@@ -1154,8 +1206,9 @@ int main(int argc, char** argv) {
                             for (uint32_t rep = 0u; rep < cli.reps; ++rep) {
                                 const auto t0 = Clock::now();
                                 for (uint32_t ii = 0u; ii < iters_per_rep; ++ii) {
-                                    const size_t seq = cursor++;
-                                    if (!single_call(seq % rot, seq, 0u)) {
+                                    const size_t sl = (isal_slot_cursor++) % rot;
+                                    const size_t seq = mask_cursor++;
+                                    if (!single_call(sl, seq, 0u)) {
                                         std::fprintf(stderr, "ERROR: ISA-L timed %s failed (%s)\n", op_name, it.name);
                                         return false;
                                     }
@@ -1174,10 +1227,11 @@ int main(int argc, char** argv) {
                         size_t best_ch = 0u;
                         for (size_t ch : isal_chunks) {
                             if (ch > S) continue;
-                            size_t cursor = 0u;
+                            size_t mask_cursor = 0u;
                             for (uint32_t w = 0u; w < cli.warmup; ++w) {
-                                const size_t seq = cursor++;
-                                if (!single_call(seq % rot, seq, ch)) {
+                                const size_t sl = (isal_slot_cursor++) % rot;
+                                const size_t seq = mask_cursor++;
+                                if (!single_call(sl, seq, ch)) {
                                     std::fprintf(stderr, "ERROR: ISA-L warmup %s (ch=%zu) failed (%s)\n",
                                                  op_name, ch, it.name);
                                     return false;
@@ -1188,8 +1242,9 @@ int main(int argc, char** argv) {
                             for (uint32_t rep = 0u; rep < cli.reps; ++rep) {
                                 const auto t0 = Clock::now();
                                 for (uint32_t ii = 0u; ii < iters_per_rep; ++ii) {
-                                    const size_t seq = cursor++;
-                                    if (!single_call(seq % rot, seq, ch)) {
+                                    const size_t sl = (isal_slot_cursor++) % rot;
+                                    const size_t seq = mask_cursor++;
+                                    if (!single_call(sl, seq, ch)) {
                                         std::fprintf(stderr, "ERROR: ISA-L timed %s (ch=%zu) failed (%s)\n",
                                                      op_name, ch, it.name);
                                         return false;
@@ -1223,7 +1278,7 @@ int main(int argc, char** argv) {
                         return true;
                     })) return 1;
 
-                    // Restore valid ISA-L Cauchy parities before decode timings
+                    // Restore valid ISA-L Cauchy parities before decode timings (ends at rot - 1).
                     for (size_t sl = 0u; sl < rot; ++sl) {
                         unsigned char* d_in[kK];
                         unsigned char* p_out[kR];
@@ -1231,6 +1286,7 @@ int main(int argc, char** argv) {
                         for (uint32_t r = 0u; r < kR; ++r) p_out[r] = par_slab + (sl * kR + r) * S;
                         it.encode_data(static_cast<int>(S), kK, kR, g_tbls, d_in, p_out);
                     }
+                    isal_slot_cursor = 0u;
 
                     if (!measure_isal_chunks("repair_1loss", [&](size_t sl, size_t, size_t ch) -> bool {
                         uint8_t bmat[kK * kK], inv[kK * kK];
@@ -1298,17 +1354,15 @@ int main(int argc, char** argv) {
                     if (!measure_isal_chunks("update_parity", [&](size_t sl, size_t, size_t ch) -> bool {
                         unsigned char* p_io[kR];
                         for (uint32_t r = 0u; r < kR; ++r) p_io[r] = par_slab + (sl * kR + r) * S;
-                        run_isal_upd(true, data_slab + (sl * kK) * S, new0_slab + sl * S,
-                                     del0_slab + sl * S, p_io, ch);
-                        return true;
+                        return run_isal_upd(true, data_slab + (sl * kK) * S, new0_slab + sl * S,
+                                            del0_slab + sl * S, p_io, ch);
                     })) return 1;
 
                     if (!measure_isal_chunks("update_parity_delta", [&](size_t sl, size_t, size_t ch) -> bool {
                         unsigned char* p_io[kR];
                         for (uint32_t r = 0u; r < kR; ++r) p_io[r] = par_slab + (sl * kR + r) * S;
-                        run_isal_upd(false, data_slab + (sl * kK) * S, new0_slab + sl * S,
-                                     del0_slab + sl * S, p_io, ch);
-                        return true;
+                        return run_isal_upd(false, data_slab + (sl * kK) * S, new0_slab + sl * S,
+                                            del0_slab + sl * S, p_io, ch);
                     })) return 1;
                 }
 #endif

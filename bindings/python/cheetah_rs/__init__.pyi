@@ -75,7 +75,7 @@ if sys.version_info >= (3, 12):
 else:
     ReadableBuffer = Union[bytes, WritableBuffer]
 
-IntLike = SupportsIndex
+_IntLike = SupportsIndex
 
 class Result(IntEnum):
     SUCCESS = 0
@@ -188,16 +188,17 @@ class Scratch:
     def __len__(self) -> int: ...
     def __buffer__(self, flags: int) -> memoryview: ...
 
-WorkspaceArg = Optional[Union[WritableBuffer, Scratch]]
+_WorkspaceArg = Optional[Union[WritableBuffer, Scratch]]
 
-# C-31 shard slot roles for zero-copy `recover_into` and `correct_into`:
-# - Under `ALL`, all erased/repaired slots across `[0..K+R)` require non-None `WritableBuffer`s.
-# - Under `DATA_ONLY`, data destinations `[0..K)` require `WritableBuffer`s, surviving parity `[K..K+R)`
-#   may be read-only `ReadableBuffer`s, and unrecovered erased parity slots may be `None`.
-RecoverAllShard = Union[WritableBuffer, ReadableBuffer]
-RecoverDataOnlyShard = Optional[Union[WritableBuffer, ReadableBuffer]]
-CorrectAllShard = WritableBuffer
-CorrectDataOnlyShard = Optional[Union[WritableBuffer, ReadableBuffer]]
+# C-31 shard slot roles for zero-copy `recover_into` and `correct_into` (R2-P1-34, R2-P2 #16):
+# - Under `ALL`, all `K + R` slots require non-None `WritableBuffer`s.
+# - Under `DATA_ONLY`, homogeneous `Sequence` annotations require `Optional[WritableBuffer]`
+#   (strictly excluding immutable `bytes` / `ReadableBuffer` from writable destination slots;
+#   unrecovered erased parity slots may be `None`).
+_RecoverAllShard = WritableBuffer
+_RecoverDataOnlyShard = Optional[WritableBuffer]
+_CorrectAllShard = WritableBuffer
+_CorrectDataOnlyShard = Optional[WritableBuffer]
 _RecoverDataOnlyFlags = Literal[RecoverFlags.DATA_ONLY, RecoverFlags.PREVALIDATED]
 _CorrectDataOnlyFlags = Literal[
     CorrectFlags.DATA_ONLY,
@@ -208,19 +209,19 @@ _CorrectDataOnlyFlags = Literal[
 def alignment() -> int: ...
 def detected_isa() -> CpuIsa: ...
 def supported_isas() -> Tuple[CpuIsa, ...]: ...
-def isa_name(isa: Union[CpuIsa, IntLike]) -> str: ...
-def engine_name(engine: Union[Engine, IntLike]) -> str: ...
-def result_string(code: Union[Result, IntLike]) -> str: ...
-def parse_wire_engine_name(wire_name: str, k: IntLike, r: IntLike) -> Engine: ...
-def alloc_aligned(size: IntLike, *, fill: IntLike = 0) -> AlignedBuffer: ...
-def alloc_shards(count: IntLike, shard_bytes: IntLike, *, fill: IntLike = 0) -> List[AlignedBuffer]: ...
+def isa_name(isa: Union[CpuIsa, _IntLike]) -> str: ...
+def engine_name(engine: Union[Engine, _IntLike]) -> str: ...
+def result_string(code: Union[Result, _IntLike]) -> str: ...
+def parse_wire_engine_name(wire_name: str, k: _IntLike, r: _IntLike) -> Engine: ...
+def alloc_aligned(size: _IntLike, *, fill: _IntLike = 0) -> AlignedBuffer: ...
+def alloc_shards(count: _IntLike, shard_bytes: _IntLike, *, fill: _IntLike = 0) -> List[AlignedBuffer]: ...
 def split_bytes(
     data: ReadableBuffer,
-    k: IntLike,
+    k: _IntLike,
     *,
-    granularity: IntLike = 1,
+    granularity: _IntLike = 1,
 ) -> Tuple[List[bytes], int]: ...
-def join_bytes(shards: Sequence[ReadableBuffer], original_length: IntLike) -> bytes: ...
+def join_bytes(shards: Sequence[ReadableBuffer], original_length: _IntLike) -> bytes: ...
 
 class Plan:
     def __init__(
@@ -275,14 +276,14 @@ class Plan:
         self,
         data_shards: Sequence[ReadableBuffer],
         *,
-        workspace: WorkspaceArg = None,
+        workspace: _WorkspaceArg = None,
     ) -> List[bytes]: ...
     def verify(
         self,
         data_shards: Sequence[ReadableBuffer],
         parity_shards: Sequence[ReadableBuffer],
         *,
-        workspace: WorkspaceArg = None,
+        workspace: _WorkspaceArg = None,
     ) -> bool: ...
     def recover(
         self,
@@ -290,7 +291,7 @@ class Plan:
         erased: Optional[Sequence[bool]] = None,
         *,
         recover_all: bool = False,
-        workspace: WorkspaceArg = None,
+        workspace: _WorkspaceArg = None,
     ) -> List[bytes]: ...
     def locate(
         self,
@@ -298,7 +299,7 @@ class Plan:
         erased: Optional[Sequence[bool]] = None,
         *,
         max_locations: Optional[int] = None,
-        workspace: WorkspaceArg = None,
+        workspace: _WorkspaceArg = None,
     ) -> ErrorReport: ...
     def correct(
         self,
@@ -307,56 +308,56 @@ class Plan:
         *,
         flags: Union[CorrectFlags, int] = CorrectFlags.DATA_ONLY,
         max_locations: Optional[int] = None,
-        workspace: WorkspaceArg = None,
+        workspace: _WorkspaceArg = None,
     ) -> Tuple[List[Optional[bytes]], ErrorReport]: ...
     def encode_into(
         self,
         data_shards: Sequence[ReadableBuffer],
         parity_out: Sequence[WritableBuffer],
         *,
-        workspace: WorkspaceArg = None,
+        workspace: _WorkspaceArg = None,
     ) -> None: ...
     @overload
     def recover_into(
         self,
-        shards: Sequence[RecoverDataOnlyShard],
+        shards: Sequence[_RecoverDataOnlyShard],
         erased: Sequence[bool],
         *,
         flags: _RecoverDataOnlyFlags = ...,
         shard_bytes: Optional[int] = None,
-        workspace: WorkspaceArg = None,
+        workspace: _WorkspaceArg = None,
     ) -> None: ...
     @overload
     def recover_into(
         self,
-        shards: Sequence[RecoverAllShard],
+        shards: Sequence[_RecoverAllShard],
         erased: Sequence[bool],
         *,
         flags: Union[RecoverFlags, int],
         shard_bytes: Optional[int] = None,
-        workspace: WorkspaceArg = None,
+        workspace: _WorkspaceArg = None,
     ) -> None: ...
     @overload
     def correct_into(
         self,
-        shards: Sequence[CorrectDataOnlyShard],
+        shards: Sequence[_CorrectDataOnlyShard],
         erased: Optional[Sequence[bool]] = None,
         *,
         flags: _CorrectDataOnlyFlags = ...,
         max_locations: Optional[int] = None,
         shard_bytes: Optional[int] = None,
-        workspace: WorkspaceArg = None,
+        workspace: _WorkspaceArg = None,
     ) -> ErrorReport: ...
     @overload
     def correct_into(
         self,
-        shards: Sequence[CorrectAllShard],
+        shards: Sequence[_CorrectAllShard],
         erased: Optional[Sequence[bool]] = None,
         *,
         flags: Union[CorrectFlags, int],
         max_locations: Optional[int] = None,
         shard_bytes: Optional[int] = None,
-        workspace: WorkspaceArg = None,
+        workspace: _WorkspaceArg = None,
     ) -> ErrorReport: ...
     def update_parity(
         self,
@@ -369,7 +370,7 @@ class Plan:
         ],
         parity_shards: Sequence[WritableBuffer],
         *,
-        workspace: WorkspaceArg = None,
+        workspace: _WorkspaceArg = None,
     ) -> None: ...
 
 Codec = Plan

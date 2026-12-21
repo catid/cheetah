@@ -576,7 +576,7 @@ struct Sve2Ops : NeonSve2BaseOps {
     }
 
     // VLA SVE2 4-row matmul & RMW MAC active across ALL VL >= 128-bit (Neoverse-V2/Graviton 4 + 256/512b):
-    // 2*VL register-unrolled for 1..4 outputs (<= 8 acc + 8 lut + 1 mask + 2 nibble = 19/32 Z-regs -> 0 spills!).
+    // 2*VL register-unrolled for 1..4 outputs (<= 8 acc + 2 live lut + 1 mask + 4 nibble + 2 src = 17/32 Z-regs -> 0 spills!).
     template <int Rows, bool Row0Ones, bool Rmw>
     CHEETAH_NOINLINE static void sve2_gf8_matmul_4out_t(uint8_t* const* __restrict dsts,
                                                         const uint8_t* const* __restrict srcs,

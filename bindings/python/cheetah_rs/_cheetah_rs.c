@@ -51,6 +51,10 @@ typedef struct {
     PyObject* exc_uncorrectable;
     PyObject* exc_unsupported;
     PyObject* exc_invalid_arg;
+    PyObject* str_original_index;
+    PyObject* str_old_data;
+    PyObject* str_new_data;
+    PyObject* str_code;
 } CheetahModState;
 
 static struct PyModuleDef cheetah_module;
@@ -111,7 +115,14 @@ static void raise_cheetah_error(CheetahResult rc, const char* detail) {
         return;
     }
     PyObject* code_obj = PyLong_FromLong((long)rc);
-    if (code_obj == NULL || PyObject_SetAttrString(err, "code", code_obj) < 0) {
+    CheetahModState* st = get_mod_state();
+    int set_rc = -1;
+    if (code_obj != NULL) {
+        set_rc = (st != NULL && st->str_code != NULL)
+                     ? PyObject_SetAttr(err, st->str_code, code_obj)
+                     : PyObject_SetAttrString(err, "code", code_obj);
+    }
+    if (code_obj == NULL || set_rc < 0) {
         Py_XDECREF(code_obj);
         Py_DECREF(err);
         return;
@@ -122,8 +133,56 @@ static void raise_cheetah_error(CheetahResult rc, const char* detail) {
 }
 
 /* ============================================================================
-   Helpers: Strict Integer Parsing & Overflow-Safe Math
+   Helpers: Zero-Alloc Fastcall Parsing, Strict Integer Parsing & Overflow-Safe Math
    ============================================================================ */
+
+static int parse_fastcall_args(PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames,
+                               const char* func_name, const char* const* param_names,
+                               Py_ssize_t min_pos, Py_ssize_t max_params,
+                               PyObject** out_vals) {
+    if (nargs > max_params) {
+        PyErr_Format(PyExc_TypeError, "%s() takes at most %zd positional arguments (%zd given)",
+                     func_name, max_params, nargs);
+        return -1;
+    }
+    for (Py_ssize_t i = 0; i < nargs; ++i) {
+        out_vals[i] = args[i];
+    }
+    const Py_ssize_t nkw = (kwnames != NULL) ? PyTuple_GET_SIZE(kwnames) : 0;
+    for (Py_ssize_t k = 0; k < nkw; ++k) {
+        PyObject* kw = PyTuple_GET_ITEM(kwnames, k);
+        const char* kw_str = PyUnicode_AsUTF8(kw);
+        if (kw_str == NULL) {
+            return -1;
+        }
+        Py_ssize_t match = -1;
+        for (Py_ssize_t p = 0; p < max_params; ++p) {
+            if (strcmp(kw_str, param_names[p]) == 0) {
+                match = p;
+                break;
+            }
+        }
+        if (match < 0) {
+            PyErr_Format(PyExc_TypeError, "%s() got an unexpected keyword argument '%s'",
+                         func_name, kw_str);
+            return -1;
+        }
+        if (match < nargs) {
+            PyErr_Format(PyExc_TypeError, "%s() got multiple values for argument '%s'",
+                         func_name, kw_str);
+            return -1;
+        }
+        out_vals[match] = args[nargs + k];
+    }
+    for (Py_ssize_t r = 0; r < min_pos; ++r) {
+        if (out_vals[r] == NULL) {
+            PyErr_Format(PyExc_TypeError, "%s() missing required argument '%s'",
+                         func_name, param_names[r]);
+            return -1;
+        }
+    }
+    return 0;
+}
 
 static int parse_u32_strict(PyObject* obj, uint32_t* out, uint32_t max_val,
                             CheetahResult err_code, const char* name) {
@@ -266,7 +325,7 @@ typedef struct {
     uint8_t* ptr;
     Py_ssize_t size;
     Py_ssize_t exports;
-    Py_ssize_t active_ops;
+    int writing;
     int resizing;
     int closed;
 } AlignedBufferObject;
@@ -281,26 +340,32 @@ static void AlignedBuffer_dealloc(AlignedBufferObject* self) {
     Py_TYPE(self)->tp_free((PyObject*)self);
 }
 
+static int parse_nonneg_ssize_strict(PyObject* obj, Py_ssize_t* out, const char* err_msg, const char* name) {
+    if (PyBool_Check(obj)) {
+        PyErr_Format(PyExc_TypeError, "%s must be an integer, not bool", name);
+        return -1;
+    }
+    PyObject* idx = PyNumber_Index(obj);
+    if (idx == NULL) return -1;
+    Py_ssize_t v = PyLong_AsSsize_t(idx);
+    Py_DECREF(idx);
+    if (v == -1 && PyErr_Occurred()) return -1;
+    if (v < 0) {
+        PyErr_SetString(PyExc_ValueError, err_msg);
+        return -1;
+    }
+    *out = v;
+    return 0;
+}
+
 static int aligned_buffer_realloc_impl(AlignedBufferObject* self,
                                        PyObject* size_obj,
                                        PyObject* fill_obj,
                                        int preserve_prefix) {
-    if (self->exports > 0 || self->active_ops > 0 || self->resizing) {
-        PyErr_SetString(PyExc_BufferError,
-                        "cannot resize or re-initialize AlignedBuffer with active exports or operations");
-        return -1;
-    }
-    if (PyBool_Check(size_obj)) {
-        PyErr_SetString(PyExc_TypeError, "size must be an integer, not bool");
-        return -1;
-    }
-    PyObject* idx = PyNumber_Index(size_obj);
-    if (idx == NULL) return -1;
-    Py_ssize_t sz = PyLong_AsSsize_t(idx);
-    Py_DECREF(idx);
-    if (sz == -1 && PyErr_Occurred()) return -1;
-    if (sz < 0) {
-        PyErr_SetString(PyExc_ValueError, "AlignedBuffer size must be >= 0");
+    /* R2-P0-17: Convert ALL Python integer arguments FIRST (reentrant __index__ may export,
+       resize, or close `self`), THEN check closed/exports/resizing/writing and lock state! */
+    Py_ssize_t sz = 0;
+    if (parse_nonneg_ssize_strict(size_obj, &sz, "AlignedBuffer size must be >= 0", "size") != 0) {
         return -1;
     }
 
@@ -322,6 +387,16 @@ static int aligned_buffer_realloc_impl(AlignedBufferObject* self,
         fill_byte = (uint32_t)fv;
     }
 
+    if (preserve_prefix && self->closed) {
+        PyErr_SetString(PyExc_ValueError, "operation on closed AlignedBuffer");
+        return -1;
+    }
+    if (self->exports > 0 || self->resizing || self->writing) {
+        PyErr_SetString(PyExc_BufferError,
+                        "cannot resize or re-initialize AlignedBuffer with active exports or operations");
+        return -1;
+    }
+
     uint8_t* old_ptr = self->ptr;
     const Py_ssize_t old_size = self->closed ? 0 : self->size;
     const Py_ssize_t copy_len = (preserve_prefix && old_ptr != NULL && old_size > 0)
@@ -332,7 +407,7 @@ static int aligned_buffer_realloc_impl(AlignedBufferObject* self,
     if (sz == 0) {
         new_ptr = g_empty_aligned_dummy;
     } else {
-        /* Guard against concurrent getbuffer/fill/close/reinit across GIL release (W4-P0-19). */
+        /* Guard against concurrent getbuffer/fill/tobytes/close/reinit across GIL release. */
         self->resizing = 1;
         Py_BEGIN_ALLOW_THREADS
         new_ptr = (uint8_t*)cheetah_alloc_aligned((size_t)sz);
@@ -378,10 +453,6 @@ static PyObject* AlignedBuffer_resize(AlignedBufferObject* self, PyObject* args,
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|$O", kwlist, &size_obj, &fill_obj)) {
         return NULL;
     }
-    if (self->closed) {
-        PyErr_SetString(PyExc_ValueError, "operation on closed AlignedBuffer");
-        return NULL;
-    }
     if (aligned_buffer_realloc_impl(self, size_obj, fill_obj, 1) < 0) {
         return NULL;
     }
@@ -393,7 +464,7 @@ static PyObject* AlignedBuffer_close(AlignedBufferObject* self, PyObject* ignore
     if (self->closed) {
         Py_RETURN_NONE;
     }
-    if (self->exports > 0 || self->active_ops > 0 || self->resizing) {
+    if (self->exports > 0 || self->resizing || self->writing) {
         PyErr_SetString(PyExc_BufferError,
                         "cannot close AlignedBuffer with active exports or in-flight operations");
         return NULL;
@@ -412,8 +483,9 @@ static int AlignedBuffer_getbuffer(AlignedBufferObject* self, Py_buffer* view, i
         PyErr_SetString(PyExc_ValueError, "operation on closed AlignedBuffer");
         return -1;
     }
-    if (self->resizing) {
-        PyErr_SetString(PyExc_BufferError, "cannot export AlignedBuffer while resize is in flight");
+    if (self->resizing || self->writing) {
+        PyErr_SetString(PyExc_BufferError,
+                        "cannot export AlignedBuffer while resize or fill is in flight");
         return -1;
     }
     if (self->ptr == NULL) {
@@ -478,8 +550,9 @@ static PyObject* AlignedBuffer_tobytes(AlignedBufferObject* self, PyObject* igno
         PyErr_SetString(PyExc_ValueError, "operation on closed AlignedBuffer");
         return NULL;
     }
-    if (self->resizing) {
-        PyErr_SetString(PyExc_BufferError, "AlignedBuffer is being resized");
+    if (self->resizing || self->writing) {
+        PyErr_SetString(PyExc_BufferError,
+                        "AlignedBuffer is busy with an in-flight resize or fill");
         return NULL;
     }
     if (self->ptr == NULL || self->size == 0) {
@@ -489,14 +562,8 @@ static PyObject* AlignedBuffer_tobytes(AlignedBufferObject* self, PyObject* igno
 }
 
 static PyObject* AlignedBuffer_fill(AlignedBufferObject* self, PyObject* arg) {
-    if (self->closed) {
-        PyErr_SetString(PyExc_ValueError, "operation on closed AlignedBuffer");
-        return NULL;
-    }
-    if (self->resizing) {
-        PyErr_SetString(PyExc_BufferError, "AlignedBuffer is being resized");
-        return NULL;
-    }
+    /* R2-P0-17 & R2-P0-18: Convert integer arg FIRST, then check closed/exports/resizing/writing
+       and hold exclusive `writing = 1` across GIL-released memset! */
     if (PyBool_Check(arg)) {
         PyErr_SetString(PyExc_TypeError, "fill byte must be an integer in [0, 255], not bool");
         return NULL;
@@ -510,16 +577,23 @@ static PyObject* AlignedBuffer_fill(AlignedBufferObject* self, PyObject* arg) {
         PyErr_SetString(PyExc_ValueError, "fill byte must be in [0, 255]");
         return NULL;
     }
+    if (self->closed) {
+        PyErr_SetString(PyExc_ValueError, "operation on closed AlignedBuffer");
+        return NULL;
+    }
+    if (self->exports > 0 || self->resizing || self->writing) {
+        PyErr_SetString(PyExc_BufferError,
+                        "cannot fill AlignedBuffer with active exports or concurrent operations");
+        return NULL;
+    }
     if (self->ptr != NULL && self->size > 0) {
         uint8_t* ptr = self->ptr;
         const size_t sz = (size_t)self->size;
-        self->active_ops++;
+        self->writing = 1;
         Py_BEGIN_ALLOW_THREADS
         memset(ptr, (int)fv, sz);
         Py_END_ALLOW_THREADS
-        if (self->active_ops > 0) {
-            self->active_ops--;
-        }
+        self->writing = 0;
     }
     Py_RETURN_NONE;
 }
@@ -630,6 +704,11 @@ typedef struct {
     void** ptrs_b;
     size_t ptrs_b_cap;
 
+    const void** c_ptrs_a;
+    size_t c_ptrs_a_cap;
+    const void** c_ptrs_b;
+    size_t c_ptrs_b_cap;
+
     uint8_t* mask_a;
     size_t mask_a_cap;
     uint8_t* mask_b;
@@ -650,45 +729,50 @@ typedef struct {
 static PyTypeObject ScratchType;
 
 static void scratch_free_meta(ScratchObject* self) {
-    if (self->views_a != NULL) { PyMem_RawFree(self->views_a); self->views_a = NULL; self->views_a_cap = 0u; }
-    if (self->views_b != NULL) { PyMem_RawFree(self->views_b); self->views_b = NULL; self->views_b_cap = 0u; }
-    if (self->ptrs_a != NULL)  { PyMem_RawFree(self->ptrs_a);  self->ptrs_a = NULL;  self->ptrs_a_cap = 0u; }
-    if (self->ptrs_b != NULL)  { PyMem_RawFree(self->ptrs_b);  self->ptrs_b = NULL;  self->ptrs_b_cap = 0u; }
-    if (self->mask_a != NULL)  { PyMem_RawFree(self->mask_a);  self->mask_a = NULL;  self->mask_a_cap = 0u; }
-    if (self->mask_b != NULL)  { PyMem_RawFree(self->mask_b);  self->mask_b = NULL;  self->mask_b_cap = 0u; }
-    if (self->err_idx != NULL) { PyMem_RawFree(self->err_idx); self->err_idx = NULL; self->err_idx_cap = 0u; }
-    if (self->updates != NULL) { PyMem_RawFree(self->updates); self->updates = NULL; self->updates_cap = 0u; }
-    if (self->snap_a != NULL)  { PyMem_RawFree(self->snap_a);  self->snap_a = NULL;  self->snap_a_cap = 0u; }
-    if (self->snap_b != NULL)  { PyMem_RawFree(self->snap_b);  self->snap_b = NULL;  self->snap_b_cap = 0u; }
+    if (self->views_a != NULL)  { PyMem_RawFree(self->views_a);  self->views_a = NULL;  self->views_a_cap = 0u; }
+    if (self->views_b != NULL)  { PyMem_RawFree(self->views_b);  self->views_b = NULL;  self->views_b_cap = 0u; }
+    if (self->ptrs_a != NULL)   { PyMem_RawFree(self->ptrs_a);   self->ptrs_a = NULL;   self->ptrs_a_cap = 0u; }
+    if (self->ptrs_b != NULL)   { PyMem_RawFree(self->ptrs_b);   self->ptrs_b = NULL;   self->ptrs_b_cap = 0u; }
+    if (self->c_ptrs_a != NULL) { PyMem_RawFree((void*)self->c_ptrs_a); self->c_ptrs_a = NULL; self->c_ptrs_a_cap = 0u; }
+    if (self->c_ptrs_b != NULL) { PyMem_RawFree((void*)self->c_ptrs_b); self->c_ptrs_b = NULL; self->c_ptrs_b_cap = 0u; }
+    if (self->mask_a != NULL)   { PyMem_RawFree(self->mask_a);   self->mask_a = NULL;   self->mask_a_cap = 0u; }
+    if (self->mask_b != NULL)   { PyMem_RawFree(self->mask_b);   self->mask_b = NULL;   self->mask_b_cap = 0u; }
+    if (self->err_idx != NULL)  { PyMem_RawFree(self->err_idx);  self->err_idx = NULL;  self->err_idx_cap = 0u; }
+    if (self->updates != NULL)  { PyMem_RawFree(self->updates);  self->updates = NULL;  self->updates_cap = 0u; }
+    if (self->snap_a != NULL)   { PyMem_RawFree(self->snap_a);   self->snap_a = NULL;   self->snap_a_cap = 0u; }
+    if (self->snap_b != NULL)   { PyMem_RawFree(self->snap_b);   self->snap_b = NULL;   self->snap_b_cap = 0u; }
 }
 
-static void* scratch_ensure_array(void** slot, size_t* cap_slot,
+/* R2-P0-20: Strict-aliasing-clean slab growth helper (takes `void* cur_ptr` by value and returns
+   replacement `void*`; NEVER type-puns typed struct pointer fields through `void**`). */
+static void* scratch_ensure_array(void* cur_ptr, size_t* cap_slot,
                                   size_t need, size_t elem_size,
                                   size_t* alloc_counter, int zero_init) {
     if (need == 0u) {
-        return *slot;
+        return cur_ptr;
     }
     if (need > (SIZE_MAX / elem_size)) {
         PyErr_NoMemory();
         return NULL;
     }
     const size_t bytes = need * elem_size;
-    if (need > *cap_slot || *slot == NULL) {
-        void* next = PyMem_RawRealloc(*slot, bytes);
+    void* ptr = cur_ptr;
+    if (need > *cap_slot || ptr == NULL) {
+        void* next = PyMem_RawRealloc(ptr, bytes);
         if (next == NULL) {
             PyErr_NoMemory();
             return NULL;
         }
-        *slot = next;
+        ptr = next;
         *cap_slot = need;
         if (alloc_counter != NULL) {
             (*alloc_counter)++;
         }
     }
     if (zero_init) {
-        memset(*slot, 0, bytes);
+        memset(ptr, 0, bytes);
     }
-    return *slot;
+    return ptr;
 }
 
 static int scratch_reserve_meta_internal(ScratchObject* self,
@@ -702,38 +786,73 @@ static int scratch_reserve_meta_internal(ScratchObject* self,
     const size_t va_need = (n >= u2) ? n : u2;
     const size_t snap_a_need = (n >= u) ? n : u;
     const size_t snap_b_need = n;
+    void* next = NULL;
 
     if (va_need > CHEETAH_PY_STACK_MAX) {
-        if (scratch_ensure_array((void**)&self->views_a, &self->views_a_cap, va_need,
-                                 sizeof(Py_buffer), &self->meta_alloc_count, 0) == NULL) return -1;
+        next = scratch_ensure_array(self->views_a, &self->views_a_cap, va_need,
+                                    sizeof(Py_buffer), &self->meta_alloc_count, 0);
+        if (next == NULL) return -1;
+        self->views_a = (Py_buffer*)next;
     }
     if (r > CHEETAH_PY_STACK_MAX) {
-        if (scratch_ensure_array((void**)&self->views_b, &self->views_b_cap, r,
-                                 sizeof(Py_buffer), &self->meta_alloc_count, 0) == NULL) return -1;
-        if (scratch_ensure_array((void**)&self->ptrs_b, &self->ptrs_b_cap, r,
-                                 sizeof(void*), &self->meta_alloc_count, 0) == NULL) return -1;
-        if (scratch_ensure_array((void**)&self->err_idx, &self->err_idx_cap, r,
-                                 sizeof(uint32_t), &self->meta_alloc_count, 0) == NULL) return -1;
+        next = scratch_ensure_array(self->views_b, &self->views_b_cap, r,
+                                    sizeof(Py_buffer), &self->meta_alloc_count, 0);
+        if (next == NULL) return -1;
+        self->views_b = (Py_buffer*)next;
+
+        next = scratch_ensure_array(self->ptrs_b, &self->ptrs_b_cap, r,
+                                    sizeof(void*), &self->meta_alloc_count, 0);
+        if (next == NULL) return -1;
+        self->ptrs_b = (void**)next;
+
+        next = scratch_ensure_array((void*)self->c_ptrs_b, &self->c_ptrs_b_cap, r,
+                                    sizeof(const void*), &self->meta_alloc_count, 0);
+        if (next == NULL) return -1;
+        self->c_ptrs_b = (const void**)next;
+
+        next = scratch_ensure_array(self->err_idx, &self->err_idx_cap, r,
+                                    sizeof(uint32_t), &self->meta_alloc_count, 0);
+        if (next == NULL) return -1;
+        self->err_idx = (uint32_t*)next;
     }
     if (n > CHEETAH_PY_STACK_MAX) {
-        if (scratch_ensure_array((void**)&self->ptrs_a, &self->ptrs_a_cap, n,
-                                 sizeof(void*), &self->meta_alloc_count, 0) == NULL) return -1;
-        if (scratch_ensure_array((void**)&self->mask_a, &self->mask_a_cap, n,
-                                 sizeof(uint8_t), &self->meta_alloc_count, 0) == NULL) return -1;
-        if (scratch_ensure_array((void**)&self->mask_b, &self->mask_b_cap, n,
-                                 sizeof(uint8_t), &self->meta_alloc_count, 0) == NULL) return -1;
+        next = scratch_ensure_array(self->ptrs_a, &self->ptrs_a_cap, n,
+                                    sizeof(void*), &self->meta_alloc_count, 0);
+        if (next == NULL) return -1;
+        self->ptrs_a = (void**)next;
+
+        next = scratch_ensure_array((void*)self->c_ptrs_a, &self->c_ptrs_a_cap, n,
+                                    sizeof(const void*), &self->meta_alloc_count, 0);
+        if (next == NULL) return -1;
+        self->c_ptrs_a = (const void**)next;
+
+        next = scratch_ensure_array(self->mask_a, &self->mask_a_cap, n,
+                                    sizeof(uint8_t), &self->meta_alloc_count, 0);
+        if (next == NULL) return -1;
+        self->mask_a = (uint8_t*)next;
+
+        next = scratch_ensure_array(self->mask_b, &self->mask_b_cap, n,
+                                    sizeof(uint8_t), &self->meta_alloc_count, 0);
+        if (next == NULL) return -1;
+        self->mask_b = (uint8_t*)next;
     }
     if (u > CHEETAH_PY_STACK_MAX) {
-        if (scratch_ensure_array((void**)&self->updates, &self->updates_cap, u,
-                                 sizeof(CheetahParityUpdate), &self->meta_alloc_count, 0) == NULL) return -1;
+        next = scratch_ensure_array(self->updates, &self->updates_cap, u,
+                                    sizeof(CheetahParityUpdate), &self->meta_alloc_count, 0);
+        if (next == NULL) return -1;
+        self->updates = (CheetahParityUpdate*)next;
     }
     if (snap_a_need > CHEETAH_PY_STACK_MAX) {
-        if (scratch_ensure_array((void**)&self->snap_a, &self->snap_a_cap, snap_a_need,
-                                 sizeof(PyObject*), &self->meta_alloc_count, 0) == NULL) return -1;
+        next = scratch_ensure_array(self->snap_a, &self->snap_a_cap, snap_a_need,
+                                    sizeof(PyObject*), &self->meta_alloc_count, 0);
+        if (next == NULL) return -1;
+        self->snap_a = (PyObject**)next;
     }
     if (snap_b_need > CHEETAH_PY_STACK_MAX) {
-        if (scratch_ensure_array((void**)&self->snap_b, &self->snap_b_cap, snap_b_need,
-                                 sizeof(PyObject*), &self->meta_alloc_count, 0) == NULL) return -1;
+        next = scratch_ensure_array(self->snap_b, &self->snap_b_cap, snap_b_need,
+                                    sizeof(PyObject*), &self->meta_alloc_count, 0);
+        if (next == NULL) return -1;
+        self->snap_b = (PyObject**)next;
     }
     return 0;
 }
@@ -744,12 +863,31 @@ static void Scratch_dealloc(ScratchObject* self) {
     Py_TYPE(self)->tp_free((PyObject*)self);
 }
 
-static AlignedBufferObject* alloc_aligned_buffer_object(PyObject* size_obj) {
-    PyObject* call_args = PyTuple_Pack(1, size_obj);
-    if (call_args == NULL) return NULL;
-    PyObject* obj = PyObject_CallObject((PyObject*)&AlignedBufferType, call_args);
-    Py_DECREF(call_args);
-    return (AlignedBufferObject*)obj;
+static AlignedBufferObject* alloc_aligned_buffer_c(Py_ssize_t sz) {
+    AlignedBufferObject* obj = (AlignedBufferObject*)AlignedBufferType.tp_alloc(&AlignedBufferType, 0);
+    if (obj == NULL) {
+        return NULL;
+    }
+    if (sz == 0) {
+        obj->ptr = g_empty_aligned_dummy;
+        obj->size = 0;
+        return obj;
+    }
+    uint8_t* p = NULL;
+    Py_BEGIN_ALLOW_THREADS
+    p = (uint8_t*)cheetah_alloc_aligned((size_t)sz);
+    if (p != NULL) {
+        memset(p, 0, (size_t)sz);
+    }
+    Py_END_ALLOW_THREADS
+    if (p == NULL) {
+        Py_DECREF(obj);
+        PyErr_NoMemory();
+        return NULL;
+    }
+    obj->ptr = p;
+    obj->size = sz;
+    return obj;
 }
 
 static int Scratch_init(ScratchObject* self, PyObject* args, PyObject* kwds) {
@@ -758,19 +896,26 @@ static int Scratch_init(ScratchObject* self, PyObject* args, PyObject* kwds) {
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "|O", kwlist, &init_obj)) {
         return -1;
     }
+    /* R2-P0-17: Convert Python integer arg FIRST, then check/lock `in_use`! */
+    Py_ssize_t sz = 0;
+    if (init_obj != NULL) {
+        if (parse_nonneg_ssize_strict(init_obj, &sz, "initial_bytes must be >= 0", "initial_bytes") != 0) {
+            return -1;
+        }
+    }
     if (self->in_use) {
         raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "cannot re-initialize Scratch while in use");
         return -1;
     }
-    PyObject* sz_arg = init_obj;
-    PyObject* zero_tmp = NULL;
-    if (sz_arg == NULL) {
-        zero_tmp = PyLong_FromLong(0L);
-        if (zero_tmp == NULL) return -1;
-        sz_arg = zero_tmp;
+    if (self->buf != NULL && !self->buf->closed &&
+        (self->buf->exports > 0 || self->buf->resizing || self->buf->writing)) {
+        PyErr_SetString(PyExc_BufferError,
+                        "cannot re-initialize Scratch while its AlignedBuffer has active exports or operations");
+        return -1;
     }
-    AlignedBufferObject* new_buf = alloc_aligned_buffer_object(sz_arg);
-    Py_XDECREF(zero_tmp);
+    self->in_use = 1;
+    AlignedBufferObject* new_buf = alloc_aligned_buffer_c(sz);
+    self->in_use = 0;
     if (new_buf == NULL) {
         return -1;
     }
@@ -779,28 +924,25 @@ static int Scratch_init(ScratchObject* self, PyObject* args, PyObject* kwds) {
 }
 
 static PyObject* Scratch_ensure(ScratchObject* self, PyObject* req_obj) {
+    /* R2-P0-17: Convert Python integer arg FIRST, then check/lock `in_use`! */
+    Py_ssize_t req = 0;
+    if (parse_nonneg_ssize_strict(req_obj, &req, "required_bytes must be >= 0", "required_bytes") != 0) {
+        return NULL;
+    }
     if (self->in_use) {
         raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "cannot resize Scratch while in use");
         return NULL;
     }
-    if (PyBool_Check(req_obj)) {
-        PyErr_SetString(PyExc_TypeError, "required_bytes must be an integer, not bool");
-        return NULL;
-    }
-    PyObject* idx = PyNumber_Index(req_obj);
-    if (idx == NULL) return NULL;
-    Py_ssize_t req = PyLong_AsSsize_t(idx);
-    Py_DECREF(idx);
-    if (req == -1 && PyErr_Occurred()) return NULL;
-    if (req < 0) {
-        PyErr_SetString(PyExc_ValueError, "required_bytes must be >= 0");
-        return NULL;
-    }
     if (self->buf == NULL || self->buf->closed || req > self->buf->size) {
-        PyObject* sz_obj = PyLong_FromSsize_t(req);
-        if (sz_obj == NULL) return NULL;
-        AlignedBufferObject* new_buf = alloc_aligned_buffer_object(sz_obj);
-        Py_DECREF(sz_obj);
+        if (self->buf != NULL && !self->buf->closed &&
+            (self->buf->exports > 0 || self->buf->resizing || self->buf->writing)) {
+            PyErr_SetString(PyExc_BufferError,
+                            "cannot grow Scratch while its AlignedBuffer has active exports or operations");
+            return NULL;
+        }
+        self->in_use = 1;
+        AlignedBufferObject* new_buf = alloc_aligned_buffer_c(req);
+        self->in_use = 0;
         if (new_buf == NULL) return NULL;
         Py_XSETREF(self->buf, new_buf);
     }
@@ -809,20 +951,21 @@ static PyObject* Scratch_ensure(ScratchObject* self, PyObject* req_obj) {
 }
 
 static PyObject* Scratch_reserve_meta(ScratchObject* self, PyObject* args) {
-    if (self->in_use) {
-        raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "cannot reserve Scratch metadata while in use");
-        return NULL;
-    }
     PyObject* n_obj = NULL;
     PyObject* r_obj = NULL;
     PyObject* u_obj = NULL;
     if (!PyArg_ParseTuple(args, "OOO", &n_obj, &r_obj, &u_obj)) {
         return NULL;
     }
+    /* R2-P0-17: Convert ALL Python integer arguments FIRST before checking `in_use`! */
     uint32_t n = 0u, r = 0u, u = 0u;
     if (parse_u32_strict(n_obj, &n, CHEETAH_MAX_SHARDS, CHEETAH_INVALID_COUNTS, "n") != 0) return NULL;
     if (parse_u32_strict(r_obj, &r, CHEETAH_MAX_SHARDS, CHEETAH_INVALID_COUNTS, "r") != 0) return NULL;
     if (parse_u32_strict(u_obj, &u, CHEETAH_MAX_SHARDS, CHEETAH_INVALID_ARGUMENT, "max_updates") != 0) return NULL;
+    if (self->in_use) {
+        raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "cannot reserve Scratch metadata while in use");
+        return NULL;
+    }
     if (scratch_reserve_meta_internal(self, n, r, u) < 0) {
         return NULL;
     }
@@ -1006,8 +1149,11 @@ static Py_buffer* ws_alloc_views_a(WorkspaceHolder* ws, size_t n, Py_buffer* sta
     *out_heap = 0;
     if (n <= CHEETAH_PY_STACK_MAX) return stack_buf;
     if (ws->scratch != NULL) {
-        return (Py_buffer*)scratch_ensure_array((void**)&ws->scratch->views_a, &ws->scratch->views_a_cap,
-                                                n, sizeof(Py_buffer), &ws->scratch->meta_alloc_count, 1);
+        void* next = scratch_ensure_array(ws->scratch->views_a, &ws->scratch->views_a_cap,
+                                          n, sizeof(Py_buffer), &ws->scratch->meta_alloc_count, 1);
+        if (next == NULL) return NULL;
+        ws->scratch->views_a = (Py_buffer*)next;
+        return ws->scratch->views_a;
     }
     *out_heap = 1;
     return (Py_buffer*)meta_raw_calloc(n, sizeof(Py_buffer));
@@ -1017,8 +1163,11 @@ static Py_buffer* ws_alloc_views_b(WorkspaceHolder* ws, size_t n, Py_buffer* sta
     *out_heap = 0;
     if (n <= CHEETAH_PY_STACK_MAX) return stack_buf;
     if (ws->scratch != NULL) {
-        return (Py_buffer*)scratch_ensure_array((void**)&ws->scratch->views_b, &ws->scratch->views_b_cap,
-                                                n, sizeof(Py_buffer), &ws->scratch->meta_alloc_count, 1);
+        void* next = scratch_ensure_array(ws->scratch->views_b, &ws->scratch->views_b_cap,
+                                          n, sizeof(Py_buffer), &ws->scratch->meta_alloc_count, 1);
+        if (next == NULL) return NULL;
+        ws->scratch->views_b = (Py_buffer*)next;
+        return ws->scratch->views_b;
     }
     *out_heap = 1;
     return (Py_buffer*)meta_raw_calloc(n, sizeof(Py_buffer));
@@ -1028,8 +1177,11 @@ static void** ws_alloc_ptrs_a(WorkspaceHolder* ws, size_t n, void** stack_buf, i
     *out_heap = 0;
     if (n <= CHEETAH_PY_STACK_MAX) return stack_buf;
     if (ws->scratch != NULL) {
-        return (void**)scratch_ensure_array((void**)&ws->scratch->ptrs_a, &ws->scratch->ptrs_a_cap,
-                                            n, sizeof(void*), &ws->scratch->meta_alloc_count, 1);
+        void* next = scratch_ensure_array(ws->scratch->ptrs_a, &ws->scratch->ptrs_a_cap,
+                                          n, sizeof(void*), &ws->scratch->meta_alloc_count, 1);
+        if (next == NULL) return NULL;
+        ws->scratch->ptrs_a = (void**)next;
+        return ws->scratch->ptrs_a;
     }
     *out_heap = 1;
     return (void**)meta_raw_calloc(n, sizeof(void*));
@@ -1039,11 +1191,42 @@ static void** ws_alloc_ptrs_b(WorkspaceHolder* ws, size_t n, void** stack_buf, i
     *out_heap = 0;
     if (n <= CHEETAH_PY_STACK_MAX) return stack_buf;
     if (ws->scratch != NULL) {
-        return (void**)scratch_ensure_array((void**)&ws->scratch->ptrs_b, &ws->scratch->ptrs_b_cap,
-                                            n, sizeof(void*), &ws->scratch->meta_alloc_count, 1);
+        void* next = scratch_ensure_array(ws->scratch->ptrs_b, &ws->scratch->ptrs_b_cap,
+                                          n, sizeof(void*), &ws->scratch->meta_alloc_count, 1);
+        if (next == NULL) return NULL;
+        ws->scratch->ptrs_b = (void**)next;
+        return ws->scratch->ptrs_b;
     }
     *out_heap = 1;
     return (void**)meta_raw_calloc(n, sizeof(void*));
+}
+
+static const void** ws_alloc_c_ptrs_a(WorkspaceHolder* ws, size_t n, const void** stack_buf, int* out_heap) {
+    *out_heap = 0;
+    if (n <= CHEETAH_PY_STACK_MAX) return stack_buf;
+    if (ws->scratch != NULL) {
+        void* next = scratch_ensure_array((void*)ws->scratch->c_ptrs_a, &ws->scratch->c_ptrs_a_cap,
+                                          n, sizeof(const void*), &ws->scratch->meta_alloc_count, 1);
+        if (next == NULL) return NULL;
+        ws->scratch->c_ptrs_a = (const void**)next;
+        return ws->scratch->c_ptrs_a;
+    }
+    *out_heap = 1;
+    return (const void**)meta_raw_calloc(n, sizeof(const void*));
+}
+
+static const void** ws_alloc_c_ptrs_b(WorkspaceHolder* ws, size_t n, const void** stack_buf, int* out_heap) {
+    *out_heap = 0;
+    if (n <= CHEETAH_PY_STACK_MAX) return stack_buf;
+    if (ws->scratch != NULL) {
+        void* next = scratch_ensure_array((void*)ws->scratch->c_ptrs_b, &ws->scratch->c_ptrs_b_cap,
+                                          n, sizeof(const void*), &ws->scratch->meta_alloc_count, 1);
+        if (next == NULL) return NULL;
+        ws->scratch->c_ptrs_b = (const void**)next;
+        return ws->scratch->c_ptrs_b;
+    }
+    *out_heap = 1;
+    return (const void**)meta_raw_calloc(n, sizeof(const void*));
 }
 
 static uint8_t* ws_alloc_mask_a(WorkspaceHolder* ws, size_t n, uint8_t* stack_buf, int* out_heap) {
@@ -1053,8 +1236,11 @@ static uint8_t* ws_alloc_mask_a(WorkspaceHolder* ws, size_t n, uint8_t* stack_bu
         return stack_buf;
     }
     if (ws->scratch != NULL) {
-        return (uint8_t*)scratch_ensure_array((void**)&ws->scratch->mask_a, &ws->scratch->mask_a_cap,
-                                              n, sizeof(uint8_t), &ws->scratch->meta_alloc_count, 1);
+        void* next = scratch_ensure_array(ws->scratch->mask_a, &ws->scratch->mask_a_cap,
+                                          n, sizeof(uint8_t), &ws->scratch->meta_alloc_count, 1);
+        if (next == NULL) return NULL;
+        ws->scratch->mask_a = (uint8_t*)next;
+        return ws->scratch->mask_a;
     }
     *out_heap = 1;
     return (uint8_t*)meta_raw_calloc(n, sizeof(uint8_t));
@@ -1067,8 +1253,11 @@ static uint8_t* ws_alloc_mask_b(WorkspaceHolder* ws, size_t n, uint8_t* stack_bu
         return stack_buf;
     }
     if (ws->scratch != NULL) {
-        return (uint8_t*)scratch_ensure_array((void**)&ws->scratch->mask_b, &ws->scratch->mask_b_cap,
-                                              n, sizeof(uint8_t), &ws->scratch->meta_alloc_count, 1);
+        void* next = scratch_ensure_array(ws->scratch->mask_b, &ws->scratch->mask_b_cap,
+                                          n, sizeof(uint8_t), &ws->scratch->meta_alloc_count, 1);
+        if (next == NULL) return NULL;
+        ws->scratch->mask_b = (uint8_t*)next;
+        return ws->scratch->mask_b;
     }
     *out_heap = 1;
     return (uint8_t*)meta_raw_calloc(n, sizeof(uint8_t));
@@ -1078,8 +1267,11 @@ static uint32_t* ws_alloc_err_idx(WorkspaceHolder* ws, size_t n, uint32_t* stack
     *out_heap = 0;
     if (n <= CHEETAH_PY_STACK_MAX) return stack_buf;
     if (ws->scratch != NULL) {
-        return (uint32_t*)scratch_ensure_array((void**)&ws->scratch->err_idx, &ws->scratch->err_idx_cap,
-                                               n, sizeof(uint32_t), &ws->scratch->meta_alloc_count, 1);
+        void* next = scratch_ensure_array(ws->scratch->err_idx, &ws->scratch->err_idx_cap,
+                                          n, sizeof(uint32_t), &ws->scratch->meta_alloc_count, 1);
+        if (next == NULL) return NULL;
+        ws->scratch->err_idx = (uint32_t*)next;
+        return ws->scratch->err_idx;
     }
     *out_heap = 1;
     return (uint32_t*)meta_raw_calloc(n, sizeof(uint32_t));
@@ -1090,9 +1282,11 @@ static CheetahParityUpdate* ws_alloc_updates(WorkspaceHolder* ws, size_t n,
     *out_heap = 0;
     if (n <= CHEETAH_PY_STACK_MAX) return stack_buf;
     if (ws->scratch != NULL) {
-        return (CheetahParityUpdate*)scratch_ensure_array(
-            (void**)&ws->scratch->updates, &ws->scratch->updates_cap,
-            n, sizeof(CheetahParityUpdate), &ws->scratch->meta_alloc_count, 1);
+        void* next = scratch_ensure_array(ws->scratch->updates, &ws->scratch->updates_cap,
+                                          n, sizeof(CheetahParityUpdate), &ws->scratch->meta_alloc_count, 1);
+        if (next == NULL) return NULL;
+        ws->scratch->updates = (CheetahParityUpdate*)next;
+        return ws->scratch->updates;
     }
     *out_heap = 1;
     return (CheetahParityUpdate*)meta_raw_calloc(n, sizeof(CheetahParityUpdate));
@@ -1105,6 +1299,7 @@ static CheetahParityUpdate* ws_alloc_updates(WorkspaceHolder* ws, size_t n,
 typedef struct {
     PyObject* stack_items[CHEETAH_PY_STACK_MAX];
     PyObject* heap_tuple;
+    PyObject** raw_items;
     PyObject** items;
     uint32_t count;
     int owns_item_refs;
@@ -1121,30 +1316,18 @@ static void seq_snapshot_release(SeqSnapshot* snap) {
             snap->items[i] = NULL;
         }
     }
+    if (snap->raw_items != NULL) {
+        PyMem_RawFree(snap->raw_items);
+    }
     Py_XDECREF(snap->heap_tuple);
     memset(snap, 0, sizeof(*snap));
 }
 
-static int seq_snapshot_acquire_ws(PyObject* seq_obj, uint32_t expected_count,
-                                   int exact_count, uint32_t max_count,
-                                   CheetahResult count_err, const char* name,
-                                   WorkspaceHolder* ws, int scratch_slot,
-                                   SeqSnapshot* snap) {
-    seq_snapshot_init(snap);
-    if (PyBytes_Check(seq_obj) || PyByteArray_Check(seq_obj) || PyUnicode_Check(seq_obj)) {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "%s must be a sequence of shard buffers, not a single bytes/str", name);
-        raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, msg);
-        return -1;
-    }
-    PyObject* fast = PySequence_Fast(seq_obj, "expected a sequence");
-    if (fast == NULL) {
-        return -1;
-    }
-    const Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
+static int seq_snapshot_check_len(Py_ssize_t n, uint32_t expected_count,
+                                  int exact_count, uint32_t max_count,
+                                  CheetahResult count_err, const char* name) {
     if (n < 0 || (exact_count && (uint64_t)n != (uint64_t)expected_count) ||
         (!exact_count && (uint64_t)n > (uint64_t)max_count)) {
-        Py_DECREF(fast);
         char msg[160];
         if (exact_count) {
             snprintf(msg, sizeof(msg), "%s length (%zd) does not match expected (%u)",
@@ -1156,51 +1339,136 @@ static int seq_snapshot_acquire_ws(PyObject* seq_obj, uint32_t expected_count,
         raise_cheetah_error(count_err, msg);
         return -1;
     }
-    const uint32_t cnt = (uint32_t)n;
-    snap->count = cnt;
+    return 0;
+}
+
+static PyObject** seq_snapshot_alloc_slots(SeqSnapshot* snap, uint32_t cnt,
+                                           WorkspaceHolder* ws, int scratch_slot) {
     if (cnt <= CHEETAH_PY_STACK_MAX) {
-        PyObject** src = PySequence_Fast_ITEMS(fast);
-        for (uint32_t i = 0u; i < cnt; ++i) {
-            snap->stack_items[i] = src[i];
-            Py_INCREF(snap->stack_items[i]);
-        }
-        Py_DECREF(fast);
-        snap->owns_item_refs = 1;
-        snap->items = snap->stack_items;
-        return 0;
-    }
-    if (PyTuple_CheckExact(fast)) {
-        snap->heap_tuple = fast;
-        snap->items = PySequence_Fast_ITEMS(snap->heap_tuple);
-        return 0;
+        return snap->stack_items;
     }
     if (ws != NULL && ws->scratch != NULL && (scratch_slot == 0 || scratch_slot == 1)) {
         ScratchObject* sc = ws->scratch;
-        PyObject*** slot_ptr = (scratch_slot == 0) ? &sc->snap_a : &sc->snap_b;
-        size_t* cap_ptr = (scratch_slot == 0) ? &sc->snap_a_cap : &sc->snap_b_cap;
-        PyObject** dst = (PyObject**)scratch_ensure_array(
-            (void**)slot_ptr, cap_ptr, (size_t)cnt, sizeof(PyObject*), &sc->meta_alloc_count, 0);
-        if (dst == NULL) {
-            Py_DECREF(fast);
+        if (scratch_slot == 0) {
+            void* next = scratch_ensure_array(sc->snap_a, &sc->snap_a_cap,
+                                              (size_t)cnt, sizeof(PyObject*), &sc->meta_alloc_count, 0);
+            if (next == NULL) return NULL;
+            sc->snap_a = (PyObject**)next;
+            return sc->snap_a;
+        }
+        void* next = scratch_ensure_array(sc->snap_b, &sc->snap_b_cap,
+                                          (size_t)cnt, sizeof(PyObject*), &sc->meta_alloc_count, 0);
+        if (next == NULL) return NULL;
+        sc->snap_b = (PyObject**)next;
+        return sc->snap_b;
+    }
+    PyObject** raw = (PyObject**)meta_raw_calloc((size_t)cnt, sizeof(PyObject*));
+    if (raw == NULL) return NULL;
+    snap->raw_items = raw;
+    return raw;
+}
+
+static int seq_snapshot_acquire_ws(PyObject* seq_obj, uint32_t expected_count,
+                                   int exact_count, uint32_t max_count,
+                                   CheetahResult count_err, const char* name,
+                                   WorkspaceHolder* ws, int scratch_slot,
+                                   SeqSnapshot* snap) {
+    seq_snapshot_init(snap);
+    if (PyBytes_Check(seq_obj) || PyByteArray_Check(seq_obj) ||
+        PyUnicode_Check(seq_obj) || PyMemoryView_Check(seq_obj)) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s must be a sequence, not a single bytes/str/memoryview buffer", name);
+        raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, msg);
+        return -1;
+    }
+
+    /* R2-P0-22: Zero-allocation direct indexing for exact tuple, list, tuple subclasses, and
+       general Sequence objects (never allocating a temporary PySequence_Fast wrapper list!). */
+    if (PyTuple_CheckExact(seq_obj)) {
+        const Py_ssize_t n = PyTuple_GET_SIZE(seq_obj);
+        if (seq_snapshot_check_len(n, expected_count, exact_count, max_count, count_err, name) != 0) {
             return -1;
         }
-        PyObject** src = PySequence_Fast_ITEMS(fast);
+        Py_INCREF(seq_obj);
+        snap->heap_tuple = seq_obj;
+        snap->count = (uint32_t)n;
+        snap->items = (n > 0) ? &PyTuple_GET_ITEM(seq_obj, 0) : snap->stack_items;
+        snap->owns_item_refs = 0;
+        return 0;
+    }
+
+    if (PyList_Check(seq_obj) || PyTuple_Check(seq_obj)) {
+        const Py_ssize_t n = PyList_Check(seq_obj) ? PyList_GET_SIZE(seq_obj) : PyTuple_GET_SIZE(seq_obj);
+        if (seq_snapshot_check_len(n, expected_count, exact_count, max_count, count_err, name) != 0) {
+            return -1;
+        }
+        const uint32_t cnt = (uint32_t)n;
+        PyObject** dst = seq_snapshot_alloc_slots(snap, cnt, ws, scratch_slot);
+        if (dst == NULL) return -1;
+        PyObject** src = PySequence_Fast_ITEMS(seq_obj);
         for (uint32_t i = 0u; i < cnt; ++i) {
             dst[i] = src[i];
             Py_INCREF(dst[i]);
         }
-        Py_DECREF(fast);
-        snap->owns_item_refs = 1;
+        snap->count = cnt;
         snap->items = dst;
+        snap->owns_item_refs = 1;
         return 0;
     }
-    PyObject* tup = PySequence_Tuple(fast);
-    Py_DECREF(fast);
-    if (tup == NULL) {
+
+    if (PySequence_Check(seq_obj) && !PyDict_Check(seq_obj)) {
+        const Py_ssize_t n = PySequence_Size(seq_obj);
+        if (n >= 0) {
+            if (seq_snapshot_check_len(n, expected_count, exact_count, max_count, count_err, name) != 0) {
+                return -1;
+            }
+            const uint32_t cnt = (uint32_t)n;
+            PyObject** dst = seq_snapshot_alloc_slots(snap, cnt, ws, scratch_slot);
+            if (dst == NULL) return -1;
+            snap->items = dst;
+            snap->owns_item_refs = 1;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                PyObject* elem = PySequence_GetItem(seq_obj, (Py_ssize_t)i);
+                if (elem == NULL) {
+                    snap->count = i;
+                    seq_snapshot_release(snap);
+                    return -1;
+                }
+                dst[i] = elem;
+            }
+            snap->count = cnt;
+            return 0;
+        }
+        if (!PyErr_ExceptionMatches(PyExc_TypeError)) {
+            return -1;
+        }
+        PyErr_Clear();
+    }
+
+    PyObject* fast = PySequence_Fast(seq_obj, "expected a sequence");
+    if (fast == NULL) {
         return -1;
     }
-    snap->heap_tuple = tup;
-    snap->items = PySequence_Fast_ITEMS(snap->heap_tuple);
+    const Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
+    if (seq_snapshot_check_len(n, expected_count, exact_count, max_count, count_err, name) != 0) {
+        Py_DECREF(fast);
+        return -1;
+    }
+    const uint32_t cnt = (uint32_t)n;
+    PyObject** dst = seq_snapshot_alloc_slots(snap, cnt, ws, scratch_slot);
+    if (dst == NULL) {
+        Py_DECREF(fast);
+        return -1;
+    }
+    PyObject** src = PySequence_Fast_ITEMS(fast);
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        dst[i] = src[i];
+        Py_INCREF(dst[i]);
+    }
+    Py_DECREF(fast);
+    snap->count = cnt;
+    snap->items = dst;
+    snap->owns_item_refs = 1;
     return 0;
 }
 
@@ -1375,18 +1643,20 @@ static void plan_maybe_destroy_locked(PlanObject* self) {
     if (!self->closing || self->active_ops != 0u) {
         return;
     }
-    if (self->plan != NULL) {
-        CheetahPlan* p = self->plan;
-        self->plan = NULL;
-        if (!plan_is_foreign_threaded_fork(self)) {
-            Py_BEGIN_ALLOW_THREADS
-            cheetah_plan_destroy(p);
-            Py_END_ALLOW_THREADS
-        }
+    /* R2-P0-19: Atomically detach BOTH `self->plan` AND `self->pool_ref` into locals while
+       holding the GIL BEFORE releasing the GIL for `cheetah_plan_destroy(p)` so a second
+       concurrent `Plan.close()` cannot release the pool lease mid-destroy! */
+    CheetahPlan* p = self->plan;
+    ThreadPoolObject* tp = self->pool_ref;
+    self->plan = NULL;
+    self->pool_ref = NULL;
+
+    if (p != NULL && !plan_is_foreign_threaded_fork(self)) {
+        Py_BEGIN_ALLOW_THREADS
+        cheetah_plan_destroy(p);
+        Py_END_ALLOW_THREADS
     }
-    if (self->pool_ref != NULL) {
-        ThreadPoolObject* tp = self->pool_ref;
-        self->pool_ref = NULL;
+    if (tp != NULL) {
         if (tp->active_plans > 0u) {
             tp->active_plans--;
         }
@@ -1607,16 +1877,28 @@ static PyObject* Plan_get_closed(PlanObject* self, void* closure) {
     Py_RETURN_FALSE;
 }
 
+static int ensure_not_forked_before_c(const PlanObject* self) {
+    if (plan_is_foreign_threaded_fork(self)) {
+        raise_cheetah_error(
+            CHEETAH_INVALID_ARGUMENT,
+            "inherited threaded Plan cannot be used after os.fork(); create a new Plan in the child");
+        return -1;
+    }
+    return 0;
+}
+
 /* --- scratch_bytes(shard_bytes, op_mask=CHEETAH_OP_ALL, max_updates=0) --- */
-static PyObject* Plan_scratch_bytes(PlanObject* self, PyObject* args, PyObject* kwds) {
+static PyObject* Plan_scratch_bytes(PlanObject* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
     if (ensure_plan_open(self) != 0) return NULL;
-    static char* kwlist[] = {"shard_bytes", "op_mask", "max_updates", NULL};
-    PyObject* sb_obj = NULL;
-    PyObject* op_obj = NULL;
-    PyObject* mu_obj = NULL;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|OO", kwlist, &sb_obj, &op_obj, &mu_obj)) {
+    static const char* const params[] = {"shard_bytes", "op_mask", "max_updates"};
+    PyObject* vals[3] = {NULL, NULL, NULL};
+    if (parse_fastcall_args(args, nargs, kwnames, "scratch_bytes", params, 1, 3, vals) != 0) {
         return NULL;
     }
+    PyObject* sb_obj = vals[0];
+    PyObject* op_obj = vals[1];
+    PyObject* mu_obj = vals[2];
+
     /* Mirror native C cheetah_plan_scratch_bytes validation order: op_mask & max_updates BEFORE shard_bytes. */
     uint32_t op_mask = CHEETAH_OP_ALL;
     if (op_obj != NULL && op_obj != Py_None) {
@@ -1641,8 +1923,18 @@ static PyObject* Plan_scratch_bytes(PlanObject* self, PyObject* args, PyObject* 
     size_t sb = 0u;
     if (parse_shard_bytes_gran(sb_obj, self->granularity, &sb) != 0) return NULL;
 
+    /* R2-P0-21: Re-check open + creator_pid and acquire an `active_ops` lease AFTER all Python
+       `__index__` conversions so reentrant `plan.close()` or `os.fork()` cannot UAF `self->plan`! */
+    CheetahPlan* raw_plan = NULL;
+    if (plan_acquire_op(self, &raw_plan) != 0) {
+        return NULL;
+    }
     size_t out_bytes = 0u;
-    CheetahResult rc = cheetah_plan_scratch_bytes(self->plan, sb, op_mask, max_updates, &out_bytes);
+    CheetahResult rc = CHEETAH_INTERNAL_ERROR;
+    Py_BEGIN_ALLOW_THREADS
+    rc = cheetah_plan_scratch_bytes(raw_plan, sb, op_mask, max_updates, &out_bytes);
+    Py_END_ALLOW_THREADS
+    plan_release_op(self);
     if (rc != CHEETAH_SUCCESS) {
         raise_cheetah_error(rc, "cheetah_plan_scratch_bytes failed");
         return NULL;
@@ -1651,15 +1943,16 @@ static PyObject* Plan_scratch_bytes(PlanObject* self, PyObject* args, PyObject* 
 }
 
 /* --- encode_into(data_shards, parity_out, workspace=None) --- */
-static PyObject* Plan_encode_into(PlanObject* self, PyObject* args, PyObject* kwds) {
+static PyObject* Plan_encode_into(PlanObject* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
     if (ensure_plan_open(self) != 0) return NULL;
-    static char* kwlist[] = {"data_shards", "parity_out", "workspace", NULL};
-    PyObject* data_obj = NULL;
-    PyObject* parity_obj = NULL;
-    PyObject* ws_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|O", kwlist, &data_obj, &parity_obj, &ws_obj)) {
+    static const char* const params[] = {"data_shards", "parity_out", "workspace"};
+    PyObject* vals[3] = {NULL, NULL, Py_None};
+    if (parse_fastcall_args(args, nargs, kwnames, "encode_into", params, 2, 3, vals) != 0) {
         return NULL;
     }
+    PyObject* data_obj = vals[0];
+    PyObject* parity_obj = vals[1];
+    PyObject* ws_obj = vals[2];
 
     CheetahPlan* raw_plan = NULL;
     if (plan_acquire_op(self, &raw_plan) != 0) return NULL;
@@ -1690,7 +1983,7 @@ static PyObject* Plan_encode_into(PlanObject* self, PyObject* args, PyObject* kw
     if (seq_snapshot_acquire_ws(parity_obj, R, 1, R, CHEETAH_INVALID_COUNTS, "parity_out", &ws, 1, &par_snap) != 0) goto cleanup;
 
     dviews = ws_alloc_views_a(&ws, K, st_dviews, &free_dviews);
-    dptrs = (const void**)ws_alloc_ptrs_a(&ws, K, (void**)st_dptrs, &free_dptrs);
+    dptrs = ws_alloc_c_ptrs_a(&ws, K, st_dptrs, &free_dptrs);
     if (!dviews || !dptrs) goto cleanup;
     if (R > 0u) {
         pviews = ws_alloc_views_b(&ws, R, st_pviews, &free_pviews);
@@ -1742,6 +2035,7 @@ static PyObject* Plan_encode_into(PlanObject* self, PyObject* args, PyObject* kw
         goto cleanup;
     }
     if (workspace_holder_ensure_size(&ws, req_ws) != 0) goto cleanup;
+    if (ensure_not_forked_before_c(self) != 0) goto cleanup;
 
     Py_BEGIN_ALLOW_THREADS
     rc = cheetah_plan_encode(raw_plan, shard_bytes, dptrs, (R > 0u) ? pptrs : NULL, ws.ptr, ws.size);
@@ -1769,14 +2063,15 @@ cleanup:
 }
 
 /* --- encode_bytes(data_shards, workspace=None) -> list[bytes] --- */
-static PyObject* Plan_encode_bytes(PlanObject* self, PyObject* args, PyObject* kwds) {
+static PyObject* Plan_encode_bytes(PlanObject* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
     if (ensure_plan_open(self) != 0) return NULL;
-    static char* kwlist[] = {"data_shards", "workspace", NULL};
-    PyObject* data_obj = NULL;
-    PyObject* ws_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|O", kwlist, &data_obj, &ws_obj)) {
+    static const char* const params[] = {"data_shards", "workspace"};
+    PyObject* vals[2] = {NULL, Py_None};
+    if (parse_fastcall_args(args, nargs, kwnames, "encode_bytes", params, 1, 2, vals) != 0) {
         return NULL;
     }
+    PyObject* data_obj = vals[0];
+    PyObject* ws_obj = vals[1];
 
     CheetahPlan* raw_plan = NULL;
     if (plan_acquire_op(self, &raw_plan) != 0) return NULL;
@@ -1804,7 +2099,7 @@ static PyObject* Plan_encode_bytes(PlanObject* self, PyObject* args, PyObject* k
     if (seq_snapshot_acquire_ws(data_obj, K, 1, K, CHEETAH_INVALID_COUNTS, "data_shards", &ws, 0, &data_snap) != 0) goto cleanup;
 
     dviews = ws_alloc_views_a(&ws, K, st_dviews, &free_dviews);
-    dptrs = (const void**)ws_alloc_ptrs_a(&ws, K, (void**)st_dptrs, &free_dptrs);
+    dptrs = ws_alloc_c_ptrs_a(&ws, K, st_dptrs, &free_dptrs);
     if (!dviews || !dptrs) goto cleanup;
     if (R > 0u) {
         pptrs = ws_alloc_ptrs_b(&ws, R, st_pptrs, &free_pptrs);
@@ -1850,6 +2145,7 @@ static PyObject* Plan_encode_bytes(PlanObject* self, PyObject* args, PyObject* k
         PyList_SET_ITEM(out_list, (Py_ssize_t)j, b);
         pptrs[j] = (void*)PyBytes_AS_STRING(b);
     }
+    if (ensure_not_forked_before_c(self) != 0) goto cleanup;
 
     Py_BEGIN_ALLOW_THREADS
     rc = cheetah_plan_encode(raw_plan, shard_bytes, dptrs, (R > 0u) ? pptrs : NULL, ws.ptr, ws.size);
@@ -1875,15 +2171,16 @@ cleanup:
 }
 
 /* --- verify(data_shards, parity_shards, workspace=None) -> bool (C-33) --- */
-static PyObject* Plan_verify(PlanObject* self, PyObject* args, PyObject* kwds) {
+static PyObject* Plan_verify(PlanObject* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
     if (ensure_plan_open(self) != 0) return NULL;
-    static char* kwlist[] = {"data_shards", "parity_shards", "workspace", NULL};
-    PyObject* data_obj = NULL;
-    PyObject* parity_obj = NULL;
-    PyObject* ws_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|O", kwlist, &data_obj, &parity_obj, &ws_obj)) {
+    static const char* const params[] = {"data_shards", "parity_shards", "workspace"};
+    PyObject* vals[3] = {NULL, NULL, Py_None};
+    if (parse_fastcall_args(args, nargs, kwnames, "verify", params, 2, 3, vals) != 0) {
         return NULL;
     }
+    PyObject* data_obj = vals[0];
+    PyObject* parity_obj = vals[1];
+    PyObject* ws_obj = vals[2];
 
     CheetahPlan* raw_plan = NULL;
     if (plan_acquire_op(self, &raw_plan) != 0) return NULL;
@@ -1914,11 +2211,11 @@ static PyObject* Plan_verify(PlanObject* self, PyObject* args, PyObject* kwds) {
     if (seq_snapshot_acquire_ws(parity_obj, R, 1, R, CHEETAH_INVALID_COUNTS, "parity_shards", &ws, 1, &par_snap) != 0) goto cleanup;
 
     dviews = ws_alloc_views_a(&ws, K, st_dviews, &free_dviews);
-    dptrs = (const void**)ws_alloc_ptrs_a(&ws, K, (void**)st_dptrs, &free_dptrs);
+    dptrs = ws_alloc_c_ptrs_a(&ws, K, st_dptrs, &free_dptrs);
     if (!dviews || !dptrs) goto cleanup;
     if (R > 0u) {
         pviews = ws_alloc_views_b(&ws, R, st_pviews, &free_pviews);
-        pptrs = (const void**)ws_alloc_ptrs_b(&ws, R, (void**)st_pptrs, &free_pptrs);
+        pptrs = ws_alloc_c_ptrs_b(&ws, R, st_pptrs, &free_pptrs);
         if (!pviews || !pptrs) goto cleanup;
     }
 
@@ -1972,6 +2269,7 @@ static PyObject* Plan_verify(PlanObject* self, PyObject* args, PyObject* kwds) {
     }
     if (workspace_holder_ensure_size(&ws, req_ws) != 0) goto cleanup;
 
+    if (ensure_not_forked_before_c(self) != 0) goto cleanup;
     uint8_t valid = 0u;
     Py_BEGIN_ALLOW_THREADS
     rc = cheetah_plan_verify(raw_plan, shard_bytes, dptrs, pptrs, &valid, ws.ptr, ws.size);
@@ -2032,18 +2330,18 @@ static int parse_erased_mask(PyObject* erased_obj, const SeqSnapshot* shards_sna
 }
 
 /* --- recover_into(shards, erased, flags=0, shard_bytes=None, workspace=None) (C-5, C-29, C-31) --- */
-static PyObject* Plan_recover_into(PlanObject* self, PyObject* args, PyObject* kwds) {
+static PyObject* Plan_recover_into(PlanObject* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
     if (ensure_plan_open(self) != 0) return NULL;
-    static char* kwlist[] = {"shards", "erased", "flags", "shard_bytes", "workspace", NULL};
-    PyObject* shards_obj = NULL;
-    PyObject* erased_obj = NULL;
-    PyObject* flags_obj = NULL;
-    PyObject* sb_obj = Py_None;
-    PyObject* ws_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|OOO", kwlist,
-                                     &shards_obj, &erased_obj, &flags_obj, &sb_obj, &ws_obj)) {
+    static const char* const params[] = {"shards", "erased", "flags", "shard_bytes", "workspace"};
+    PyObject* vals[5] = {NULL, NULL, NULL, Py_None, Py_None};
+    if (parse_fastcall_args(args, nargs, kwnames, "recover_into", params, 2, 5, vals) != 0) {
         return NULL;
     }
+    PyObject* shards_obj = vals[0];
+    PyObject* erased_obj = vals[1];
+    PyObject* flags_obj = vals[2];
+    PyObject* sb_obj = vals[3];
+    PyObject* ws_obj = vals[4];
 
     uint32_t flags = CHEETAH_RECOVER_DATA_ONLY;
     if (flags_obj != NULL && flags_obj != Py_None) {
@@ -2157,6 +2455,7 @@ static PyObject* Plan_recover_into(PlanObject* self, PyObject* args, PyObject* k
         goto cleanup;
     }
     if (workspace_holder_ensure_size(&ws, req_ws) != 0) goto cleanup;
+    if (ensure_not_forked_before_c(self) != 0) goto cleanup;
 
     Py_BEGIN_ALLOW_THREADS
     rc = cheetah_plan_recover(raw_plan, shard_bytes, ptrs, erased, flags, ws.ptr, ws.size);
@@ -2186,17 +2485,21 @@ cleanup:
 }
 
 /* --- recover_bytes(shards, erased=None, recover_all=False, workspace=None) -> list[bytes] --- */
-static PyObject* Plan_recover_bytes(PlanObject* self, PyObject* args, PyObject* kwds) {
+static PyObject* Plan_recover_bytes(PlanObject* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
     if (ensure_plan_open(self) != 0) return NULL;
-    static char* kwlist[] = {"shards", "erased", "recover_all", "workspace", NULL};
-    PyObject* shards_obj = NULL;
-    PyObject* erased_obj = Py_None;
-    int recover_all = 0;
-    PyObject* ws_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|OpO", kwlist,
-                                     &shards_obj, &erased_obj, &recover_all, &ws_obj)) {
+    static const char* const params[] = {"shards", "erased", "recover_all", "workspace"};
+    PyObject* vals[4] = {NULL, Py_None, NULL, Py_None};
+    if (parse_fastcall_args(args, nargs, kwnames, "recover_bytes", params, 1, 4, vals) != 0) {
         return NULL;
     }
+    PyObject* shards_obj = vals[0];
+    PyObject* erased_obj = vals[1];
+    int recover_all = 0;
+    if (vals[2] != NULL) {
+        recover_all = PyObject_IsTrue(vals[2]);
+        if (recover_all < 0) return NULL;
+    }
+    PyObject* ws_obj = vals[3];
 
     CheetahPlan* raw_plan = NULL;
     if (plan_acquire_op(self, &raw_plan) != 0) return NULL;
@@ -2290,6 +2593,7 @@ static PyObject* Plan_recover_bytes(PlanObject* self, PyObject* args, PyObject* 
         PyList_SET_ITEM(out_list, (Py_ssize_t)i, b);
     }
 
+    if (ensure_not_forked_before_c(self) != 0) goto cleanup;
     const uint32_t flags = recover_all ? CHEETAH_RECOVER_ALL : CHEETAH_RECOVER_DATA_ONLY;
     Py_BEGIN_ALLOW_THREADS
     rc = cheetah_plan_recover(raw_plan, shard_bytes, ptrs, erased, flags, ws.ptr, ws.size);
@@ -2320,17 +2624,17 @@ cleanup:
 }
 
 /* --- locate(shards, erased=None, max_locations=None, workspace=None) (C-5, C-29) --- */
-static PyObject* Plan_locate(PlanObject* self, PyObject* args, PyObject* kwds) {
+static PyObject* Plan_locate(PlanObject* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
     if (ensure_plan_open(self) != 0) return NULL;
-    static char* kwlist[] = {"shards", "erased", "max_locations", "workspace", NULL};
-    PyObject* shards_obj = NULL;
-    PyObject* erased_obj = Py_None;
-    PyObject* ml_obj = Py_None;
-    PyObject* ws_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|OOO", kwlist,
-                                     &shards_obj, &erased_obj, &ml_obj, &ws_obj)) {
+    static const char* const params[] = {"shards", "erased", "max_locations", "workspace"};
+    PyObject* vals[4] = {NULL, Py_None, Py_None, Py_None};
+    if (parse_fastcall_args(args, nargs, kwnames, "locate", params, 1, 4, vals) != 0) {
         return NULL;
     }
+    PyObject* shards_obj = vals[0];
+    PyObject* erased_obj = vals[1];
+    PyObject* ml_obj = vals[2];
+    PyObject* ws_obj = vals[3];
 
     const uint32_t K = self->k;
     const uint32_t R = self->r;
@@ -2364,7 +2668,7 @@ static PyObject* Plan_locate(PlanObject* self, PyObject* args, PyObject* kwds) {
     views = ws_alloc_views_a(&ws, N, st_views, &free_views);
     has_view = ws_alloc_mask_a(&ws, N, st_has_view, &free_has_view);
     erased = ws_alloc_mask_b(&ws, N, st_erased, &free_erased);
-    ptrs = (const void**)ws_alloc_ptrs_a(&ws, N, (void**)st_ptrs, &free_ptrs);
+    ptrs = ws_alloc_c_ptrs_a(&ws, N, st_ptrs, &free_ptrs);
     if (!views || !has_view || !erased || !ptrs) goto cleanup;
     if (max_loc > 0u) {
         err_idx = ws_alloc_err_idx(&ws, max_loc, st_idx, &free_err_idx);
@@ -2421,6 +2725,7 @@ static PyObject* Plan_locate(PlanObject* self, PyObject* args, PyObject* kwds) {
     }
     if (workspace_holder_ensure_size(&ws, req_ws) != 0) goto cleanup;
 
+    if (ensure_not_forked_before_c(self) != 0) goto cleanup;
     CheetahErrorReport rep;
     memset(&rep, 0, sizeof(rep));
     rep.error_indices = (max_loc > 0u) ? err_idx : NULL;
@@ -2454,21 +2759,21 @@ cleanup:
 }
 
 /* --- correct_into(shards, erased=None, flags=0, max_locations=None, shard_bytes=None, workspace=None) --- */
-static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* kwds) {
+static PyObject* Plan_correct_into(PlanObject* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
     if (ensure_plan_open(self) != 0) return NULL;
-    static char* kwlist[] = {
-        "shards", "erased", "flags", "max_locations", "shard_bytes", "workspace", NULL
+    static const char* const params[] = {
+        "shards", "erased", "flags", "max_locations", "shard_bytes", "workspace"
     };
-    PyObject* shards_obj = NULL;
-    PyObject* erased_obj = Py_None;
-    PyObject* flags_obj = NULL;
-    PyObject* ml_obj = Py_None;
-    PyObject* sb_obj = Py_None;
-    PyObject* ws_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|OOOOO", kwlist,
-                                     &shards_obj, &erased_obj, &flags_obj, &ml_obj, &sb_obj, &ws_obj)) {
+    PyObject* vals[6] = {NULL, Py_None, NULL, Py_None, Py_None, Py_None};
+    if (parse_fastcall_args(args, nargs, kwnames, "correct_into", params, 1, 6, vals) != 0) {
         return NULL;
     }
+    PyObject* shards_obj = vals[0];
+    PyObject* erased_obj = vals[1];
+    PyObject* flags_obj = vals[2];
+    PyObject* ml_obj = vals[3];
+    PyObject* sb_obj = vals[4];
+    PyObject* ws_obj = vals[5];
 
     const uint32_t K = self->k;
     const uint32_t R = self->r;
@@ -2529,10 +2834,11 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
     uint32_t missing = 0u;
     if (parse_erased_mask(erased_obj, &sh_snap, N, &ws, erased, &missing) != 0) goto cleanup;
 
-    const int corr_all = ((flags & CHEETAH_CORRECT_ALL) != 0u);
-    /* Unified C-5 preflight order:
-       (1) Validate present shards (surviving data [0..K) and, under CORRECT_ALL, surviving parity [K..N)
-           require PyBUF_WRITABLE for in-place repair; surviving parity under DATA_ONLY only needs PyBUF_SIMPLE). */
+    /* R2-P1-36: Do not demand PyBUF_WRITABLE on surviving parity slots when `flags` contains
+       unknown/invalid bits (e.g. `flags=0x401` with immutable `bytes` parity must raise
+       `InvalidArgumentError`, while still checking present `shard_bytes` first per C-5!). */
+    const int flags_valid = ((flags & ~valid_mask) == 0u);
+    const int corr_all = flags_valid && ((flags & CHEETAH_CORRECT_ALL) != 0u);
     size_t shard_bytes = has_explicit_sb ? explicit_sb : 0u;
     for (uint32_t i = 0u; i < N; ++i) {
         if (erased[i]) {
@@ -2543,7 +2849,7 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
             raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "non-erased shard slot must not be None");
             goto cleanup;
         }
-        const int buf_flags = (i < K || corr_all) ? PyBUF_WRITABLE : PyBUF_SIMPLE;
+        const int buf_flags = (flags_valid && (i < K || corr_all)) ? PyBUF_WRITABLE : PyBUF_SIMPLE;
         if (PyObject_GetBuffer(sh_snap.items[i], &views[i], buf_flags) != 0) goto cleanup;
         has_view[i] = 1u;
         const size_t ulen = (views[i].len > 0) ? (size_t)views[i].len : 0u;
@@ -2561,7 +2867,7 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
         ptrs[i] = views[i].buf;
     }
 
-    if ((flags & ~valid_mask) != 0u) {
+    if (!flags_valid) {
         raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "invalid correct flags");
         goto cleanup;
     }
@@ -2604,6 +2910,7 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* args, PyObject* k
         goto cleanup;
     }
     if (workspace_holder_ensure_size(&ws, req_ws) != 0) goto cleanup;
+    if (ensure_not_forked_before_c(self) != 0) goto cleanup;
 
     CheetahErrorReport rep;
     memset(&rep, 0, sizeof(rep));
@@ -2638,18 +2945,18 @@ cleanup:
 }
 
 /* --- correct_bytes(shards, erased=None, flags=0, max_locations=None, workspace=None) --- */
-static PyObject* Plan_correct_bytes(PlanObject* self, PyObject* args, PyObject* kwds) {
+static PyObject* Plan_correct_bytes(PlanObject* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
     if (ensure_plan_open(self) != 0) return NULL;
-    static char* kwlist[] = {"shards", "erased", "flags", "max_locations", "workspace", NULL};
-    PyObject* shards_obj = NULL;
-    PyObject* erased_obj = Py_None;
-    PyObject* flags_obj = NULL;
-    PyObject* ml_obj = Py_None;
-    PyObject* ws_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|OOOO", kwlist,
-                                     &shards_obj, &erased_obj, &flags_obj, &ml_obj, &ws_obj)) {
+    static const char* const params[] = {"shards", "erased", "flags", "max_locations", "workspace"};
+    PyObject* vals[5] = {NULL, Py_None, NULL, Py_None, Py_None};
+    if (parse_fastcall_args(args, nargs, kwnames, "correct_bytes", params, 1, 5, vals) != 0) {
         return NULL;
     }
+    PyObject* shards_obj = vals[0];
+    PyObject* erased_obj = vals[1];
+    PyObject* flags_obj = vals[2];
+    PyObject* ml_obj = vals[3];
+    PyObject* ws_obj = vals[4];
 
     const uint32_t K = self->k;
     const uint32_t R = self->r;
@@ -2782,6 +3089,7 @@ static PyObject* Plan_correct_bytes(PlanObject* self, PyObject* args, PyObject* 
         }
     }
 
+    if (ensure_not_forked_before_c(self) != 0) goto cleanup;
     CheetahErrorReport rep;
     memset(&rep, 0, sizeof(rep));
     rep.error_indices = (max_loc > 0u) ? err_idx : NULL;
@@ -2823,18 +3131,39 @@ cleanup:
     return ret;
 }
 
+static int get_update_attr_or_invalid(PyObject* item, PyObject* attr_name,
+                                      const char* fallback_name, PyObject** out_val) {
+    PyObject* val = (attr_name != NULL)
+                        ? PyObject_GetAttr(item, attr_name)
+                        : PyObject_GetAttrString(item, fallback_name);
+    if (val != NULL) {
+        *out_val = val;
+        return 0;
+    }
+    if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+        PyErr_Clear();
+        raise_cheetah_error(
+            CHEETAH_INVALID_ARGUMENT,
+            "unsupported update descriptor type (expected ParityUpdate or 2/3-tuple)");
+        return -1;
+    }
+    /* R2-P1-37: Propagate MemoryError and raising @property exceptions untouched! */
+    return -1;
+}
+
 /* --- update_parity(updates, parity_shards, workspace=None) (C-27 unified 24B CheetahParityUpdate) ---
    Each entry in `updates` may be a `ParityUpdate` object (`.original_index`, `.old_data`, `.new_data`),
    a 3-tuple `(original_index, old_data, new_data)`, or a 2-tuple `(original_index, delta)`. */
-static PyObject* Plan_update_parity(PlanObject* self, PyObject* args, PyObject* kwds) {
+static PyObject* Plan_update_parity(PlanObject* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
     if (ensure_plan_open(self) != 0) return NULL;
-    static char* kwlist[] = {"updates", "parity_shards", "workspace", NULL};
-    PyObject* updates_obj = NULL;
-    PyObject* parity_obj = NULL;
-    PyObject* ws_obj = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OO|O", kwlist, &updates_obj, &parity_obj, &ws_obj)) {
+    static const char* const params[] = {"updates", "parity_shards", "workspace"};
+    PyObject* vals[3] = {NULL, NULL, Py_None};
+    if (parse_fastcall_args(args, nargs, kwnames, "update_parity", params, 2, 3, vals) != 0) {
         return NULL;
     }
+    PyObject* updates_obj = vals[0];
+    PyObject* parity_obj = vals[1];
+    PyObject* ws_obj = vals[2];
 
     CheetahPlan* raw_plan = NULL;
     if (plan_acquire_op(self, &raw_plan) != 0) return NULL;
@@ -2910,6 +3239,11 @@ static PyObject* Plan_update_parity(PlanObject* self, PyObject* args, PyObject* 
         }
     }
 
+    CheetahModState* mod_st = get_mod_state();
+    PyObject* k_idx = (mod_st != NULL) ? mod_st->str_original_index : NULL;
+    PyObject* k_old = (mod_st != NULL) ? mod_st->str_old_data : NULL;
+    PyObject* k_new = (mod_st != NULL) ? mod_st->str_new_data : NULL;
+
     for (uint32_t i = 0u; i < U; ++i) {
         PyObject* item = upd_snap.items[i];
         PyObject* idx_obj = NULL;
@@ -2934,22 +3268,16 @@ static PyObject* Plan_update_parity(PlanObject* self, PyObject* args, PyObject* 
                 goto cleanup;
             }
         } else {
-            idx_obj = PyObject_GetAttrString(item, "original_index");
-            if (idx_obj == NULL) {
-                PyErr_Clear();
-                raise_cheetah_error(CHEETAH_INVALID_ARGUMENT,
-                                    "unsupported update descriptor type (expected ParityUpdate or 2/3-tuple)");
+            if (get_update_attr_or_invalid(item, k_idx, "original_index", &idx_obj) != 0) {
                 goto cleanup;
             }
-            old_obj = PyObject_GetAttrString(item, "old_data");
-            new_obj = PyObject_GetAttrString(item, "new_data");
-            if (old_obj == NULL || new_obj == NULL) {
-                PyErr_Clear();
+            if (get_update_attr_or_invalid(item, k_old, "old_data", &old_obj) != 0) {
                 Py_DECREF(idx_obj);
-                Py_XDECREF(old_obj);
-                Py_XDECREF(new_obj);
-                raise_cheetah_error(CHEETAH_INVALID_ARGUMENT,
-                                    "unsupported update descriptor type (expected ParityUpdate or 2/3-tuple)");
+                goto cleanup;
+            }
+            if (get_update_attr_or_invalid(item, k_new, "new_data", &new_obj) != 0) {
+                Py_DECREF(idx_obj);
+                Py_DECREF(old_obj);
                 goto cleanup;
             }
             owns_attrs = 1;
@@ -3045,6 +3373,7 @@ static PyObject* Plan_update_parity(PlanObject* self, PyObject* args, PyObject* 
         c_upds[i].original_index = orig_idx;
     }
 
+    if (ensure_not_forked_before_c(self) != 0) goto cleanup;
     if (U == 0u && R == 0u) {
         /* Empty update on R == 0 plan: validate workspace alignment only and return cleanly. */
         Py_INCREF(Py_None);
@@ -3090,25 +3419,25 @@ cleanup:
 static PyMethodDef Plan_methods[] = {
     {"close", (PyCFunction)(void (*)(void))Plan_close, METH_NOARGS,
      "Release native CheetahPlan handle (defers C destruction until active operations finish)."},
-    {"scratch_bytes", (PyCFunction)(void (*)(void))Plan_scratch_bytes, METH_VARARGS | METH_KEYWORDS,
+    {"scratch_bytes", (PyCFunction)(void (*)(void))Plan_scratch_bytes, METH_FASTCALL | METH_KEYWORDS,
      "Exact scratch workspace bytes required for op_mask and max_updates at shard_bytes."},
-    {"encode_into", (PyCFunction)(void (*)(void))Plan_encode_into, METH_VARARGS | METH_KEYWORDS,
+    {"encode_into", (PyCFunction)(void (*)(void))Plan_encode_into, METH_FASTCALL | METH_KEYWORDS,
      "Direct zero-copy systematic encode into preallocated writable parity buffers."},
-    {"encode_bytes", (PyCFunction)(void (*)(void))Plan_encode_bytes, METH_VARARGS | METH_KEYWORDS,
+    {"encode_bytes", (PyCFunction)(void (*)(void))Plan_encode_bytes, METH_FASTCALL | METH_KEYWORDS,
      "Systematic encode returning a list of r parity bytes objects."},
-    {"verify", (PyCFunction)(void (*)(void))Plan_verify, METH_VARARGS | METH_KEYWORDS,
+    {"verify", (PyCFunction)(void (*)(void))Plan_verify, METH_FASTCALL | METH_KEYWORDS,
      "Intact-stripe parity verification returning True if valid, False if corrupted."},
-    {"recover_into", (PyCFunction)(void (*)(void))Plan_recover_into, METH_VARARGS | METH_KEYWORDS,
+    {"recover_into", (PyCFunction)(void (*)(void))Plan_recover_into, METH_FASTCALL | METH_KEYWORDS,
      "Unified zero-copy erasure recovery over shards[0..K+R] and erased[0..K+R]."},
-    {"recover_bytes", (PyCFunction)(void (*)(void))Plan_recover_bytes, METH_VARARGS | METH_KEYWORDS,
+    {"recover_bytes", (PyCFunction)(void (*)(void))Plan_recover_bytes, METH_FASTCALL | METH_KEYWORDS,
      "Unified erasure recovery returning recovered bytes objects."},
-    {"locate", (PyCFunction)(void (*)(void))Plan_locate, METH_VARARGS | METH_KEYWORDS,
+    {"locate", (PyCFunction)(void (*)(void))Plan_locate, METH_FASTCALL | METH_KEYWORDS,
      "Unified read-only error location returning (error_indices, num_errors, num_erasures, truncated)."},
-    {"correct_into", (PyCFunction)(void (*)(void))Plan_correct_into, METH_VARARGS | METH_KEYWORDS,
+    {"correct_into", (PyCFunction)(void (*)(void))Plan_correct_into, METH_FASTCALL | METH_KEYWORDS,
      "Unified atomic Verify-Then-Commit in-place shard error correction and erasure recovery."},
-    {"correct_bytes", (PyCFunction)(void (*)(void))Plan_correct_bytes, METH_VARARGS | METH_KEYWORDS,
+    {"correct_bytes", (PyCFunction)(void (*)(void))Plan_correct_bytes, METH_FASTCALL | METH_KEYWORDS,
      "Unified atomic errors-and-erasures correction returning (shards_out, report_tuple)."},
-    {"update_parity", (PyCFunction)(void (*)(void))Plan_update_parity, METH_VARARGS | METH_KEYWORDS,
+    {"update_parity", (PyCFunction)(void (*)(void))Plan_update_parity, METH_FASTCALL | METH_KEYWORDS,
      "Unified auto-sorting/coalescing incremental parity update across replacement & delta entries."},
     {NULL, NULL, 0, NULL}
 };
@@ -3265,6 +3594,10 @@ static int cheetah_mod_traverse(PyObject* mod, visitproc visit, void* arg) {
         Py_VISIT(st->exc_uncorrectable);
         Py_VISIT(st->exc_unsupported);
         Py_VISIT(st->exc_invalid_arg);
+        Py_VISIT(st->str_original_index);
+        Py_VISIT(st->str_old_data);
+        Py_VISIT(st->str_new_data);
+        Py_VISIT(st->str_code);
     }
     return 0;
 }
@@ -3277,6 +3610,10 @@ static int cheetah_mod_clear(PyObject* mod) {
         Py_CLEAR(st->exc_uncorrectable);
         Py_CLEAR(st->exc_unsupported);
         Py_CLEAR(st->exc_invalid_arg);
+        Py_CLEAR(st->str_original_index);
+        Py_CLEAR(st->str_old_data);
+        Py_CLEAR(st->str_new_data);
+        Py_CLEAR(st->str_code);
     }
     return 0;
 }
@@ -3363,6 +3700,15 @@ PyMODINIT_FUNC PyInit__cheetah_rs(void) {
                                bases, CHEETAH_INVALID_ARGUMENT, &st->exc_invalid_arg);
         Py_DECREF(bases);
         if (rc < 0) goto fail;
+    }
+
+    st->str_original_index = PyUnicode_InternFromString("original_index");
+    st->str_old_data = PyUnicode_InternFromString("old_data");
+    st->str_new_data = PyUnicode_InternFromString("new_data");
+    st->str_code = PyUnicode_InternFromString("code");
+    if (st->str_original_index == NULL || st->str_old_data == NULL ||
+        st->str_new_data == NULL || st->str_code == NULL) {
+        goto fail;
     }
 
     if (add_type_object(mod, "AlignedBuffer", &AlignedBufferType) < 0) goto fail;

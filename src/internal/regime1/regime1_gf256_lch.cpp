@@ -231,8 +231,8 @@ inline void r1_raid5_xor_batch(uint8_t* dst,
     }
 }
 
-inline void barrier_sync_r1(SpinBarrier* bar) noexcept {
-    if (bar) bar->arrive_and_wait();
+[[nodiscard]] inline bool barrier_sync_r1(SpinBarrier* bar) noexcept {
+    return (bar == nullptr) || bar->try_arrive_and_wait();
 }
 
 inline constexpr size_t kR1StackSlabBytes = size_t{2048u};
@@ -284,7 +284,7 @@ void formal_deriv_parallel_r1(uint8_t* slab,
     if (n == 0) return;
     if (n == 1u) {
         if (lt == 0) std::memset(slab, 0, stride);
-        if (ts > 1u) barrier_sync_r1(bar);
+        if (ts > 1u && !barrier_sync_r1(bar)) return;
         return;
     }
     if (ts <= 1u || !bar) {
@@ -312,7 +312,7 @@ void formal_deriv_parallel_r1(uint8_t* slab,
                 formal_deriv_general_row_gfni(slab, r, n, stride, cb * 64u, ce * 64u, deriv_scale);
             }
         }
-        barrier_sync_r1(bar);
+        if (!barrier_sync_r1(bar)) return;
         return;
     }
 
@@ -327,12 +327,12 @@ void formal_deriv_parallel_r1(uint8_t* slab,
                 formal_deriv_general_row_gfni(slab, r, n, stride, 0, stride, deriv_scale);
             }
         }
-        barrier_sync_r1(bar);
+        if (!barrier_sync_r1(bar)) return;
     }
     if (lt == 0) {
         std::memset(slab + static_cast<size_t>(n - 1u) * stride, 0, stride);
     }
-    barrier_sync_r1(bar);
+    if (!barrier_sync_r1(bar)) return;
 }
 
 inline Regime1Profile choose_profile_auto(uint32_t K, uint32_t R) noexcept {
@@ -916,9 +916,9 @@ struct Regime1GF256LCH::Impl {
         }
 
         // C-16: Precompute exact LCH generator matrix in both row-major and column-major layout
-        // for small K <= 24, 2 <= M <= 8 (<= 192 B, e.g. AUTO 10+6 -> 60 B!) so encode &
+        // for small K <= 32, 2 <= M <= 8 (<= 256 B, e.g. AUTO 10+6, 26+6, 32+4, 32+5!) so encode &
         // verify_fused evaluate exact LCH parity via 1-pass pretransposed GFNI with 0 slab traffic!
-        if (!has_gl8_conj && K >= 1u && K <= 24u && M >= 2u && M <= 8u) {
+        if (!has_gl8_conj && K >= 1u && K <= 32u && M >= 2u && M <= 8u) {
             alignas(64) uint8_t basis_data[32][64]{};
             alignas(64) uint8_t basis_par[8][64]{};
             const uint8_t* d_ptrs[32];
@@ -933,10 +933,10 @@ struct Regime1GF256LCH::Impl {
             const size_t init_ws_b = required_workspace_bytes(64u);
             if (init_ws_b != kWorkspaceOverflow) {
                 const size_t cap64 = std::max<size_t>(size_t{64u}, align64(init_ws_b));
-                std::vector<uint8_t> raw_ws(cap64 + 64u, 0u);
-                uint8_t* aligned_ws = reinterpret_cast<uint8_t*>(
-                    (reinterpret_cast<uintptr_t>(raw_ws.data()) + 63u) & ~uintptr_t{63u});
-                R1SubWorkspaceView tmp_view(aligned_ws, cap64);
+                AlignedBuffer raw_ws = allocate_aligned_buffer(cap64, /*use_hugepage=*/false, /*populate=*/false);
+                if (!raw_ws) return false;
+                std::memset(raw_ws.ptr, 0, cap64);
+                R1SubWorkspaceView tmp_view(raw_ws.ptr, cap64);
                 if (encode_aligned_internal(d_ptrs, p_ptrs, nullptr, 64u, tmp_view.ws, nullptr, 0u,
                                             /*allow_null_data=*/false, /*allow_nt=*/false) ==
                     CodecStatus::Ok) {
@@ -1819,7 +1819,7 @@ struct Regime1GF256LCH::Impl {
             }
             b_idx += run;
         }
-        barrier_sync_r1(bar);
+        if (!barrier_sync_r1(bar)) return;
     }
 
     void par_stage_r2_ifft(uint8_t* slab,
@@ -1854,7 +1854,7 @@ struct Regime1GF256LCH::Impl {
             }
             b_idx += run;
         }
-        barrier_sync_r1(bar);
+        if (!barrier_sync_r1(bar)) return;
     }
 
     void par_stage_r8(uint8_t* slab,
@@ -1893,7 +1893,7 @@ struct Regime1GF256LCH::Impl {
             else gf256_r8_inv_gfni(base, row_step, tw7, run_bytes);
             g += run;
         }
-        barrier_sync_r1(bar);
+        if (!barrier_sync_r1(bar)) return;
     }
 
     void par_stage_r4(uint8_t* slab,
@@ -1942,7 +1942,7 @@ struct Regime1GF256LCH::Impl {
             }
             g += run;
         }
-        barrier_sync_r1(bar);
+        if (!barrier_sync_r1(bar)) return;
     }
 
     void fft_slab(uint8_t* slab,
@@ -2004,7 +2004,7 @@ struct Regime1GF256LCH::Impl {
                 fft_serial_rec(slab + static_cast<size_t>(my_off) * stride,
                                sub_q, shift + my_off, stride, my_lim);
             }
-            barrier_sync_r1(bar);
+            if (!barrier_sync_r1(bar)) return;
             return;
         }
 
@@ -2040,7 +2040,7 @@ struct Regime1GF256LCH::Impl {
                 ifft_serial_rec(slab + static_cast<size_t>(my_off) * stride,
                                 sub_q, shift + my_off, stride, my_lim);
             }
-            barrier_sync_r1(bar);
+            if (!barrier_sync_r1(bar)) return;
 
             if (in_lim < size) {
                 for (uint32_t st = sub_q; st < q; ++st) {
@@ -2260,7 +2260,7 @@ struct Regime1GF256LCH::Impl {
         if (size == 0u || out_lim == 0u) return;
         if (size == 1u) {
             if (lt == 0u) copy_mem_avx2(dst, src, stride);
-            if (ts > 1u) barrier_sync_r1(bar);
+            if (ts > 1u && !barrier_sync_r1(bar)) return;
             return;
         }
         if (ts <= 1u || !bar) {
@@ -2331,7 +2331,7 @@ struct Regime1GF256LCH::Impl {
             copy_mem_avx2(dst + static_cast<size_t>(i) * stride,
                           src + static_cast<size_t>(i) * stride, stride);
         }
-        if (ts > 1u) barrier_sync_r1(bar);
+        if (ts > 1u && !barrier_sync_r1(bar)) return;
         fft_slab(dst, size, shift, stride, out_lim, lt, ts, bar);
     }
 
@@ -2357,7 +2357,7 @@ struct Regime1GF256LCH::Impl {
             for (uint32_t i = lt; i < size; i += ts) {
                 std::memset(dst + static_cast<size_t>(i) * stride, 0, stride);
             }
-            barrier_sync_r1(bar);
+            if (!barrier_sync_r1(bar)) return;
             return;
         }
         const bool pow2_ts = (ts & (ts - 1u)) == 0u;
@@ -2372,7 +2372,7 @@ struct Regime1GF256LCH::Impl {
                                           src_ptrs + my_off, src_off, sub_q, shift + my_off, stride,
                                           my_lim);
             }
-            barrier_sync_r1(bar);
+            if (!barrier_sync_r1(bar)) return;
 
             if (in_lim < size) {
                 for (uint32_t st = sub_q; st < q; ++st) {
@@ -2416,7 +2416,7 @@ struct Regime1GF256LCH::Impl {
                 std::memset(dst + static_cast<size_t>(i) * stride, 0, stride);
             }
         }
-        barrier_sync_r1(bar);
+        if (!barrier_sync_r1(bar)) return;
         ifft_slab(dst, size, shift, stride, in_lim, lt, ts, bar);
     }
 
@@ -2444,7 +2444,7 @@ struct Regime1GF256LCH::Impl {
             xor_mem_avx2(acc + static_cast<size_t>(i) * stride,
                          tmp + static_cast<size_t>(i) * stride, stride);
         }
-        barrier_sync_r1(bar);
+        if (!barrier_sync_r1(bar)) return;
     }
 
     // Fused egress FFT: evaluates slab and writes final stage directly to non-null dst_ptrs (!has_gl8_conj).
@@ -2510,7 +2510,7 @@ struct Regime1GF256LCH::Impl {
                                        slab + static_cast<size_t>(my_off) * stride, sub_q,
                                        shift + my_off, stride, my_lim, nt_store);
             }
-            barrier_sync_r1(bar);
+            if (!barrier_sync_r1(bar)) return;
             return;
         }
         fft_slab(slab, size, shift, stride, out_lim, lt, ts, bar);
@@ -2524,7 +2524,7 @@ struct Regime1GF256LCH::Impl {
                 }
             }
         }
-        barrier_sync_r1(bar);
+        if (!barrier_sync_r1(bar)) return;
     }
 
     // Fused out-of-place egress FFT keeping `src` immutable (!has_gl8_conj).
@@ -2550,7 +2550,7 @@ struct Regime1GF256LCH::Impl {
                     copy_mem_avx2(dst_ptrs[0] + dst_off, src, stride);
                 }
             }
-            if (ts > 1u) barrier_sync_r1(bar);
+            if (ts > 1u && !barrier_sync_r1(bar)) return;
             return;
         }
         if (ts <= 1u || !bar) {
@@ -2608,7 +2608,7 @@ struct Regime1GF256LCH::Impl {
             copy_mem_avx2(scratch + static_cast<size_t>(i) * stride,
                           src + static_cast<size_t>(i) * stride, stride);
         }
-        if (ts > 1u) barrier_sync_r1(bar);
+        if (ts > 1u && !barrier_sync_r1(bar)) return;
         fft_slab_to_ptrs(dst_ptrs, dst_off, scratch, size, shift, stride, out_lim, nt_store, lt,
                          ts, bar);
     }
@@ -2975,7 +2975,7 @@ struct Regime1GF256LCH::Impl {
                 for (uint32_t i = lt; i < q_sz; i += ts) {
                     std::memset(acc + static_cast<size_t>(i) * stride, 0, stride);
                 }
-                if (ts > 1u) barrier_sync_r1(bar);
+                if (ts > 1u && !barrier_sync_r1(bar)) return;
             }
             return;
         }
@@ -3008,7 +3008,7 @@ struct Regime1GF256LCH::Impl {
                                           src_ptrs + base_i, src_off, q_dim, eff_shift ^ base_i,
                                           stride, sub_lim);
             }
-            barrier_sync_r1(bar);
+            if (!barrier_sync_r1(bar)) return;
         } else {
             for (uint32_t sub = 0u; sub < num_sub; ++sub) {
                 const uint32_t base_i = sub << q_dim;
@@ -3050,7 +3050,7 @@ struct Regime1GF256LCH::Impl {
                     }
                 }
             }
-            barrier_sync_r1(bar);
+            if (!barrier_sync_r1(bar)) return;
         }
 
         if (xor_acc) {
@@ -3058,7 +3058,7 @@ struct Regime1GF256LCH::Impl {
                 xor_mem_avx2(acc + static_cast<size_t>(i) * stride,
                              tmp + static_cast<size_t>(i) * stride, stride);
             }
-            barrier_sync_r1(bar);
+            if (!barrier_sync_r1(bar)) return;
         }
     }
 
@@ -3173,7 +3173,9 @@ struct Regime1GF256LCH::Impl {
                                         uint32_t cb_in) const noexcept {
         if (M == 0 || shard_bytes == 0) return 0;
         if (profile == Regime1Profile::HighRate && M == 1u) return 0;
-        const size_t s_phys = r1_phys_bytes64(shard_bytes);
+        const size_t ws_ceil = std::max<size_t>(
+            size_t{65536u}, static_cast<size_t>(std::max<uint32_t>(1u, nt)) * size_t{64u});
+        const size_t s_phys = std::min<size_t>(r1_phys_bytes64(shard_bytes), ws_ceil);
         const uint32_t hw_ccds = hw_num_ccds;
         const size_t meta = metadata_scratch_bytes();
         const size_t tile = effective_tile_bytes_for(s_phys, st, nt, hw_ccds, 0u, cb_in);
@@ -3911,14 +3913,14 @@ struct Regime1GF256LCH::Impl {
                                     std::memset(dst_blk + static_cast<size_t>(i) * len, 0, len);
                                 }
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                             ifft_slab(dst_blk, T, shift, len, take, lt, ts, bar);
                             if (acc_init) {
                                 for (uint32_t i = lt; i < T; i += ts) {
                                     xor_mem_avx2(acc + static_cast<size_t>(i) * len,
                                                  tmp + static_cast<size_t>(i) * len, len);
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
                             } else {
                                 acc_init = true;
                             }
@@ -3930,7 +3932,7 @@ struct Regime1GF256LCH::Impl {
                         for (uint32_t i = lt; i < T; i += ts) {
                             std::memset(acc + static_cast<size_t>(i) * len, 0, len);
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                     }
                     if (!has_spillover) {
                         if (!has_gl8_conj) {
@@ -3946,7 +3948,7 @@ struct Regime1GF256LCH::Impl {
                                                   eff_nt);
                             }
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                         return;
                     }
                     if (aligned_spill_u >= 2u) {
@@ -3972,7 +3974,7 @@ struct Regime1GF256LCH::Impl {
                                 std::memset(dst_row, 0, len);
                             }
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
 
                         if (k == 0u) {
                             ifft_slab(tmp, u, h, len, u, lt, ts, bar);
@@ -3984,7 +3986,7 @@ struct Regime1GF256LCH::Impl {
                                         ifft_serial_rec(tmp + static_cast<size_t>(m * k) * len, b,
                                                         h + m * k, len, k);
                                     }
-                                    if (ts > 1u) barrier_sync_r1(bar);
+                                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                                 } else {
                                     for (uint32_t m = 1u; m < num_m; ++m) {
                                         ifft_slab(tmp + static_cast<size_t>(m * k) * len, k,
@@ -4006,7 +4008,7 @@ struct Regime1GF256LCH::Impl {
                                 }
                                 copy_mem_avx2(tmp + static_cast<size_t>(u + r) * len, dst_r, len);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
 
                             if (max_out > h) {
                                 const uint32_t tail_out = std::min<uint32_t>(k, max_out - h);
@@ -4021,7 +4023,7 @@ struct Regime1GF256LCH::Impl {
                                                           tmp + static_cast<size_t>(u) * len, len);
                                         }
                                     }
-                                    if (ts > 1u) barrier_sync_r1(bar);
+                                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                                 } else {
                                     fft_slab_to_ptrs(direct_out_ptrs + h, off,
                                                      tmp + static_cast<size_t>(u) * len, k, h, len,
@@ -4041,7 +4043,7 @@ struct Regime1GF256LCH::Impl {
                                 xor_mem_avx2(acc + static_cast<size_t>(o + r) * len, patch_r, len);
                             }
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
 
                         const uint32_t head_out = std::min<uint32_t>(h, max_out);
                         const uint32_t num_out_cosets = (head_out + u - 1u) / u;
@@ -4053,7 +4055,7 @@ struct Regime1GF256LCH::Impl {
                                                        acc + static_cast<size_t>(o) * len, a, o,
                                                        len, lim, eff_nt);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                         } else {
                             for (uint32_t c_idx = 0u; c_idx < num_out_cosets; ++c_idx) {
                                 const uint32_t o = c_idx * u;
@@ -4080,14 +4082,14 @@ struct Regime1GF256LCH::Impl {
                             xor_mem_avx2(dst_d, scratch, len);
                         }
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                     if (spill_mode == SpilloverMode::Cauchy) {
                         cauchy_spill_accum_rows(
                             acc, max_out, parity_write_mask, len, lt, ts,
                             [&](uint32_t ri, uint8_t* row) {
                                 store_shard_slice(parity_shards[ri], row, off, len, eff_nt);
                             });
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                     } else {
                         for (uint32_t i = lt; i < M; i += ts) {
                             std::memset(tmp + static_cast<size_t>(i) * len, 0, len);
@@ -4097,7 +4099,7 @@ struct Regime1GF256LCH::Impl {
                                                  acc + static_cast<size_t>(M + j) * len,
                                                  spill_mini_lam_surv[j], len);
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                         ifft_slab(tmp, T, 0u, len, T, lt, ts, bar);
                         formal_deriv_parallel_r1(tmp, T, len, all_unit_deriv, deriv_scale.data(),
                                                  lt, ts, bar);
@@ -4109,7 +4111,7 @@ struct Regime1GF256LCH::Impl {
                                                      spill_mini_inv_lam_d[i], len);
                             store_shard_slice(parity_shards[i], row, off, len, eff_nt);
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                     }
                 },
                 eff_nt);
@@ -4164,7 +4166,7 @@ struct Regime1GF256LCH::Impl {
                                     std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
                                 }
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                             ifft_slab(coeffs, P, 0u, len, K, lt, ts, bar);
                         }
                     } else {
@@ -4176,7 +4178,7 @@ struct Regime1GF256LCH::Impl {
                                 std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
                             }
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                         if (spill_mode == SpilloverMode::Cauchy) {
                             for (uint32_t j = lt; j < spill_d; j += ts) {
                                 uint8_t* dst_row = coeffs + static_cast<size_t>(K + j) * len;
@@ -4194,14 +4196,14 @@ struct Regime1GF256LCH::Impl {
                                                       eff_nt);
                                 }
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                         } else {
                             for (uint32_t i = lt; i < K; i += ts) {
                                 gf256_scale_mem_gfni(ev + static_cast<size_t>(i) * len,
                                                      coeffs + static_cast<size_t>(i) * len,
                                                      spill_mini_lam_surv[i], len);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                             ifft_slab(ev, P, 0u, len, K, lt, ts, bar);
                             formal_deriv_parallel_r1(ev, P, len, all_unit_deriv,
                                                      deriv_scale.data(), lt, ts, bar);
@@ -4217,7 +4219,7 @@ struct Regime1GF256LCH::Impl {
                                                       eff_nt);
                                 }
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                         }
                         if (last_active_p_done == UINT32_MAX) return;
                         ifft_slab(coeffs, P, 0u, len, P, lt, ts, bar);
@@ -4271,7 +4273,7 @@ struct Regime1GF256LCH::Impl {
                                                           off, len, eff_nt);
                                     }
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
                             }
                         }
                         p_done += take;
@@ -4305,7 +4307,7 @@ struct Regime1GF256LCH::Impl {
                         std::memset(slab + static_cast<size_t>(i) * len, 0, len);
                     }
                 }
-                if (ts > 1u) barrier_sync_r1(bar);
+                if (ts > 1u && !barrier_sync_r1(bar)) return;
                 ifft_slab(slab, n_par, 0u, len, K, lt, ts, bar);
                 formal_deriv_parallel_r1(slab, n_par, len, all_unit_deriv, deriv_scale.data(),
                                          lt, ts, bar);
@@ -4317,7 +4319,7 @@ struct Regime1GF256LCH::Impl {
                                                     len, mid_enc_inv_ld[r], eff_nt);
                     }
                 }
-                if (ts > 1u) barrier_sync_r1(bar);
+                if (ts > 1u && !barrier_sync_r1(bar)) return;
             },
             eff_nt);
     }
@@ -4616,14 +4618,14 @@ struct Regime1GF256LCH::Impl {
                                         std::memset(dst_blk + static_cast<size_t>(i) * len, 0, len);
                                     }
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
                                 ifft_slab(dst_blk, T, shift, len, take, lt, ts, bar);
                                 if (acc_init) {
                                     for (uint32_t i = lt; i < T; i += ts) {
                                         xor_mem_avx2(acc + static_cast<size_t>(i) * len,
                                                      tmp + static_cast<size_t>(i) * len, len);
                                     }
-                                    if (ts > 1u) barrier_sync_r1(bar);
+                                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                                 } else {
                                     acc_init = true;
                                 }
@@ -4635,7 +4637,7 @@ struct Regime1GF256LCH::Impl {
                             for (uint32_t i = lt; i < T; i += ts) {
                                 std::memset(acc + static_cast<size_t>(i) * len, 0, len);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                         }
                         if (!has_spillover) {
                             fft_slab(acc, T, 0u, len, M, lt, ts, bar);
@@ -4643,7 +4645,7 @@ struct Regime1GF256LCH::Impl {
                                 cmp_row(acc + static_cast<size_t>(r) * len, parity_shards[r],
                                         abs_off, len, 1u);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                             return;
                         }
                         if (aligned_spill_u >= 2u) {
@@ -4664,7 +4666,7 @@ struct Regime1GF256LCH::Impl {
                                     std::memset(dst_row, 0, len);
                                 }
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
 
                             if (k == 0u) {
                                 ifft_slab(tmp, u, h, len, u, lt, ts, bar);
@@ -4676,7 +4678,7 @@ struct Regime1GF256LCH::Impl {
                                             ifft_serial_rec(tmp + static_cast<size_t>(m * k) * len,
                                                             b, h + m * k, len, k);
                                         }
-                                        if (ts > 1u) barrier_sync_r1(bar);
+                                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                                     } else {
                                         for (uint32_t m = 1u; m < num_m; ++m) {
                                             ifft_slab(tmp + static_cast<size_t>(m * k) * len, k,
@@ -4696,7 +4698,7 @@ struct Regime1GF256LCH::Impl {
                                     copy_mem_avx2(tmp + static_cast<size_t>(u + r) * len, dst_r,
                                                   len);
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
 
                                 if (k > 1u) {
                                     fft_slab(tmp + static_cast<size_t>(u) * len, k, h, len, k, lt,
@@ -4717,7 +4719,7 @@ struct Regime1GF256LCH::Impl {
                                                  len);
                                 }
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
 
                             const uint32_t num_cosets = h / u;
                             if (ts <= 1u || !bar || num_cosets >= ts) {
@@ -4730,7 +4732,7 @@ struct Regime1GF256LCH::Impl {
                                                 parity_shards[o + r], abs_off, len, 1u);
                                     }
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
                             } else {
                                 for (uint32_t c_idx = 0u; c_idx < num_cosets; ++c_idx) {
                                     const uint32_t o = c_idx * u;
@@ -4741,7 +4743,7 @@ struct Regime1GF256LCH::Impl {
                                     cmp_row(acc + static_cast<size_t>(r) * len, parity_shards[r],
                                             abs_off, len, 1u);
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
                             }
                             return;
                         }
@@ -4756,14 +4758,14 @@ struct Regime1GF256LCH::Impl {
                                 xor_mem_avx2(dst_d, scratch, len);
                             }
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                         if (spill_mode == SpilloverMode::Cauchy) {
                             cauchy_spill_accum_rows(
                                 acc, M, nullptr, len, lt, ts,
                                 [&](uint32_t ri, uint8_t* row) {
                                     cmp_row(row, parity_shards[ri], abs_off, len, 1u);
                                 });
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                         } else {
                             for (uint32_t i = lt; i < M; i += ts) {
                                 std::memset(tmp + static_cast<size_t>(i) * len, 0, len);
@@ -4773,7 +4775,7 @@ struct Regime1GF256LCH::Impl {
                                                      acc + static_cast<size_t>(M + j) * len,
                                                      spill_mini_lam_surv[j], len);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                             ifft_slab(tmp, T, 0u, len, T, lt, ts, bar);
                             formal_deriv_parallel_r1(tmp, T, len, all_unit_deriv,
                                                      deriv_scale.data(), lt, ts, bar);
@@ -4784,7 +4786,7 @@ struct Regime1GF256LCH::Impl {
                                                          spill_mini_inv_lam_d[i], len);
                                 cmp_row(row, parity_shards[i], abs_off, len, 1u);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                         }
         }
     }
@@ -4824,7 +4826,7 @@ struct Regime1GF256LCH::Impl {
                                         std::memset(coeffs + static_cast<size_t>(i) * len, 0, len);
                                     }
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
                                 ifft_slab(coeffs, P, 0u, len, K, lt, ts, bar);
                             }
                         } else {
@@ -4832,7 +4834,7 @@ struct Regime1GF256LCH::Impl {
                                 load_shard_slice(coeffs + static_cast<size_t>(i) * len,
                                                  data_shards[i], abs_off, len);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                             if (spill_mode == SpilloverMode::Cauchy) {
                                 for (uint32_t j = lt; j < spill_d; j += ts) {
                                     uint8_t* dst_row = coeffs + static_cast<size_t>(K + j) * len;
@@ -4862,14 +4864,14 @@ struct Regime1GF256LCH::Impl {
                                         }
                                     }
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
                             } else {
                                 for (uint32_t i = lt; i < K; i += ts) {
                                     gf256_scale_mem_gfni(ev + static_cast<size_t>(i) * len,
                                                          coeffs + static_cast<size_t>(i) * len,
                                                          spill_mini_lam_surv[i], len);
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
                                 ifft_slab(ev, P, 0u, len, K, lt, ts, bar);
                                 formal_deriv_parallel_r1(ev, P, len, all_unit_deriv,
                                                          deriv_scale.data(), lt, ts, bar);
@@ -4897,7 +4899,7 @@ struct Regime1GF256LCH::Impl {
                                         }
                                     }
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
                             }
                             if (mapped_r == 0u) return;
                             ifft_slab(coeffs, P, 0u, len, P, lt, ts, bar);
@@ -4917,7 +4919,7 @@ struct Regime1GF256LCH::Impl {
                                 cmp_row(ev_buf + static_cast<size_t>(i) * len,
                                         parity_shards[p_done + i], abs_off, len, 1u);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                             p_done += take;
                             shift += P;
                         }
@@ -4950,7 +4952,7 @@ struct Regime1GF256LCH::Impl {
                                 std::memset(slab + static_cast<size_t>(i) * len, 0, len);
                             }
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                         ifft_slab(slab, n_par, 0u, len, K, lt, ts, bar);
                         formal_deriv_parallel_r1(slab, n_par, len, all_unit_deriv,
                                                  deriv_scale.data(), lt, ts, bar);
@@ -4959,7 +4961,7 @@ struct Regime1GF256LCH::Impl {
                             cmp_row(slab + static_cast<size_t>(K + r) * len, parity_shards[r],
                                     abs_off, len, mid_enc_inv_ld[r]);
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
         }
     }
 
@@ -5534,7 +5536,7 @@ struct Regime1GF256LCH::Impl {
                         load_shard_slice(acc + static_cast<size_t>(i) * len, shards[K + i], off,
                                          len);
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                     ifft_slab(acc, T, 0u, len, T, lt, ts, bar);
                 }
 
@@ -5560,13 +5562,13 @@ struct Regime1GF256LCH::Impl {
                             load_shard_slice(tmp + static_cast<size_t>(i) * len, shards[pos + i],
                                              off, len);
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                         ifft_slab(tmp, T, shift, len, take, lt, ts, bar);
                         for (uint32_t i = lt; i < T; i += ts) {
                             xor_mem_avx2(acc + static_cast<size_t>(i) * len,
                                          tmp + static_cast<size_t>(i) * len, len);
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                     }
                 }
 
@@ -5582,7 +5584,7 @@ struct Regime1GF256LCH::Impl {
                                               acc + static_cast<size_t>(i) * len, off, len, eff_nt);
                         }
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                 }
         }
     }
@@ -5707,7 +5709,7 @@ struct Regime1GF256LCH::Impl {
                         load_shard_slice(coeffs + static_cast<size_t>(i) * len,
                                          shards[K + clean_p_off + i], off, len);
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                     ifft_slab(coeffs, P, clean_shift, len, P, lt, ts, bar);
                 }
 
@@ -5743,7 +5745,7 @@ struct Regime1GF256LCH::Impl {
                                 }
                             }
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                     }
                 }
 
@@ -5789,7 +5791,7 @@ struct Regime1GF256LCH::Impl {
                                                       eff_nt);
                                 }
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                         }
                     }
                 }
@@ -6656,7 +6658,7 @@ struct Regime1GF256LCH::Impl {
                             h_later + static_cast<size_t>(g_off) * len, len,
                             par8, off, blk0_lam + g_off, tw7, len);
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                     if (T > 8u && !eff_skip_t16_ifft) {
                         ifft_upper_stages(h_later, T, 0u, 3u, len, lt, ts, bar);
                     }
@@ -6701,14 +6703,14 @@ struct Regime1GF256LCH::Impl {
                                 std::memset(dst_blk + static_cast<size_t>(i) * len, 0, len);
                             }
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                         ifft_slab(dst_blk, T, bm.off, len, bm.surv_in_lim, lt, ts, bar);
                         if (acc_init) {
                             for (uint32_t i = lt; i < T; i += ts) {
                                 xor_mem_avx2(h_later + static_cast<size_t>(i) * len,
                                              tmp + static_cast<size_t>(i) * len, len);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                         } else {
                             acc_init = true;
                         }
@@ -6731,7 +6733,7 @@ struct Regime1GF256LCH::Impl {
                                 copy_mem_avx2(shards[slot] + off,
                                               h_later + static_cast<size_t>(rel) * len, len);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                         }
                         for (uint32_t j = lt; j < q_active_lim; j += ts) {
                             const uint32_t coord = v + j;
@@ -6743,7 +6745,7 @@ struct Regime1GF256LCH::Impl {
                                 std::memset(row, 0, len);
                             }
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                     } else {
                         const uint32_t h_fft_lim = std::max(
                             v + q_active_lim,
@@ -6771,7 +6773,7 @@ struct Regime1GF256LCH::Impl {
                             }
                         }
                         if ((blk0_inside_cnt > 0u || blk0_outside_cnt > 0u) && ts > 1u) {
-                            barrier_sync_r1(bar);
+                            if (!barrier_sync_r1(bar)) return;
                         }
                         // Note: v is aligned to q, so [0, q) and [v, v+q) are identical (v==0) or
                         // strictly disjoint (v>=q) -> zero inter-thread write aliasing!
@@ -6810,7 +6812,7 @@ struct Regime1GF256LCH::Impl {
                                 std::memset(dst_row, 0, len);
                             }
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                     }
                 } else {
                     for (uint32_t j = lt; j < q_active_lim; j += ts) {
@@ -6830,7 +6832,7 @@ struct Regime1GF256LCH::Impl {
                             std::memset(row, 0, len);
                         }
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                 }
 
                 // Step 3: Reduced-degree polynomial recovery z_coeffs[0..q-1] = IFFT(q, shift=v).
@@ -6840,7 +6842,7 @@ struct Regime1GF256LCH::Impl {
                     for (uint32_t j = lt; j < q; j += ts) {
                         std::memset(h_later + static_cast<size_t>(j) * len, 0, len);
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                 }
                 }  // end !can_fuse_s23
 
@@ -6855,7 +6857,7 @@ struct Regime1GF256LCH::Impl {
                             scale_and_store_shard_slice(shards[items[idx].slot], h_later, off, len,
                                                         items[idx].scale, eff_nt);
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                         continue;
                     }
                     if (q == T) {
@@ -6887,7 +6889,7 @@ struct Regime1GF256LCH::Impl {
                                     gf256_r8_fwd_scale_to_ptrs_gfni(
                                         dp8, off, dscales, h_later, len, tw7, len, eff_nt);
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
                                 continue;
                             }
                             if (T == 16u) {
@@ -6916,7 +6918,7 @@ struct Regime1GF256LCH::Impl {
                                         h_later, h_later + size_t{8u} * len, len,
                                         tw_use, tw7, len, eff_nt, eff_skip_t16_ifft);
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
                                 continue;
                             }
                             uint8_t* eval_buf = can_clobber ? h_later : tmp;
@@ -6940,7 +6942,7 @@ struct Regime1GF256LCH::Impl {
                                     copy_mem_avx2(tmp + static_cast<size_t>(i) * len,
                                                   h_later + static_cast<size_t>(i) * len, len);
                                 }
-                                barrier_sync_r1(bar);
+                                if (!barrier_sync_r1(bar)) return;
                                 fft_top_stages(tmp, T, bm.off, 3u, len, lt, ts, bar);
                             }
                             const uint32_t ng = T >> 3;
@@ -6967,7 +6969,7 @@ struct Regime1GF256LCH::Impl {
                                     eval_buf + static_cast<size_t>(g_off) * len, len, tw7, len,
                                     eff_nt);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                             continue;
                         }
                         if (use_sparse_block_fft(bm.item_count, T, ts, bar)) {
@@ -7006,7 +7008,7 @@ struct Regime1GF256LCH::Impl {
                                     eval_buf + static_cast<size_t>(items[idx].index) * len, off,
                                     len, items[idx].scale, eff_nt);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                         }
                     } else {
                         // Reduced size-q subcoset evaluation (zero wasted work on T - q zero coeffs!).
@@ -7061,7 +7063,7 @@ struct Regime1GF256LCH::Impl {
                                             static_cast<size_t>(items[idx].index - sub_base) * len,
                                         off, len, items[idx].scale, eff_nt);
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
                             }
                             p = pe;
                         }
@@ -7083,7 +7085,7 @@ struct Regime1GF256LCH::Impl {
                         for (uint32_t idx = lt; idx < blk0_outside_cnt; idx += ts) {
                             emit_out_row(blk0_outside[idx], h_later);
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                     } else {
                         uint32_t p = 0u;
                         while (p < blk0_outside_cnt) {
@@ -7128,7 +7130,7 @@ struct Regime1GF256LCH::Impl {
                                             static_cast<size_t>(blk0_outside[idx].index - sub_base) *
                                                 len);
                                 }
-                                if (ts > 1u) barrier_sync_r1(bar);
+                                if (ts > 1u && !barrier_sync_r1(bar)) return;
                             }
                             p = pe;
                         }
@@ -7158,7 +7160,7 @@ struct Regime1GF256LCH::Impl {
                         for (uint32_t idx = lt; idx < blk0_inside_cnt; idx += ts) {
                             emit_b0_row(idx, h_later);
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                     } else if (use_sparse_block_fft(blk0_inside_cnt, q, ts, bar)) {
                         fft_sparse_rec(h_later, q_dim, v, len, v, blk0_inside, 0u, blk0_inside_cnt,
                                        emit_b0_row);
@@ -7171,7 +7173,7 @@ struct Regime1GF256LCH::Impl {
                                 idx,
                                 h_later + static_cast<size_t>(blk0_inside[idx].index - v) * len);
                         }
-                        if (ts > 1u) barrier_sync_r1(bar);
+                        if (ts > 1u && !barrier_sync_r1(bar)) return;
                     }
                 }
         }
@@ -7568,7 +7570,7 @@ struct Regime1GF256LCH::Impl {
                             std::memset(g + static_cast<size_t>(i) * len, 0, len);
                         }
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                     ifft_slab(g, P, 0u, len, blk0_in_lim, lt, ts, bar);
                     formal_deriv_parallel_r1(g, P, len, all_unit_deriv, deriv_scale.data(), lt, ts,
                                              bar);
@@ -7576,7 +7578,7 @@ struct Regime1GF256LCH::Impl {
                     for (uint32_t i = lt; i < P; i += ts) {
                         std::memset(g + static_cast<size_t>(i) * len, 0, len);
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                 }
 
                 // Step 2: Weighted later bulk parity blocks g ^= factor_b * IFFT_b(y_b).
@@ -7593,14 +7595,14 @@ struct Regime1GF256LCH::Impl {
                             std::memset(tmp + static_cast<size_t>(i) * len, 0, len);
                         }
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                     ifft_slab(tmp, P, pb.off, len, pb.in_lim, lt, ts, bar);
                     for (uint32_t i = lt; i < P; i += ts) {
                         gf256_scale_xor_mem_gfni(g + static_cast<size_t>(i) * len,
                                                  tmp + static_cast<size_t>(i) * len, pb.factor,
                                                  len);
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                 }
 
                 // Step 3: Evaluate Block 0 -> recover erased data (+ spillover/punctured if rec_all_par!).
@@ -7643,7 +7645,7 @@ struct Regime1GF256LCH::Impl {
                             }
                         }
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (ts > 1u && !barrier_sync_r1(bar)) return;
 
                     // Step 4: Direct Zero-Cauchy / Zero-MiniLCH dirty bulk parity recovery!
                     ifft_slab(tmp, P, 0u, len, has_spillover ? P : K, lt, ts, bar);
@@ -7692,7 +7694,7 @@ struct Regime1GF256LCH::Impl {
                                     ev_buf + static_cast<size_t>(pitems[idx].index) * len, off,
                                     len, eff_nt);
                             }
-                            if (ts > 1u) barrier_sync_r1(bar);
+                            if (ts > 1u && !barrier_sync_r1(bar)) return;
                         }
                     }
                 } else {
@@ -7711,7 +7713,7 @@ struct Regime1GF256LCH::Impl {
                             }
                         }
                     }
-                    if (ts > 1u) barrier_sync_r1(bar);
+                    if (ts > 1u && !barrier_sync_r1(bar)) return;
                 }
         }
     }
@@ -7777,7 +7779,7 @@ struct Regime1GF256LCH::Impl {
                         std::memset(slab + static_cast<size_t>(i) * len, 0, len);
                     }
                 }
-                if (ts > 1u) barrier_sync_r1(bar);
+                if (ts > 1u && !barrier_sync_r1(bar)) return;
                 ifft_slab(slab, n_par, 0u, len, in_lim, lt, ts, bar);
                 formal_deriv_parallel_r1(slab, n_par, len, all_unit_deriv, deriv_scale.data(),
                                          lt, ts, bar);
@@ -7788,7 +7790,7 @@ struct Regime1GF256LCH::Impl {
                                                 slab + static_cast<size_t>(shard_i) * len, off,
                                                 len, recover_items[idx].scale, eff_nt);
                 }
-                if (ts > 1u) barrier_sync_r1(bar);
+                if (ts > 1u && !barrier_sync_r1(bar)) return;
             },
             eff_nt);
     }
@@ -8301,7 +8303,11 @@ Regime1GF256LCH::Regime1GF256LCH(const ScheduleConfig& config,
                                  bool use_nt_stores,
                                  Regime1Profile force_profile)
     : cfg_(config), impl_(new (std::nothrow) Impl()) {
-    if (!impl_ || config.N == 0 || config.K == 0 || config.K > config.N || config.N > kOrder8) {
+    if (!impl_) {
+        oom_ = true;
+        return;
+    }
+    if (config.N == 0 || config.K == 0 || config.K > config.N || config.N > kOrder8) {
         impl_.reset();
         return;
     }
@@ -8438,6 +8444,7 @@ CodecStatus Regime1GF256LCH::decode(uint8_t* const* shards,
 ShardECWireDescriptor Regime1GF256LCH::describe_shard_ec() const noexcept {
     ShardECWireDescriptor d{};
     d.family = ShardECFamily::Regime1GF8LCH;
+    if (!impl_) return d;
     d.supports_verify = (impl_->M > 0u);
     d.supports_correct = (impl_->M > 0u && !impl_->has_gl8_conj &&
                           impl_->profile != Regime1Profile::MidRateFull);
@@ -8483,8 +8490,8 @@ CodecStatus Regime1GF256LCH::verify_fused(const void* const* original_data,
                                           bool& out_match,
                                           PinnedThreadPool* pool,
                                           bool prevalidated) const {
-    if (!impl_) return CodecStatus::InvalidArguments;
     out_match = false;
+    if (!impl_) return CodecStatus::InvalidArguments;
     if (!original_data || !recovery_data) {
         return CodecStatus::InvalidArguments;
     }
@@ -8551,6 +8558,7 @@ bool Regime1GF256LCH::lch_block_fft(uint8_t* slab,
                                     size_t stride,
                                     bool inverse,
                                     PinnedThreadPool* pool) const noexcept {
+    if (!impl_) return false;
     if (!slab || (stride & 63u) != 0u || stride == 0u || impl_->M == 0u ||
         impl_->profile == Regime1Profile::MidRateFull || impl_->has_gl8_conj) {
         return false;
@@ -8585,6 +8593,7 @@ bool Regime1GF256LCH::lch_subblock_fft(uint8_t* slab,
                                        uint32_t shift,
                                        size_t stride,
                                        bool inverse) const noexcept {
+    if (!impl_) return false;
     if (!slab || (stride & 63u) != 0u || stride == 0u || impl_->M == 0u ||
         impl_->profile == Regime1Profile::MidRateFull || impl_->has_gl8_conj) {
         return false;
@@ -8607,6 +8616,7 @@ bool Regime1GF256LCH::lch_block_scaled_ifft(uint8_t* dst_slab,
                                             uint32_t R,
                                             const uint8_t* lam_par,
                                             size_t dst_stride) const noexcept {
+    if (!impl_) return false;
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
     if (!dst_slab || !syn_buf || !lam_par || (dst_stride & 63u) != 0u || dst_stride == 0u ||
         impl_->M == 0u || impl_->profile == Regime1Profile::MidRateFull || impl_->has_gl8_conj ||
@@ -8649,6 +8659,7 @@ bool Regime1GF256LCH::lch_block_fft_emit(const uint8_t* src_slab,
                                          uint8_t* const* dst_ptrs,
                                          const uint8_t* dst_scales,
                                          uint64_t xor_mask) const noexcept {
+    if (!impl_) return false;
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
     if (!src_slab || !dst_ptrs || !dst_scales || (stride & 63u) != 0u || stride == 0u ||
         impl_->M == 0u || impl_->profile == Regime1Profile::MidRateFull || impl_->has_gl8_conj ||
@@ -8689,6 +8700,7 @@ bool Regime1GF256LCH::lch_block_fft_emit(const uint8_t* src_slab,
 bool Regime1GF256LCH::lch_formal_deriv(uint8_t* slab,
                                        size_t stride,
                                        PinnedThreadPool* pool) const noexcept {
+    if (!impl_) return false;
     if (!slab || (stride & 63u) != 0u || stride == 0u || impl_->M == 0u ||
         impl_->profile == Regime1Profile::MidRateFull || impl_->has_gl8_conj) {
         return false;
@@ -8714,6 +8726,7 @@ bool Regime1GF256LCH::lch_formal_deriv(uint8_t* slab,
 
 std::vector<uint8_t> Regime1GF256LCH::systematic_eval_points() const {
     std::vector<uint8_t> pts;
+    if (!impl_) return pts;
     pts.reserve(cfg_.N);
     if (cfg_.M == 0 || impl_->profile == Regime1Profile::MidRateFull) {
         for (uint32_t i = 0; i < cfg_.N; ++i) pts.push_back(impl_->omega_pt[i]);
@@ -8725,9 +8738,10 @@ std::vector<uint8_t> Regime1GF256LCH::systematic_eval_points() const {
     return pts;
 }
 
-Regime1Profile Regime1GF256LCH::profile() const noexcept { return impl_->profile; }
+Regime1Profile Regime1GF256LCH::profile() const noexcept { return impl_ ? impl_->profile : Regime1Profile::HighRate; }
 
 bool Regime1GF256LCH::is_unshortened() const noexcept {
+    if (!impl_) return false;
     if (cfg_.M == 0 || impl_->profile == Regime1Profile::MidRateFull) return true;
     if (impl_->profile == Regime1Profile::HighRate) {
         return impl_->has_spillover ? (cfg_.N == impl_->n_par)
@@ -8736,13 +8750,14 @@ bool Regime1GF256LCH::is_unshortened() const noexcept {
     return impl_->has_spillover ? true : (cfg_.K == impl_->block);
 }
 
-uint32_t Regime1GF256LCH::parent_size() const noexcept { return impl_->n_par; }
-uint32_t Regime1GF256LCH::block_size() const noexcept { return impl_->block; }
-uint32_t Regime1GF256LCH::f4_pair_mask() const noexcept { return impl_->f4_mask; }
-bool Regime1GF256LCH::use_nt_stores() const noexcept { return impl_->use_nt_stores; }
-uint32_t Regime1GF256LCH::aligned_spillover_u() const noexcept { return impl_->aligned_spill_u; }
+uint32_t Regime1GF256LCH::parent_size() const noexcept { return impl_ ? impl_->n_par : 0u; }
+uint32_t Regime1GF256LCH::block_size() const noexcept { return impl_ ? impl_->block : 0u; }
+uint32_t Regime1GF256LCH::f4_pair_mask() const noexcept { return impl_ ? impl_->f4_mask : 0u; }
+bool Regime1GF256LCH::use_nt_stores() const noexcept { return impl_ ? impl_->use_nt_stores : false; }
+uint32_t Regime1GF256LCH::aligned_spillover_u() const noexcept { return impl_ ? impl_->aligned_spill_u : 0u; }
 
 bool Regime1GF256LCH::set_aligned_spillover_u(uint32_t u) noexcept {
+    if (!impl_) return false;
     if (impl_->profile != Regime1Profile::HighRate || !impl_->has_spillover || impl_->has_gl8_conj) {
         return false;
     }
@@ -8777,6 +8792,7 @@ bool Regime1GF256LCH::set_aligned_spillover_u(uint32_t u) noexcept {
 }
 
 void Regime1GF256LCH::set_force_cauchy_spillover(bool force_cauchy) noexcept {
+    if (!impl_) return;
     if (force_cauchy) {
         impl_->aligned_spill_u = 0u;
         impl_->aligned_spill_a = 0u;
@@ -8791,10 +8807,18 @@ void Regime1GF256LCH::set_force_cauchy_spillover(bool force_cauchy) noexcept {
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
 }  // namespace avx512_backend
 
-std::unique_ptr<IErasureCodec> make_regime1_codec_avx512(const ScheduleConfig& config) {
+std::unique_ptr<IErasureCodec> make_regime1_codec_avx512(const ScheduleConfig& config, bool* out_oom) {
+    if (out_oom) *out_oom = false;
     std::unique_ptr<avx512_backend::Regime1GF256LCH> codec(
         new (std::nothrow) avx512_backend::Regime1GF256LCH(config));
-    if (!codec || !codec->init_valid()) return nullptr;
+    if (!codec) {
+        if (out_oom) *out_oom = true;
+        return nullptr;
+    }
+    if (!codec->init_valid()) {
+        if (out_oom && codec->init_oom()) *out_oom = true;
+        return nullptr;
+    }
     return codec;
 }
 
@@ -8818,9 +8842,17 @@ bool query_regime1_avx512_aligned_spillover_u(const IErasureCodec* codec,
     return codec != nullptr && codec->query_aligned_spillover_u(out_u, /*avx512_only=*/true);
 }
 #else
-std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config) {
+std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config, bool* out_oom) {
+    if (out_oom) *out_oom = false;
     std::unique_ptr<Regime1GF256LCH> codec(new (std::nothrow) Regime1GF256LCH(config));
-    if (!codec || !codec->init_valid()) return nullptr;
+    if (!codec) {
+        if (out_oom) *out_oom = true;
+        return nullptr;
+    }
+    if (!codec->init_valid()) {
+        if (out_oom && codec->init_oom()) *out_oom = true;
+        return nullptr;
+    }
     return codec;
 }
 

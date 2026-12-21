@@ -74,35 +74,88 @@ namespace detail {
 #endif
 }
 
-[[noreturn]] inline void throw_invalid_arg_or_abort(const char* msg) {
-#if CHEETAH_HPP_HAS_EXCEPTIONS
-    throw std::invalid_argument(msg);
-#else
-    (void)msg;
-    std::abort();
-#endif
-}
+// Non-throwing inline-SBO + std::realloc-backed staging array (0 hot-path allocations!).
+template <typename T, size_t InlineCap = 64u>
+class StageArray {
+    static_assert(std::is_trivially_copyable_v<T>, "StageArray requires trivial element");
 
-template <typename T>
-inline bool try_resize_vec(std::vector<T>& v, size_t need) noexcept {
-    if (v.size() >= need) {
+public:
+    StageArray() noexcept = default;
+
+    ~StageArray() noexcept {
+        std::free(heap_);
+    }
+
+    StageArray(const StageArray&) = delete;
+    StageArray& operator=(const StageArray&) = delete;
+
+    StageArray(StageArray&& other) noexcept {
+        if (other.heap_ != nullptr) {
+            heap_ = std::exchange(other.heap_, nullptr);
+            heap_cap_ = std::exchange(other.heap_cap_, 0u);
+        } else {
+            inline_ = other.inline_;
+        }
+    }
+
+    StageArray& operator=(StageArray&& other) noexcept {
+        if (this != &other) {
+            std::free(heap_);
+            heap_ = nullptr;
+            heap_cap_ = 0u;
+            if (other.heap_ != nullptr) {
+                heap_ = std::exchange(other.heap_, nullptr);
+                heap_cap_ = std::exchange(other.heap_cap_, 0u);
+            } else {
+                inline_ = other.inline_;
+            }
+        }
+        return *this;
+    }
+
+    [[nodiscard]] bool try_ensure(size_t need) noexcept {
+        const size_t old_cap = capacity();
+        if (need <= old_cap) {
+            return true;
+        }
+        if (need > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            return false;
+        }
+        void* next = std::realloc(heap_, need * sizeof(T));
+        if (!next) {
+            return false;
+        }
+        T* typed = static_cast<T*>(next);
+        if (heap_ == nullptr) {
+            std::memcpy(static_cast<void*>(typed), static_cast<const void*>(inline_.data()),
+                        InlineCap * sizeof(T));
+        }
+        std::memset(static_cast<void*>(typed + old_cap), 0, (need - old_cap) * sizeof(T));
+        heap_ = typed;
+        heap_cap_ = need;
         return true;
     }
-    if (need > v.max_size()) {
-        return false;
+
+    [[nodiscard]] size_t capacity() const noexcept {
+        return (heap_ != nullptr) ? heap_cap_ : InlineCap;
     }
-#if CHEETAH_HPP_HAS_EXCEPTIONS
-    try {
-        v.resize(need);
-        return true;
-    } catch (...) {
-        return false;
+
+    [[nodiscard]] T* data() noexcept {
+        return (heap_ != nullptr) ? heap_ : inline_.data();
     }
-#else
-    v.resize(need);
-    return true;
-#endif
-}
+
+    [[nodiscard]] const T* data() const noexcept {
+        return (heap_ != nullptr) ? heap_ : inline_.data();
+    }
+
+    T& operator[](size_t i) noexcept { return data()[i]; }
+    const T& operator[](size_t i) const noexcept { return data()[i]; }
+
+private:
+    std::array<T, InlineCap> inline_{};
+    T* heap_ = nullptr;
+    size_t heap_cap_ = 0u;
+};
 
 inline bool addr_spans_overlap(const void* a, size_t a_len, const void* b, size_t b_len) noexcept {
     if (!a || !b || a_len == 0u || b_len == 0u) {
@@ -118,39 +171,7 @@ inline bool addr_spans_overlap(const void* a, size_t a_len, const void* b, size_
     return (a0 < b1) && (b0 < a1);
 }
 
-template <typename R>
-inline bool get_contiguous_backing_bytes(const R& rng, const void*& out_ptr, size_t& out_bytes) noexcept {
-    out_ptr = nullptr;
-    out_bytes = 0u;
-    if constexpr (std::ranges::contiguous_range<const R>) {
-        const size_t cnt = std::ranges::size(rng);
-        if (cnt == 0u) {
-            return true;
-        }
-        using Elem = std::remove_reference_t<std::ranges::range_reference_t<const R>>;
-        if (cnt > std::numeric_limits<size_t>::max() / sizeof(Elem)) {
-            return false;
-        }
-        out_ptr = static_cast<const void*>(std::ranges::data(rng));
-        out_bytes = cnt * sizeof(Elem);
-        return true;
-    } else if constexpr (std::ranges::contiguous_range<R>) {
-        auto& mut_rng = const_cast<R&>(rng);
-        const size_t cnt = std::ranges::size(mut_rng);
-        if (cnt == 0u) {
-            return true;
-        }
-        using Elem = std::remove_reference_t<std::ranges::range_reference_t<R>>;
-        if (cnt > std::numeric_limits<size_t>::max() / sizeof(Elem)) {
-            return false;
-        }
-        out_ptr = static_cast<const void*>(std::ranges::data(mut_rng));
-        out_bytes = cnt * sizeof(Elem);
-        return true;
-    } else {
-        return true;
-    }
-}
+
 }  // namespace detail
 
 using Result = CheetahResult;
@@ -426,14 +447,16 @@ public:
           last_reported_errors_(std::exchange(other.last_reported_errors_, 0u)) {}
 
     Scratch& operator=(Scratch&& other) noexcept {
-        if (this != &other) {
-            workspace_ = std::move(other.workspace_);
-            stage_const_ = std::move(other.stage_const_);
-            stage_mut_ = std::move(other.stage_mut_);
-            stage_erased_ = std::move(other.stage_erased_);
-            error_indices_ = std::move(other.error_indices_);
-            last_reported_errors_ = std::exchange(other.last_reported_errors_, 0u);
+        if (this == &other) {
+            last_reported_errors_ = 0u;
+            return *this;
         }
+        workspace_ = std::move(other.workspace_);
+        stage_const_ = std::move(other.stage_const_);
+        stage_mut_ = std::move(other.stage_mut_);
+        stage_erased_ = std::move(other.stage_erased_);
+        error_indices_ = std::move(other.error_indices_);
+        last_reported_errors_ = std::exchange(other.last_reported_errors_, 0u);
         return *this;
     }
 
@@ -456,17 +479,17 @@ public:
 
     // Borrowed slice of the most recent zero-alloc locate() / correct() error indices.
     [[nodiscard]] std::span<const uint32_t> error_indices() const noexcept {
-        const size_t n = std::min<size_t>(last_reported_errors_, error_indices_.size());
+        const size_t n = std::min<size_t>(last_reported_errors_, error_indices_.capacity());
         return {n > 0u ? error_indices_.data() : nullptr, n};
     }
 
 private:
     friend class Plan;
     AlignedBuffer workspace_;
-    std::vector<const void*> stage_const_;
-    std::vector<void*> stage_mut_;
-    std::vector<uint8_t> stage_erased_;
-    std::vector<uint32_t> error_indices_;
+    detail::StageArray<const void*, 64u> stage_const_{};
+    detail::StageArray<void*, 64u> stage_mut_{};
+    detail::StageArray<uint8_t, 64u> stage_erased_{};
+    detail::StageArray<uint32_t, 64u> error_indices_{};
     size_t last_reported_errors_ = 0u;
 };
 
@@ -502,6 +525,67 @@ concept BorrowableShardRange =
      std::is_same_v<std::remove_cvref_t<std::ranges::range_reference_t<R>>, std::nullptr_t> ||
      std::ranges::borrowed_range<std::remove_cvref_t<std::ranges::range_reference_t<R>>> ||
      is_borrowed_optional<std::remove_cvref_t<std::ranges::range_reference_t<R>>>::value);
+
+// Constrains the actual `const R` range iterated by const-input operations (`encode`, `verify`, `locate`).
+template <typename R>
+concept BorrowableConstShardRange =
+    BorrowableShardRange<const std::remove_reference_t<R>>;
+
+template <typename T>
+struct is_inline_byte_array : std::false_type {};
+
+template <typename B, size_t M>
+    requires (sizeof(B) == 1u && !std::is_pointer_v<B>)
+struct is_inline_byte_array<B[M]> : std::true_type {};
+
+template <typename B, size_t M>
+    requires (sizeof(B) == 1u && !std::is_pointer_v<B>)
+struct is_inline_byte_array<std::array<B, M>> : std::true_type {};
+
+// Validates every lvalue descriptor object (e.g. pointer/span/container/flag element — NEVER inline
+// shard byte arrays `uint8_t[M]` or `std::array<uint8_t, M>`) against scratch, writable shards,
+// and optional output metadata spans, working identically on contiguous and noncontiguous views.
+template <typename R>
+inline bool validate_range_descriptors(R&& rng,
+                                       const void* ws_ptr,
+                                       size_t ws_bytes,
+                                       void* const* mut_ptrs,
+                                       size_t mut_count,
+                                       size_t shard_bytes,
+                                       const uint8_t* mut_active_mask = nullptr,
+                                       const void* extra0 = nullptr,
+                                       size_t extra0_bytes = 0u,
+                                       const void* extra1 = nullptr,
+                                       size_t extra1_bytes = 0u) noexcept {
+    if constexpr (std::ranges::contiguous_range<R>) {
+        using Elem = std::remove_reference_t<std::ranges::range_reference_t<R>>;
+        const size_t cnt = std::ranges::size(rng);
+        if (cnt > std::numeric_limits<size_t>::max() / sizeof(Elem)) {
+            return false;
+        }
+    }
+    for (auto&& elem : rng) {
+        using Ref = decltype(elem);
+        using Bare = std::remove_cvref_t<Ref>;
+        if constexpr (std::is_lvalue_reference_v<Ref> && !is_inline_byte_array<Bare>::value) {
+            const void* ep = static_cast<const void*>(std::addressof(elem));
+            constexpr size_t eb = sizeof(Bare);
+            if (addr_spans_overlap(ep, eb, ws_ptr, ws_bytes) ||
+                addr_spans_overlap(ep, eb, extra0, extra0_bytes) ||
+                addr_spans_overlap(ep, eb, extra1, extra1_bytes)) {
+                return false;
+            }
+            for (size_t i = 0u; i < mut_count; ++i) {
+                if ((mut_active_mask == nullptr || mut_active_mask[i] != 0u) &&
+                    mut_ptrs[i] != nullptr &&
+                    addr_spans_overlap(ep, eb, mut_ptrs[i], shard_bytes)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
 
 template <typename B>
 concept ReadableByteRange =
@@ -579,27 +663,7 @@ inline bool extract_mut_shard(E&& elem, size_t need_bytes, void*& out_ptr, bool&
     }
 }
 
-inline bool validate_backing_vs_scratch_and_mut(const void* tbl_ptr,
-                                                size_t tbl_bytes,
-                                                const void* ws_ptr,
-                                                size_t ws_bytes,
-                                                void* const* mut_ptrs,
-                                                size_t mut_count,
-                                                size_t shard_bytes) noexcept {
-    if (!tbl_ptr || tbl_bytes == 0u) {
-        return true;
-    }
-    if (addr_spans_overlap(tbl_ptr, tbl_bytes, ws_ptr, ws_bytes)) {
-        return false;
-    }
-    for (size_t i = 0u; i < mut_count; ++i) {
-        if (mut_ptrs[i] != nullptr &&
-            addr_spans_overlap(tbl_ptr, tbl_bytes, mut_ptrs[i], shard_bytes)) {
-            return false;
-        }
-    }
-    return true;
-}
+
 
 }  // namespace detail
 
@@ -714,6 +778,7 @@ public:
                   OrigPtr&& original_data,
                   RecPtr&& recovery_data,
                   Scratch& scratch) const noexcept {
+        scratch.last_reported_errors_ = 0u;
         return cheetah_plan_encode(plan_.get(), shard_bytes, original_data, recovery_data,
                                    scratch.data(), scratch.size());
     }
@@ -739,6 +804,7 @@ public:
                    ErasedPtr&& erased,
                    Scratch& scratch,
                    uint32_t recover_flags = CHEETAH_RECOVER_DATA_ONLY) const noexcept {
+        scratch.last_reported_errors_ = 0u;
         return cheetah_plan_recover(plan_.get(), shard_bytes, shards, erased, recover_flags,
                                     scratch.data(), scratch.size());
     }
@@ -752,8 +818,56 @@ public:
                   bool& out_valid,
                   void* workspace = nullptr,
                   size_t workspace_bytes = 0u) const noexcept {
+        if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        const size_t gran = granularity();
+        if (shard_bytes == 0u || (gran > 1u && (shard_bytes % gran) != 0u)) {
+            return CHEETAH_INVALID_SIZE;
+        }
+        const size_t k = original_count();
+        const size_t r = recovery_count();
+        if (r == 0u) {
+            return CHEETAH_UNSUPPORTED;
+        }
+        const void* const* orig_p = original_data;
+        const void* const* rec_p = recovery_data;
+        if (!orig_p || !rec_p) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        if (detail::addr_spans_overlap(&out_valid, sizeof(out_valid), plan_.get(), sizeof(void*)) ||
+            detail::addr_spans_overlap(&out_valid, sizeof(out_valid), orig_p, k * sizeof(void*)) ||
+            detail::addr_spans_overlap(&out_valid, sizeof(out_valid), rec_p, r * sizeof(void*))) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        for (size_t i = 0u; i < k; ++i) {
+            if (!orig_p[i] ||
+                detail::addr_spans_overlap(&out_valid, sizeof(out_valid), orig_p[i], shard_bytes)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+        for (size_t j = 0u; j < r; ++j) {
+            if (!rec_p[j] ||
+                detail::addr_spans_overlap(&out_valid, sizeof(out_valid), rec_p[j], shard_bytes)) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+        }
+        if ((!workspace && workspace_bytes > 0u) ||
+            (workspace != nullptr &&
+             (reinterpret_cast<uintptr_t>(workspace) & uintptr_t{63u}) != 0u)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        size_t req_ws = 0u;
+        const Result wrc = scratch_bytes(shard_bytes, CHEETAH_OP_VERIFY, 0u, req_ws);
+        if (wrc != CHEETAH_SUCCESS) {
+            return wrc;
+        }
+        if (workspace_bytes < req_ws) {
+            return CHEETAH_WORKSPACE_TOO_SMALL;
+        }
+        if (detail::addr_spans_overlap(&out_valid, sizeof(out_valid), workspace, workspace_bytes)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
         uint8_t v = 0u;
-        const Result rc = cheetah_plan_verify(plan_.get(), shard_bytes, original_data, recovery_data,
+        const Result rc = cheetah_plan_verify(plan_.get(), shard_bytes, orig_p, rec_p,
                                               &v, workspace, workspace_bytes);
         if (rc == CHEETAH_SUCCESS) {
             out_valid = (v != 0u);
@@ -769,6 +883,7 @@ public:
                   RecPtr&& recovery_data,
                   bool& out_valid,
                   Scratch& scratch) const noexcept {
+        scratch.last_reported_errors_ = 0u;
         return verify(shard_bytes, original_data, recovery_data, out_valid,
                       scratch.data(), scratch.size());
     }
@@ -848,6 +963,7 @@ public:
                          uint32_t num_updates,
                          RecPtr&& recovery_data,
                          Scratch& scratch) const noexcept {
+        scratch.last_reported_errors_ = 0u;
         return cheetah_plan_update_parity(plan_.get(), shard_bytes, updates, num_updates,
                                           recovery_data, scratch.data(), scratch.size());
     }
@@ -881,22 +997,26 @@ public:
                                           recovery_data, workspace, workspace_bytes);
     }
 
-    // ---- Typed range overloads (zero hot-path allocations when Scratch is pre-sized) ----
+    // ---- Typed range overloads (strictly zero hot-path allocations!) ----
 
-    template <detail::BorrowableShardRange OrigRange, detail::BorrowableShardRange RecRange>
+    template <detail::BorrowableConstShardRange OrigRange, detail::BorrowableShardRange RecRange>
     Result encode(size_t shard_bytes,
                   const OrigRange& originals,
                   RecRange&& recovery,
                   Scratch& scratch) const {
+        scratch.last_reported_errors_ = 0u;
         if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        const size_t gran = granularity();
+        if (shard_bytes == 0u || (gran > 1u && (shard_bytes % gran) != 0u)) {
+            return CHEETAH_INVALID_SIZE;
+        }
         const size_t k = original_count();
         const size_t r = recovery_count();
         if (std::ranges::size(originals) != k || std::ranges::size(recovery) != r) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        if (!detail::try_resize_vec(scratch.stage_const_, k) ||
-            !detail::try_resize_vec(scratch.stage_mut_, r)) {
-            return CHEETAH_OUT_OF_MEMORY;
+        if (scratch.stage_const_.capacity() < k || scratch.stage_mut_.capacity() < r) {
+            return CHEETAH_WORKSPACE_TOO_SMALL;
         }
         size_t idx = 0u;
         for (const auto& s : originals) {
@@ -916,17 +1036,11 @@ public:
             }
             scratch.stage_mut_[idx++] = p;
         }
-        const void* orig_tbl = nullptr;
-        size_t orig_tbl_bytes = 0u;
-        const void* rec_tbl = nullptr;
-        size_t rec_tbl_bytes = 0u;
-        if (!detail::get_contiguous_backing_bytes(originals, orig_tbl, orig_tbl_bytes) ||
-            !detail::get_contiguous_backing_bytes(recovery, rec_tbl, rec_tbl_bytes) ||
-            !detail::validate_backing_vs_scratch_and_mut(
-                orig_tbl, orig_tbl_bytes, scratch.data(), scratch.size(),
+        if (!detail::validate_range_descriptors(
+                originals, scratch.data(), scratch.size(),
                 scratch.stage_mut_.data(), r, shard_bytes) ||
-            !detail::validate_backing_vs_scratch_and_mut(
-                rec_tbl, rec_tbl_bytes, scratch.data(), scratch.size(),
+            !detail::validate_range_descriptors(
+                recovery, scratch.data(), scratch.size(),
                 scratch.stage_mut_.data(), r, shard_bytes)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
@@ -943,24 +1057,23 @@ public:
                    const ErasedRange& erased,
                    Scratch& scratch,
                    uint32_t recover_flags = CHEETAH_RECOVER_DATA_ONLY) const {
+        scratch.last_reported_errors_ = 0u;
         if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        const size_t gran = granularity();
+        if (shard_bytes == 0u || (gran > 1u && (shard_bytes % gran) != 0u)) {
+            return CHEETAH_INVALID_SIZE;
+        }
+        if ((recover_flags & ~uint32_t{CHEETAH_RECOVER_ALL | CHEETAH_FLAG_PREVALIDATED}) != 0u) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
         const size_t k = original_count();
         const size_t r = recovery_count();
         const size_t n = k + r;
         if (std::ranges::size(shards) != n || std::ranges::size(erased) != n) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        if (!detail::try_resize_vec(scratch.stage_mut_, n) ||
-            !detail::try_resize_vec(scratch.stage_erased_, n)) {
-            return CHEETAH_OUT_OF_MEMORY;
-        }
-        const void* sh_tbl = nullptr;
-        size_t sh_tbl_bytes = 0u;
-        const void* er_tbl = nullptr;
-        size_t er_tbl_bytes = 0u;
-        if (!detail::get_contiguous_backing_bytes(shards, sh_tbl, sh_tbl_bytes) ||
-            !detail::get_contiguous_backing_bytes(erased, er_tbl, er_tbl_bytes)) {
-            return CHEETAH_INVALID_ARGUMENT;
+        if (scratch.stage_mut_.capacity() < n || scratch.stage_erased_.capacity() < n) {
+            return CHEETAH_WORKSPACE_TOO_SMALL;
         }
         size_t idx = 0u;
         for (const auto& e : erased) {
@@ -981,18 +1094,16 @@ public:
             }
             scratch.stage_mut_[idx++] = p;
         }
-        if (detail::addr_spans_overlap(sh_tbl, sh_tbl_bytes, scratch.data(), scratch.size()) ||
-            detail::addr_spans_overlap(er_tbl, er_tbl_bytes, scratch.data(), scratch.size())) {
-            return CHEETAH_INVALID_ARGUMENT;
-        }
         const size_t w_lim = rec_all ? n : k;
-        for (size_t i = 0u; i < w_lim; ++i) {
-            if (scratch.stage_erased_[i] != 0u && scratch.stage_mut_[i] != nullptr) {
-                if (detail::addr_spans_overlap(sh_tbl, sh_tbl_bytes, scratch.stage_mut_[i], shard_bytes) ||
-                    detail::addr_spans_overlap(er_tbl, er_tbl_bytes, scratch.stage_mut_[i], shard_bytes)) {
-                    return CHEETAH_INVALID_ARGUMENT;
-                }
-            }
+        if (!detail::validate_range_descriptors(
+                shards, scratch.data(), scratch.size(),
+                scratch.stage_mut_.data(), w_lim, shard_bytes,
+                scratch.stage_erased_.data()) ||
+            !detail::validate_range_descriptors(
+                erased, scratch.data(), scratch.size(),
+                scratch.stage_mut_.data(), w_lim, shard_bytes,
+                scratch.stage_erased_.data())) {
+            return CHEETAH_INVALID_ARGUMENT;
         }
         return cheetah_plan_recover(plan_.get(), shard_bytes,
                                     scratch.stage_mut_.data(),
@@ -1001,20 +1112,28 @@ public:
                                     scratch.data(), scratch.size());
     }
 
-    template <detail::BorrowableShardRange OrigRange, detail::BorrowableShardRange RecRange>
+    template <detail::BorrowableConstShardRange OrigRange, detail::BorrowableConstShardRange RecRange>
     Result verify(size_t shard_bytes,
                   const OrigRange& originals,
                   const RecRange& recovery,
                   bool& out_valid,
                   Scratch& scratch) const {
+        scratch.last_reported_errors_ = 0u;
         if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        const size_t gran = granularity();
+        if (shard_bytes == 0u || (gran > 1u && (shard_bytes % gran) != 0u)) {
+            return CHEETAH_INVALID_SIZE;
+        }
         const size_t k = original_count();
         const size_t r = recovery_count();
+        if (r == 0u) {
+            return CHEETAH_UNSUPPORTED;
+        }
         if (std::ranges::size(originals) != k || std::ranges::size(recovery) != r) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        if (!detail::try_resize_vec(scratch.stage_const_, k + r)) {
-            return CHEETAH_OUT_OF_MEMORY;
+        if (scratch.stage_const_.capacity() < (k + r)) {
+            return CHEETAH_WORKSPACE_TOO_SMALL;
         }
         size_t idx = 0u;
         for (const auto& s : originals) {
@@ -1033,16 +1152,12 @@ public:
             }
             scratch.stage_const_[idx++] = p;
         }
-        const void* orig_tbl = nullptr;
-        size_t orig_tbl_bytes = 0u;
-        const void* rec_tbl = nullptr;
-        size_t rec_tbl_bytes = 0u;
-        if (!detail::get_contiguous_backing_bytes(originals, orig_tbl, orig_tbl_bytes) ||
-            !detail::get_contiguous_backing_bytes(recovery, rec_tbl, rec_tbl_bytes) ||
-            detail::addr_spans_overlap(orig_tbl, orig_tbl_bytes, scratch.data(), scratch.size()) ||
-            detail::addr_spans_overlap(rec_tbl, rec_tbl_bytes, scratch.data(), scratch.size()) ||
-            detail::addr_spans_overlap(orig_tbl, orig_tbl_bytes, &out_valid, sizeof(out_valid)) ||
-            detail::addr_spans_overlap(rec_tbl, rec_tbl_bytes, &out_valid, sizeof(out_valid))) {
+        if (!detail::validate_range_descriptors(
+                originals, scratch.data(), scratch.size(), nullptr, 0u, shard_bytes, nullptr,
+                &out_valid, sizeof(out_valid)) ||
+            !detail::validate_range_descriptors(
+                recovery, scratch.data(), scratch.size(), nullptr, 0u, shard_bytes, nullptr,
+                &out_valid, sizeof(out_valid))) {
             return CHEETAH_INVALID_ARGUMENT;
         }
         return verify(shard_bytes,
@@ -1051,7 +1166,7 @@ public:
                       out_valid, scratch.data(), scratch.size());
     }
 
-    template <detail::BorrowableShardRange ShardRange>
+    template <detail::BorrowableConstShardRange ShardRange>
     Result locate(size_t shard_bytes,
                   const ShardRange& shards,
                   std::span<const uint8_t> erased,
@@ -1059,14 +1174,20 @@ public:
                   ErrorReport* out_report = nullptr) const {
         scratch.last_reported_errors_ = 0u;
         if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        const size_t gran = granularity();
+        if (shard_bytes == 0u || (gran > 1u && (shard_bytes % gran) != 0u)) {
+            return CHEETAH_INVALID_SIZE;
+        }
         const size_t n = total_count();
         const size_t r = recovery_count();
+        if (r == 0u) {
+            return CHEETAH_UNSUPPORTED;
+        }
         if (std::ranges::size(shards) != n || (!erased.empty() && erased.size() != n)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        if (!detail::try_resize_vec(scratch.stage_const_, n) ||
-            !detail::try_resize_vec(scratch.error_indices_, r)) {
-            return CHEETAH_OUT_OF_MEMORY;
+        if (scratch.stage_const_.capacity() < n || scratch.error_indices_.capacity() < r) {
+            return CHEETAH_WORKSPACE_TOO_SMALL;
         }
         size_t idx = 0u;
         for (const auto& s : shards) {
@@ -1081,22 +1202,16 @@ public:
             }
             scratch.stage_const_[idx++] = p;
         }
-        const void* sh_tbl = nullptr;
-        size_t sh_tbl_bytes = 0u;
-        if (!detail::get_contiguous_backing_bytes(shards, sh_tbl, sh_tbl_bytes) ||
-            detail::addr_spans_overlap(sh_tbl, sh_tbl_bytes, scratch.data(), scratch.size())) {
+        const void* rep_hdr = out_report;
+        const size_t rep_hdr_b = out_report ? sizeof(ErrorReport) : 0u;
+        const void* rep_idx =
+            (out_report && out_report->max_locations > 0u) ? out_report->error_indices : nullptr;
+        const size_t rep_idx_b =
+            (rep_idx != nullptr) ? (static_cast<size_t>(out_report->max_locations) * sizeof(uint32_t)) : 0u;
+        if (!detail::validate_range_descriptors(
+                shards, scratch.data(), scratch.size(), nullptr, 0u, shard_bytes, nullptr,
+                rep_hdr, rep_hdr_b, rep_idx, rep_idx_b)) {
             return CHEETAH_INVALID_ARGUMENT;
-        }
-        if (out_report) {
-            if (detail::addr_spans_overlap(sh_tbl, sh_tbl_bytes, out_report, sizeof(ErrorReport))) {
-                return CHEETAH_INVALID_ARGUMENT;
-            }
-            if (out_report->max_locations > 0u && out_report->error_indices != nullptr &&
-                detail::addr_spans_overlap(
-                    sh_tbl, sh_tbl_bytes, out_report->error_indices,
-                    static_cast<size_t>(out_report->max_locations) * sizeof(uint32_t))) {
-                return CHEETAH_INVALID_ARGUMENT;
-            }
         }
         ErrorReport local_rep = make_error_report(
             r > 0u ? scratch.error_indices_.data() : nullptr,
@@ -1121,20 +1236,21 @@ public:
                    ErrorReport* out_report = nullptr) const {
         scratch.last_reported_errors_ = 0u;
         if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        const size_t gran = granularity();
+        if (shard_bytes == 0u || (gran > 1u && (shard_bytes % gran) != 0u)) {
+            return CHEETAH_INVALID_SIZE;
+        }
         const size_t k = original_count();
         const size_t r = recovery_count();
         const size_t n = k + r;
+        if (r == 0u) {
+            return CHEETAH_UNSUPPORTED;
+        }
         if (std::ranges::size(shards) != n || (!erased.empty() && erased.size() != n)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        if (!detail::try_resize_vec(scratch.stage_mut_, n) ||
-            !detail::try_resize_vec(scratch.error_indices_, r)) {
-            return CHEETAH_OUT_OF_MEMORY;
-        }
-        const void* sh_tbl = nullptr;
-        size_t sh_tbl_bytes = 0u;
-        if (!detail::get_contiguous_backing_bytes(shards, sh_tbl, sh_tbl_bytes)) {
-            return CHEETAH_INVALID_ARGUMENT;
+        if (scratch.stage_mut_.capacity() < n || scratch.error_indices_.capacity() < r) {
+            return CHEETAH_WORKSPACE_TOO_SMALL;
         }
         const bool corr_all = (correct_flags & CHEETAH_CORRECT_ALL) != 0u;
         size_t idx = 0u;
@@ -1152,21 +1268,17 @@ public:
             scratch.stage_mut_[idx++] = p;
         }
         const size_t w_lim = corr_all ? n : k;
-        if (!detail::validate_backing_vs_scratch_and_mut(
-                sh_tbl, sh_tbl_bytes, scratch.data(), scratch.size(),
-                scratch.stage_mut_.data(), w_lim, shard_bytes)) {
+        const void* rep_hdr = out_report;
+        const size_t rep_hdr_b = out_report ? sizeof(ErrorReport) : 0u;
+        const void* rep_idx =
+            (out_report && out_report->max_locations > 0u) ? out_report->error_indices : nullptr;
+        const size_t rep_idx_b =
+            (rep_idx != nullptr) ? (static_cast<size_t>(out_report->max_locations) * sizeof(uint32_t)) : 0u;
+        if (!detail::validate_range_descriptors(
+                shards, scratch.data(), scratch.size(),
+                scratch.stage_mut_.data(), w_lim, shard_bytes, nullptr,
+                rep_hdr, rep_hdr_b, rep_idx, rep_idx_b)) {
             return CHEETAH_INVALID_ARGUMENT;
-        }
-        if (out_report) {
-            if (detail::addr_spans_overlap(sh_tbl, sh_tbl_bytes, out_report, sizeof(ErrorReport))) {
-                return CHEETAH_INVALID_ARGUMENT;
-            }
-            if (out_report->max_locations > 0u && out_report->error_indices != nullptr &&
-                detail::addr_spans_overlap(
-                    sh_tbl, sh_tbl_bytes, out_report->error_indices,
-                    static_cast<size_t>(out_report->max_locations) * sizeof(uint32_t))) {
-                return CHEETAH_INVALID_ARGUMENT;
-            }
         }
         ErrorReport local_rep = make_error_report(
             r > 0u ? scratch.error_indices_.data() : nullptr,
@@ -1188,14 +1300,19 @@ public:
                          std::span<const ParityUpdate> updates,
                          RecRange&& recovery,
                          Scratch& scratch) const {
+        scratch.last_reported_errors_ = 0u;
         if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        const size_t gran = granularity();
+        if (shard_bytes == 0u || (gran > 1u && (shard_bytes % gran) != 0u)) {
+            return CHEETAH_INVALID_SIZE;
+        }
         const size_t r = recovery_count();
         if (updates.size() > std::numeric_limits<uint32_t>::max() ||
             std::ranges::size(recovery) != r) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        if (!detail::try_resize_vec(scratch.stage_mut_, r)) {
-            return CHEETAH_OUT_OF_MEMORY;
+        if (scratch.stage_mut_.capacity() < r) {
+            return CHEETAH_WORKSPACE_TOO_SMALL;
         }
         size_t idx = 0u;
         for (auto&& s : recovery) {
@@ -1206,11 +1323,8 @@ public:
             }
             scratch.stage_mut_[idx++] = p;
         }
-        const void* rec_tbl = nullptr;
-        size_t rec_tbl_bytes = 0u;
-        if (!detail::get_contiguous_backing_bytes(recovery, rec_tbl, rec_tbl_bytes) ||
-            !detail::validate_backing_vs_scratch_and_mut(
-                rec_tbl, rec_tbl_bytes, scratch.data(), scratch.size(),
+        if (!detail::validate_range_descriptors(
+                recovery, scratch.data(), scratch.size(),
                 scratch.stage_mut_.data(), r, shard_bytes)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
@@ -1234,28 +1348,28 @@ using Workspace = Scratch;
 namespace detail {
 inline bool presize_scratch_vectors(const Plan& plan,
                                     uint32_t op_mask,
-                                    std::vector<const void*>& stage_const,
-                                    std::vector<void*>& stage_mut,
-                                    std::vector<uint8_t>& stage_erased,
-                                    std::vector<uint32_t>& error_indices) noexcept {
+                                    StageArray<const void*, 64u>& stage_const,
+                                    StageArray<void*, 64u>& stage_mut,
+                                    StageArray<uint8_t, 64u>& stage_erased,
+                                    StageArray<uint32_t, 64u>& error_indices) noexcept {
     const size_t k = plan.original_count();
     const size_t r = plan.recovery_count();
     const size_t n = k + r;
     if ((op_mask & (CHEETAH_OP_VERIFY | CHEETAH_OP_LOCATE)) != 0u) {
-        if (!try_resize_vec(stage_const, n)) return false;
+        if (!stage_const.try_ensure(n)) return false;
     } else if ((op_mask & CHEETAH_OP_ENCODE) != 0u) {
-        if (!try_resize_vec(stage_const, k)) return false;
+        if (!stage_const.try_ensure(k)) return false;
     }
     if ((op_mask & (CHEETAH_OP_RECOVER | CHEETAH_OP_CORRECT)) != 0u) {
-        if (!try_resize_vec(stage_mut, n)) return false;
+        if (!stage_mut.try_ensure(n)) return false;
     } else if ((op_mask & (CHEETAH_OP_ENCODE | CHEETAH_OP_UPDATE)) != 0u) {
-        if (!try_resize_vec(stage_mut, r)) return false;
+        if (!stage_mut.try_ensure(r)) return false;
     }
     if ((op_mask & CHEETAH_OP_RECOVER) != 0u) {
-        if (!try_resize_vec(stage_erased, n)) return false;
+        if (!stage_erased.try_ensure(n)) return false;
     }
     if ((op_mask & (CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT)) != 0u) {
-        if (!try_resize_vec(error_indices, r)) return false;
+        if (!error_indices.try_ensure(r)) return false;
     }
     return true;
 }

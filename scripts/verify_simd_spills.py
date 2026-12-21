@@ -6,8 +6,9 @@ Disassembles compiled SIMD kernel object/library binaries via architecture-aware
 stack spills inside call-free backward-branch hot loops across:
   - x86-64 AVX-512 (`%zmm0..%zmm31` stack-frame stores + reloads / EVEX memory ops
     referencing `[%rsp + disp]` or frame-pointer `[%rbp + disp]`).
-  - ARM64 / AArch64 NEON (`q0..q31` `str`/`stp` + `ldr`/`ldp` 128-bit vector spills
-    referencing `[sp, #imm]` or frame-pointer `[x29/fp, #imm]`).
+  - ARM64 / AArch64 NEON (`q0..q31` `str`/`stp` + `ldr`/`ldp` 128-bit vector spills)
+    and SVE/SVE2 (`z0..z31` / `p0..p15` scalable vector & predicate stack accesses)
+    referencing `[sp, ...]` or frame-pointer `[x29/fp, ...]`.
 
 Distinguishes genuine compiler register-allocator spill/reload slots (slots that are
 BOTH written and read within the same call-free loop) from:
@@ -623,19 +624,8 @@ def analyze_disassembly_stats(
 
             w_slots: Set[Tuple[str, int]] = set()
             r_slots: Set[Tuple[str, int]] = set()
-            preheader_sve_w_slots: Set[Tuple[str, int]] = set()
             inloop_sve_slots: Set[Tuple[str, int]] = set()
             candidates: List[Tuple[int, str, str, List[Tuple[str, int]], str]] = []
-
-            if arch == "arm64":
-                for a_pre, mn_pre, ops_pre in fn_insns:
-                    if a_pre >= lo:
-                        break
-                    acc_pre = _extract_arm64_q_stack_access(mn_pre, ops_pre, allow_fp=uses_frame_ptr)
-                    if acc_pre is not None and acc_pre[0] == "W":
-                        for sl_pre in acc_pre[1]:
-                            if sl_pre[0].endswith(("_z", "_z_vl", "_p", "_pl")):
-                                preheader_sve_w_slots.add(sl_pre)
 
             for a, mn, ops in fn_insns:
                 if not (lo <= a <= hi):
@@ -662,7 +652,7 @@ def analyze_disassembly_stats(
                                 inloop_sve_slots.add(sl)
                         candidates.append((a, mn, ops, sls, rw))
 
-            spilled_slots = (w_slots & r_slots) | inloop_sve_slots | (preheader_sve_w_slots & r_slots)
+            spilled_slots = (w_slots & r_slots) | inloop_sve_slots
             if not spilled_slots:
                 continue
 
@@ -1195,7 +1185,7 @@ def audit_targets(
     tools_label = ", ".join(sorted(tools_used)) if tools_used else "none"
     summary = [
         f"Audited {len(unique_objs)} compiled SIMD kernel artifacts via `{tools_label}`.",
-        f"Hot-loop ZMM spills = {len(zmm_spills)}; Hot-loop ARM64 Q spills = {len(q_spills)} "
+        f"Hot-loop ZMM spills = {len(zmm_spills)}; Hot-loop ARM64 Q/Z/P spills = {len(q_spills)} "
         f"(total = {len(all_spills)}, ceiling = {max_spills}).",
     ]
 

@@ -551,6 +551,7 @@ public:
     virtual const ScheduleConfig& config() const noexcept = 0;
     virtual void set_nt_policy(uint8_t policy) noexcept { (void)policy; }
     virtual bool init_valid() const noexcept { return true; }
+    virtual bool init_oom() const noexcept { return false; }
     virtual bool query_aligned_spillover_u(uint32_t& out_u, bool avx512_only) const noexcept {
         (void)out_u;
         (void)avx512_only;
@@ -649,7 +650,7 @@ public:
     }
 
     // Fused intact-stripe parity verification (zero external R * v_tile syndrome buffer,
-    // zero K-pointer staging, zero heap allocations).
+    // zero heap allocations; any pointer-table staging uses caller metadata scratch).
     // If `prevalidated == false`, concrete overrides MUST validate every entry in
     // `original_data[0..K-1]` and `recovery_data[0..R-1]` (non-NULL and `min_shard_alignment()`
     // aligned) before dispatch. If `prevalidated == true`, caller guarantees all entries are
@@ -673,7 +674,7 @@ public:
         return CodecStatus::UnsupportedConfig;
     }
 
-    // Zero-skip slice systematic encode (zero K-pointer staging, zero heap allocations):
+    // Zero-skip slice systematic encode (zero heap allocations; any pointer staging uses caller workspace):
     //   - `data_shards[0..K-1]`: caller pointers to START of each original shard; any NULL
     //     entry represents a known erasure and MUST be treated as all-zero bytes!
     //   - Reads `[byte_offset, byte_offset + slice_bytes)` from each non-NULL `data_shards[j]`.
@@ -750,17 +751,8 @@ public:
                                                         size_t slice_bytes,
                                                         CodecWorkspace& workspace,
                                                         PinnedThreadPool* pool = nullptr) const noexcept {
-#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
-        try {
-            return encode_slice_zero_null(data_shards, byte_offset, parity_out,
-                                          slice_bytes, workspace, pool);
-        } catch (...) {
-            return CodecStatus::InternalError;
-        }
-#else
         return encode_slice_zero_null(data_shards, byte_offset, parity_out,
                                       slice_bytes, workspace, pool);
-#endif
     }
 
     // ------------------------------------------------------------------------
@@ -787,6 +779,10 @@ public:
     virtual CodecStatus prepare_repair_plan(const uint8_t* erased_mask,
                                             DecodeMode mode,
                                             PreparedRepairPlan& out_plan) const {
+        if (!init_valid()) {
+            clear_prepared_repair_plan(out_plan);
+            return CodecStatus::InvalidArguments;
+        }
         if (repair_vtable_ != nullptr && repair_vtable_->prepare != nullptr) {
             out_plan.owner_codec = nullptr;
             out_plan.codec_tag = 0u;
@@ -957,20 +953,12 @@ inline CodecWorkspace make_workspace(const IErasureCodec& codec,
     CodecWorkspace ws;
     const size_t req = codec.workspace_bytes(shard_bytes);
     if (req == kWorkspaceOverflow) {
-#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
-        throw std::bad_alloc();
-#else
         std::abort();
-#endif
     }
     if (req > 0) {
         ws.storage = allocate_aligned_buffer(req, use_hugepage, populate);
         if (!ws.storage) {
-#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
-            throw std::bad_alloc();
-#else
             std::abort();
-#endif
         }
     }
     return ws;

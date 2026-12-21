@@ -8,6 +8,7 @@
 #include "core/codec_api.hpp"
 #include "core/gf256.hpp"
 #include "core/gf65536_tower.hpp"
+#include "core/nothrow_vec.hpp"
 
 namespace cheetah_core {
 
@@ -91,6 +92,7 @@ public:
 
     const char* name() const noexcept override { return "Regime0DirectGF256"; }
     bool init_valid() const noexcept override { return valid_; }
+    bool init_oom() const noexcept override { return oom_; }
     overlap::ByteSpan object_span() const noexcept override {
         return overlap::make_span(this, sizeof(*this));
     }
@@ -143,7 +145,7 @@ public:
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool = nullptr) const override;
 
-    const std::vector<uint8_t>& parity_matrix() const noexcept { return parity_mat_; }
+    const NothrowVec<uint8_t>& parity_matrix() const noexcept { return parity_mat_; }
 
 private:
     friend struct Regime0RepairAccess;
@@ -201,7 +203,8 @@ private:
                                   uint32_t sd,
                                   uint32_t active_t,
                                   bool syn_row0_ones,
-                                  bool syn_col0_ones) const;
+                                  bool syn_col0_ones,
+                                  bool use_nt) const;
     void exec_repair_gen_par(uint8_t* const* shards,
                              size_t shard_bytes,
                              PinnedThreadPool* pool,
@@ -210,6 +213,7 @@ private:
                              bool use_nt) const;
     ScheduleConfig cfg_{};
     bool valid_ = true;
+    bool oom_ = false;
     bool is_raid5_fastpath_ = false;
     bool is_raid6_fastpath_ = false;
     bool row0_ones_ = false;
@@ -220,8 +224,8 @@ private:
     size_t ws_max_ed_ = 0u;
     size_t ws_base_tile_ = 4096u;
     size_t hw_l3_bytes_per_ccd_ = size_t{32u} * 1024u * 1024u;
-    std::vector<uint8_t> raid6_q_coefs_;  // Length K: g^j = exp[j]
-    std::vector<uint8_t> parity_mat_;     // M x K row-major systematic parity matrix
+    NothrowVec<uint8_t> raid6_q_coefs_;  // Length K: g^j = exp[j]
+    NothrowVec<uint8_t> parity_mat_;     // M x K row-major systematic parity matrix
     alignas(64) uint8_t col_parity_mat_[8u * 32u]{};  // Prepacked column-major parity matrix (M <= 8, K <= 32)
 };
 
@@ -242,6 +246,7 @@ public:
 
     const char* name() const noexcept override { return "Regime0DirectGF65536"; }
     bool init_valid() const noexcept override { return valid_; }
+    bool init_oom() const noexcept override { return oom_; }
     overlap::ByteSpan object_span() const noexcept override {
         return overlap::make_span(this, sizeof(*this));
     }
@@ -296,7 +301,7 @@ public:
 
     uint8_t alpha() const noexcept { return alpha_; }
     bool planar_altmap() const noexcept { return planar_altmap_; }
-    const std::vector<uint16_t>& parity_matrix() const noexcept { return parity_mat_; }
+    const NothrowVec<uint16_t>& parity_matrix() const noexcept { return parity_mat_; }
 
 private:
     friend struct Regime0RepairAccess;
@@ -321,7 +326,8 @@ private:
                                       PinnedThreadPool* pool,
                                       const void* ws_s_ptr,
                                       uint32_t ed,
-                                      uint32_t sd) const;
+                                      uint32_t sd,
+                                      bool use_nt) const;
     void exec_repair_gen_schur_2p(uint8_t* const* shards,
                                   size_t shard_bytes,
                                   PinnedThreadPool* pool,
@@ -330,22 +336,25 @@ private:
                                   uint32_t sd,
                                   uint32_t active_t,
                                   bool syn_row0_ones,
-                                  bool syn_col0_ones) const;
+                                  bool syn_col0_ones,
+                                  bool use_nt) const;
     void exec_repair_gen_par(uint8_t* const* shards,
                              size_t shard_bytes,
                              PinnedThreadPool* pool,
                              const void* ws_s_ptr,
-                             uint32_t ep) const;
+                             uint32_t ep,
+                             bool use_nt) const;
     ScheduleConfig cfg_{};
     uint8_t alpha_ = kDefaultTowerAlpha;
     bool planar_altmap_ = true;
     bool valid_ = true;
+    bool oom_ = false;
     bool is_raid5_fastpath_ = false;
     bool row0_ones_ = false;
     bool col0_ones_ = false;
     bool is_norm_cauchy_ = false;
     size_t hw_l3_bytes_per_ccd_ = size_t{32u} * 1024u * 1024u;
-    std::vector<uint16_t> parity_mat_;  // M x K row-major systematic parity matrix
+    NothrowVec<uint16_t> parity_mat_;  // M x K row-major systematic parity matrix
 };
 
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
@@ -356,14 +365,16 @@ private:
 std::unique_ptr<IErasureCodec> make_regime0_direct_gf256_avx512(
     uint32_t N,
     uint32_t K,
-    uint32_t chunk_bytes = 4096);
+    uint32_t chunk_bytes = 4096,
+    bool* out_oom = nullptr);
 
 std::unique_ptr<IErasureCodec> make_regime0_direct_gf65536_avx512(
     uint32_t N,
     uint32_t K,
     uint8_t alpha = kDefaultTowerAlpha,
     bool planar_altmap = true,
-    uint32_t chunk_bytes = 4096);
+    uint32_t chunk_bytes = 4096,
+    bool* out_oom = nullptr);
 #endif
 
 }  // namespace cheetah_core

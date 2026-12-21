@@ -451,12 +451,12 @@ CHEETAH_NOINLINE bool pu_try_guarded_cantor_gf16(
 
 namespace cheetah_core::parity_update {
 
-void init_plan_update_cache(const IErasureCodec* codec,
+bool init_plan_update_cache(const IErasureCodec* codec,
                             uint32_t K,
                             uint32_t R,
                             uint8_t granularity,
-                            std::vector<uint8_t>& out_cache) {
-    populate_plan_col_cache(codec, K, R, granularity, out_cache);
+                            NothrowVec<uint8_t>& out_cache) noexcept {
+    return populate_plan_col_cache(codec, K, R, granularity, out_cache);
 }
 
 }  // namespace cheetah_core::parity_update

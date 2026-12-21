@@ -1,5 +1,5 @@
 // Guarded Cantor GF(2^16) Parity-Update Fast-Path Equivalence, Canary & Full-Stripe Oracle Tests
-//   1. Exact caller workspace invariants (2,187,264 B bulk; 204,800 B compact; 0 B small tier).
+//   1. Exact caller workspace invariants (2,170,880 B bulk; 204,800 B compact; 0 B small tier).
 //   2. 68 validation, canary, sentinel, untouched-on-error, tail, layout & multi-worker checks.
 //   3. Exhaustive 41,664 C(64,3) untouched-triple mask check rotating 128 origins x 64 offsets.
 //   4. Independent zero-Cheetah Cantor GF(2^16) full-stripe re-encoding + 48-symbol direct

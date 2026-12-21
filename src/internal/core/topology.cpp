@@ -1286,6 +1286,140 @@ int HardwareTopology::cpu_to_ccd(int cpu_id) const noexcept {
 // time (`current_cpu_id()`). If the calling thread is later migrated across CCDs (or a plan is
 // invoked from a different thread on another CCD), hot paths verify `caller_on_slot0_ccd()`
 // before narrowing multi-CCD pools to slot 0's CCD team.
+bool HardwareTopology::try_select_cpus(int num_threads,
+                                       PinningPolicy policy,
+                                       NothrowVec<int>& out) const noexcept {
+    const int caller_cpu =
+        (policy == PinningPolicy::PhysicalCallerCcdFirst) ? current_cpu_id() : -1;
+    return try_select_cpus_for_caller(num_threads, policy, caller_cpu, out);
+}
+
+bool HardwareTopology::try_select_cpus_for_caller(int num_threads,
+                                                  PinningPolicy policy,
+                                                  int caller_cpu,
+                                                  NothrowVec<int>& out) const noexcept {
+    out.clear();
+    const int target = std::clamp(num_threads, 1, std::max(1, num_logical_cpus));
+    if (!out.try_reserve(static_cast<size_t>(target))) {
+        return false;
+    }
+    if (ccds.empty()) {
+        for (int c = 0; c < target; ++c) {
+            if (!out.try_push_back(c)) return false;
+        }
+        return true;
+    }
+    auto push_if_room = [&](int cpu) noexcept -> bool {
+        if (cpu >= 0 && static_cast<int>(out.size()) < target) {
+            return out.try_push_back(cpu);
+        }
+        return true;
+    };
+    switch (policy) {
+        case PinningPolicy::PhysicalPackedByCcd:
+        case PinningPolicy::PhysicalCallerCcdFirst: {
+            NothrowVec<size_t> ccd_order;
+            if (!ccd_order.try_resize(ccds.size())) return false;
+            for (size_t i = 0; i < ccds.size(); ++i) ccd_order[i] = i;
+            size_t preferred_ccd = ccds.size();
+            if (policy == PinningPolicy::PhysicalCallerCcdFirst && caller_cpu >= 0) {
+                size_t max_prim = 0u;
+                for (size_t i = 0; i < ccds.size(); ++i) {
+                    max_prim = std::max(max_prim, ccds[i].primary_cpus.size());
+                    if (preferred_ccd == ccds.size()) {
+                        const auto& prim = ccds[i].primary_cpus;
+                        const auto& smt = ccds[i].smt_cpus;
+                        if (std::find(prim.begin(), prim.end(), caller_cpu) != prim.end() ||
+                            std::find(smt.begin(), smt.end(), caller_cpu) != smt.end()) {
+                            preferred_ccd = i;
+                        }
+                    }
+                }
+                if (preferred_ccd < ccds.size()) {
+                    const size_t caller_prim = ccds[preferred_ccd].primary_cpus.size();
+                    const size_t desired_local =
+                        std::min<size_t>(static_cast<size_t>(target), max_prim);
+                    if (caller_prim == 0u ||
+                        (caller_prim < static_cast<size_t>(target) &&
+                         caller_prim * size_t{2u} < desired_local)) {
+                        preferred_ccd = ccds.size();
+                    }
+                }
+            }
+            std::sort(ccd_order.begin(), ccd_order.end(), [&](size_t a, size_t b) {
+                if (preferred_ccd < ccds.size()) {
+                    const bool pa = (a == preferred_ccd);
+                    const bool pb = (b == preferred_ccd);
+                    if (pa != pb) return pa;
+                }
+                const size_t sa = ccds[a].primary_cpus.size();
+                const size_t sb = ccds[b].primary_cpus.size();
+                return (sa != sb) ? (sa > sb) : (a < b);
+            });
+            for (size_t idx : ccd_order) {
+                for (int c : ccds[idx].primary_cpus) {
+                    if (!push_if_room(c)) return false;
+                }
+            }
+            for (size_t idx : ccd_order) {
+                for (int c : ccds[idx].smt_cpus) {
+                    if (!push_if_room(c)) return false;
+                }
+            }
+            break;
+        }
+        case PinningPolicy::PhysicalSpreadAcrossCcds: {
+            size_t max_prim = 0, max_smt = 0;
+            for (const auto& ccd : ccds) {
+                max_prim = std::max(max_prim, ccd.primary_cpus.size());
+                max_smt = std::max(max_smt, ccd.smt_cpus.size());
+            }
+            for (size_t k = 0; k < max_prim && static_cast<int>(out.size()) < target; ++k) {
+                for (const auto& ccd : ccds) {
+                    if (k < ccd.primary_cpus.size() && !push_if_room(ccd.primary_cpus[k])) return false;
+                }
+            }
+            for (size_t k = 0; k < max_smt && static_cast<int>(out.size()) < target; ++k) {
+                for (const auto& ccd : ccds) {
+                    if (k < ccd.smt_cpus.size() && !push_if_room(ccd.smt_cpus[k])) return false;
+                }
+            }
+            break;
+        }
+        case PinningPolicy::SmtPackedByCcd: {
+            for (const auto& ccd : ccds) {
+                for (int core_idx : ccd.physical_core_indices) {
+                    const auto& core = cores[static_cast<size_t>(core_idx)];
+                    if (!push_if_room(core.primary_cpu)) return false;
+                    for (int sib : core.smt_sibling_cpus) {
+                        if (!push_if_room(sib)) return false;
+                    }
+                }
+            }
+            break;
+        }
+        case PinningPolicy::SmtSpreadAcrossCcds: {
+            size_t max_cores = 0;
+            for (const auto& ccd : ccds) {
+                max_cores = std::max(max_cores, ccd.physical_core_indices.size());
+            }
+            for (size_t k = 0; k < max_cores && static_cast<int>(out.size()) < target; ++k) {
+                for (const auto& ccd : ccds) {
+                    if (k < ccd.physical_core_indices.size()) {
+                        const auto& core = cores[static_cast<size_t>(ccd.physical_core_indices[k])];
+                        if (!push_if_room(core.primary_cpu)) return false;
+                        for (int sib : core.smt_sibling_cpus) {
+                            if (!push_if_room(sib)) return false;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+    return true;
+}
+
 std::vector<int> HardwareTopology::select_cpus(int num_threads, PinningPolicy policy) const {
     const int caller_cpu =
         (policy == PinningPolicy::PhysicalCallerCcdFirst) ? current_cpu_id() : -1;
@@ -1853,9 +1987,6 @@ bool SpinBarrier::try_arrive_and_wait() noexcept {
     }
 }
 
-void SpinBarrier::arrive_and_wait() noexcept {
-    (void)try_arrive_and_wait();
-}
 
 void SpinBarrier::abort() noexcept {
     generation_.fetch_or(kAbortedBit, std::memory_order_seq_cst);
@@ -1906,6 +2037,35 @@ PinnedThreadPool::PinnedThreadPool(const std::vector<int>& explicit_cpus,
         init_pool(t.select_cpus(1, PinningPolicy::PhysicalPackedByCcd), t, pin_caller_thread);
     } else {
         init_pool(explicit_cpus, t, pin_caller_thread);
+    }
+}
+
+std::unique_ptr<PinnedThreadPool> PinnedThreadPool::create_nothrow(
+    const int* explicit_cpus,
+    size_t num_cpus,
+    const HardwareTopology& topo,
+    bool pin_caller_thread,
+    uint32_t spin_hold_us) noexcept {
+    std::unique_ptr<PinnedThreadPool> p(new (std::nothrow) PinnedThreadPool(
+        explicit_cpus, num_cpus, topo, pin_caller_thread, spin_hold_us));
+    if (!p || !p->init_valid()) {
+        return nullptr;
+    }
+    return p;
+}
+
+PinnedThreadPool::PinnedThreadPool(const int* explicit_cpus,
+                                   size_t num_cpus,
+                                   const HardwareTopology& topo,
+                                   bool pin_caller_thread,
+                                   uint32_t spin_hold_us)
+    : spin_hold_ns_(resolve_spin_hold_ns(spin_hold_us)),
+      explicit_spin_hold_(spin_hold_us != 0u) {
+    if (explicit_cpus != nullptr && num_cpus > 0u) {
+        std::vector<int> cpus_vec(explicit_cpus, explicit_cpus + num_cpus);
+        init_pool(cpus_vec, topo, pin_caller_thread);
+    } else {
+        init_pool(topo.select_cpus(1, PinningPolicy::PhysicalPackedByCcd), topo, pin_caller_thread);
     }
 }
 
@@ -2043,15 +2203,26 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
     num_active_ccds_ = static_cast<uint32_t>(hw_ccd_to_tids.size());
     ccd_barriers_.reserve(num_active_ccds_);
     ccd_thread_prefix_.resize(num_active_ccds_, 0);
-    global_barrier_ = std::make_unique<SpinBarrier>(num_threads_);
+    global_barrier_.reset(new (std::nothrow) SpinBarrier(num_threads_));
     contexts_.resize(num_threads_);
-    worker_slots_ = std::make_unique<WorkerSlot[]>(num_threads_);
+    worker_slots_.reset(new (std::nothrow) WorkerSlot[num_threads_]());
+    if (!global_barrier_ || !worker_slots_) {
+        init_ok_ = false;
+        num_threads_ = 1u;
+        return;
+    }
 
     uint32_t ccd_idx = 0;
     uint32_t prefix = 0;
     for (const auto& [hw_ccd, tids] : hw_ccd_to_tids) {
         const uint32_t team_sz = static_cast<uint32_t>(tids.size());
-        ccd_barriers_.push_back(std::make_unique<SpinBarrier>(team_sz));
+        std::unique_ptr<SpinBarrier> cbar(new (std::nothrow) SpinBarrier(team_sz));
+        if (!cbar) {
+            init_ok_ = false;
+            num_threads_ = 1u;
+            return;
+        }
+        ccd_barriers_.push_back(std::move(cbar));
         ccd_thread_prefix_[ccd_idx] = prefix;
         prefix += team_sz;
 
@@ -2275,7 +2446,13 @@ void PinnedThreadPool::init_pool(const std::vector<int>& cpus,
             }
         }
 
-        workers_ = std::make_unique<WorkerThreadSlot[]>(num_threads_ - 1u);
+        workers_.reset(new (std::nothrow) WorkerThreadSlot[num_threads_ - 1u]);
+        if (!workers_) {
+            init_ok_ = false;
+            num_threads_ = 1u;
+            restore_caller_affinity();
+            return;
+        }
         for (uint32_t tid = 1; tid < num_threads_; ++tid) {
             std::vector<int> ccd_mask;
             if (!pin_caller_thread && tid < worker_ccd_masks.size()) {
@@ -2603,13 +2780,13 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((aligned(64)))
 #endif
-void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
+bool PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
                                               ErasedSubsetTaskFn fn,
-                                              void* user_data) {
+                                              void* user_data) noexcept {
     if (is_forked_child()) {
         ThreadContext local_ctx = make_single_thread_context();
         fn(user_data, 0u, 1u, local_ctx);
-        return;
+        return true;
     }
     const uint32_t nt = std::max<uint32_t>(1u, std::min<uint32_t>(active_t, num_threads_));
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
@@ -2820,6 +2997,20 @@ void PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
         g_pool_last_trace = std::move(local_trace);
     }
 #endif
+    bool any_aborted = (global_barrier_ && global_barrier_->is_aborted());
+    if (!any_aborted) {
+        for (const auto& cb : ccd_barriers_) {
+            if (cb && cb->is_aborted()) {
+                any_aborted = true;
+                break;
+            }
+        }
+    }
+    if (any_aborted) {
+        reset_barriers();
+        return false;
+    }
+    return true;
 }
 
 }  // namespace cheetah_core

@@ -1880,7 +1880,7 @@ CHEETAH_NOINLINE void gf256_matmul_aliased_packed_512(uint8_t* const* dsts,
                                                       bool row0_is_ones,
                                                       bool col0_is_ones,
                                                       bool nt_store = false) noexcept {
-    constexpr uint32_t kPackJb = 12u;
+    constexpr uint32_t kPackJb = 8u;
     constexpr size_t kPackTw = 256u;
     constexpr uint32_t kHoistGroups8 = 2u;  // hoist up to 16 dst rows once per jb
     alignas(64) uint8_t sp[kPackJb][kPackTw];
@@ -2161,7 +2161,7 @@ CHEETAH_NOINLINE void gf65536_matmul_aliased_packed_512(uint8_t* const* dsts,
                                                         size_t chunk_bytes,
                                                         bool row0_is_ones,
                                                         bool col0_is_ones) noexcept {
-    constexpr uint32_t kPackJb = 12u;
+    constexpr uint32_t kPackJb = 8u;
     constexpr size_t kPackTw = 256u;
     constexpr uint32_t kHoistGroups8 = 2u;  // hoist up to 16 dst rows once per jb
     alignas(64) uint8_t sp[kPackJb][kPackTw];
@@ -2347,7 +2347,7 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
     // bypass the aliased helpers completely: NT stores allocate 0 L1D/L2 ways, each source
     // is streamed once with zero cross-tile reuse, and skipping `sp` packing avoids memcpy.
     if (aliased && !(nt_store && num_dst <= 8u && num_src <= kSourceBatch)) [[unlikely]] {
-        if (num_dst >= 9u || nt_store) {
+        if (num_dst >= 9u || (nt_store && num_src <= kSourceBatch)) {
             gf256_matmul_aliased_packed_512(dsts, num_dst, srcs, num_src, row_major_mat, offset,
                                             len, row0_is_ones, col0_is_ones, nt_store);
         } else {
@@ -2686,7 +2686,8 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
                                           col0_is_ones);
         return;
     }
-    const size_t c_step = (chunk_bytes > 0) ? chunk_bytes : len;
+    const size_t c_step =
+        (chunk_bytes > 0) ? ((chunk_bytes >= size_t{128u}) ? (chunk_bytes & ~size_t{63u}) : size_t{64u}) : len;
     bool did_nt = false;
 
     PackedTowerCoef col_buf[8u * kSourceBatch];

@@ -1353,10 +1353,17 @@ if(MSVC)
     target_compile_options(cheetah
         PRIVATE
             ${CHEETAH_WARN_FLAGS}
+            /EHs-c-
+            /D_HAS_EXCEPTIONS=0
             /GR-
+            $<$<CXX_COMPILER_ID:MSVC>:/GL->
+            $<$<CXX_COMPILER_ID:Clang>:-fno-lto>
             $<$<CONFIG:Release>:/O2>
             $<$<CONFIG:RelWithDebInfo>:/O2>
     )
+    if(BUILD_SHARED_LIBS)
+        target_link_options(cheetah PRIVATE /LTCG:OFF)
+    endif()
 else()
     set(_cheetah_no_rtti_flags -fno-rtti)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND "${CMAKE_CXX_FLAGS}" MATCHES "fsanitize=[^ ]*(undefined|vptr)")
@@ -1498,7 +1505,7 @@ if(CHEETAH_BUILD_TESTS OR _cheetah_want_pgo_train)
             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/internal
         )
         if(MSVC)
-            target_compile_options(cheetah_internal_static PRIVATE ${CHEETAH_WARN_FLAGS} /GR- $<$<CONFIG:Release>:/O2> $<$<CONFIG:RelWithDebInfo>:/O2>)
+            target_compile_options(cheetah_internal_static PRIVATE ${CHEETAH_WARN_FLAGS} /EHs-c- /D_HAS_EXCEPTIONS=0 /GR- $<$<CXX_COMPILER_ID:MSVC>:/GL-> $<$<CXX_COMPILER_ID:Clang>:-fno-lto> $<$<CONFIG:Release>:/O2> $<$<CONFIG:RelWithDebInfo>:/O2>)
         else()
             target_compile_options(cheetah_internal_static PRIVATE ${CHEETAH_WARN_FLAGS} -fno-exceptions ${_cheetah_no_rtti_flags} -fno-lto $<$<CONFIG:Release>:-O3> $<$<CONFIG:RelWithDebInfo>:-O3>)
         endif()

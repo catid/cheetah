@@ -57,6 +57,13 @@ func (p *Plan) EncodeBytes(data [][]byte, parity [][]byte, scratch *Scratch) err
 	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
 	k, r := int(p.state.k), int(p.state.r)
 	if len(data) != k || len(parity) != r {
 		return fmt.Errorf("counts (%d,%d) != (%d,%d): %w", len(data), len(parity), k, r, ErrInvalidCounts)
@@ -65,13 +72,6 @@ func (p *Plan) EncodeBytes(data [][]byte, parity [][]byte, scratch *Scratch) err
 	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
 		return err
 	}
-
-	st, isTemp, err := acquireScratch(scratch)
-	if err != nil {
-		return err
-	}
-	defer releaseScratch(st, isTemp)
-	defer runtime.KeepAlive(scratch)
 
 	reqWs, err := p.scratchBytesWithLocked(st, shardBytes, OpEncode, 0)
 	if err != nil {
@@ -132,6 +132,13 @@ func (p *Plan) VerifyBytes(data [][]byte, parity [][]byte, scratch *Scratch) (bo
 	if p.state.raw == nil {
 		return false, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return false, err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
 	k, r := int(p.state.k), int(p.state.r)
 	if len(data) != k || len(parity) != r {
 		return false, fmt.Errorf("counts (%d,%d) != (%d,%d): %w", len(data), len(parity), k, r, ErrInvalidCounts)
@@ -148,13 +155,6 @@ func (p *Plan) VerifyBytes(data [][]byte, parity [][]byte, scratch *Scratch) (bo
 	if r == 0 {
 		return false, ErrUnsupported
 	}
-
-	st, isTemp, err := acquireScratch(scratch)
-	if err != nil {
-		return false, err
-	}
-	defer releaseScratch(st, isTemp)
-	defer runtime.KeepAlive(scratch)
 
 	reqWs, err := p.scratchBytesWithLocked(st, shardBytes, OpVerify, 0)
 	if err != nil {
@@ -220,6 +220,13 @@ func (p *Plan) RecoverBytes(shards [][]byte, erased []bool, flags RecoverFlags, 
 	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
 	k, r := int(p.state.k), int(p.state.r)
 	n := k + r
 	if len(shards) != n || len(erased) != n {
@@ -252,13 +259,6 @@ func (p *Plan) RecoverBytes(shards [][]byte, erased []bool, flags RecoverFlags, 
 	if missing > r || shardBytes < 0 {
 		return ErrNeedMoreData
 	}
-
-	st, isTemp, err := acquireScratch(scratch)
-	if err != nil {
-		return err
-	}
-	defer releaseScratch(st, isTemp)
-	defer runtime.KeepAlive(scratch)
 
 	reqWs, err := p.scratchBytesWithLocked(st, shardBytes, OpRecover, 0)
 	if err != nil {
@@ -323,6 +323,13 @@ func (p *Plan) LocateBytesInto(shards [][]byte, erased []bool, dst []uint32, scr
 	if p.state.raw == nil {
 		return LocateSummary{}, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return LocateSummary{}, err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
 	k, r := int(p.state.k), int(p.state.r)
 	n := k + r
 	if len(shards) != n || (len(erased) != 0 && len(erased) != n) {
@@ -356,13 +363,6 @@ func (p *Plan) LocateBytesInto(shards [][]byte, erased []bool, dst []uint32, scr
 	if shardBytes < 0 {
 		return LocateSummary{}, ErrNeedMoreData
 	}
-
-	st, isTemp, err := acquireScratch(scratch)
-	if err != nil {
-		return LocateSummary{}, err
-	}
-	defer releaseScratch(st, isTemp)
-	defer runtime.KeepAlive(scratch)
 
 	reqWs, err := p.scratchBytesWithLocked(st, shardBytes, OpLocate, 0)
 	if err != nil {
@@ -506,6 +506,13 @@ func (p *Plan) CorrectBytes(shards [][]byte, erased []bool, flags CorrectFlags, 
 	if p.state.raw == nil {
 		return LocateReport{}, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return LocateReport{}, err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
 	k, r := int(p.state.k), int(p.state.r)
 	n := k + r
 	if len(shards) != n || (len(erased) != 0 && len(erased) != n) {
@@ -544,17 +551,10 @@ func (p *Plan) CorrectBytes(shards [][]byte, erased []bool, flags CorrectFlags, 
 	if shardBytes < 0 {
 		return LocateReport{}, ErrNeedMoreData
 	}
-
-	st, isTemp, err := acquireScratch(scratch)
-	if err != nil {
-		return LocateReport{}, err
-	}
 	var tempOut []uint32
 	if isTemp && r > 0 {
 		tempOut = make([]uint32, r)
 	}
-	defer releaseScratch(st, isTemp)
-	defer runtime.KeepAlive(scratch)
 
 	reqWs, err := p.scratchBytesWithLocked(st, shardBytes, OpCorrect, 0)
 	if err != nil {
@@ -656,6 +656,13 @@ func (p *Plan) UpdateParityBytes(updates []ParityUpdate, parity [][]byte, scratc
 	if p.state.raw == nil {
 		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
 	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
 	k, r := int(p.state.k), int(p.state.r)
 	if len(parity) != r {
 		return fmt.Errorf("parity count %d != %d: %w", len(parity), r, ErrInvalidCounts)
@@ -690,13 +697,6 @@ func (p *Plan) UpdateParityBytes(updates []ParityUpdate, parity [][]byte, scratc
 	if len(updates) > k {
 		return fmt.Errorf("updates count %d > %d: %w", len(updates), k, ErrInvalidArgument)
 	}
-
-	st, isTemp, err := acquireScratch(scratch)
-	if err != nil {
-		return err
-	}
-	defer releaseScratch(st, isTemp)
-	defer runtime.KeepAlive(scratch)
 
 	reqWs, err := p.scratchBytesWithLocked(st, shardBytes, OpUpdate, uint32(len(updates)))
 	if err != nil {

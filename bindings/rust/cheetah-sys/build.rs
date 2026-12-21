@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// B0: Common baseline TUs (9 files, exceptions & RTTI enabled, strict baseline ISA).
+/// B0: Common baseline TUs (9 files, strict baseline ISA, no exceptions/RTTI/LTO).
 const GROUP_B0: &[&str] = &[
     "src/cheetah_cpu.cpp",
     "src/cheetah.cpp",
@@ -15,7 +15,7 @@ const GROUP_B0: &[&str] = &[
     "src/internal/shard_ec/parity_update_cantor_gf16.cpp",
 ];
 
-/// B1: x86-64 baseline orchestration TUs (3 files, strict SSE2 baseline, exceptions/RTTI ON).
+/// B1: x86-64 baseline orchestration TUs (3 files, strict SSE2 baseline, no exceptions/RTTI/LTO).
 const GROUP_B1_X86: &[&str] = &[
     "src/internal/regime0/regime0_direct.cpp",
     "src/internal/regime1/regime1_gf256_lch.cpp",
@@ -367,24 +367,11 @@ fn new_group_build(
         b.define(k, v);
     }
 
-    if is_msvc_cl || is_clang_cl {
-        b.flag("/std:c++20");
-        b.flag("/GL-");
-        b.flag("/GR-");
-        b.flag("/EHsc");
-        b.flag("/W4");
-        b.flag("/wd4324");
-        if is_clang_cl {
-            b.flag("-Wno-unused-command-line-argument");
-        }
-    } else {
-        b.flag("-std=c++20");
-        b.flag("-fno-exceptions");
-        b.flag("-fno-rtti");
-        b.flag("-fno-lto");
-        b.flag("-fvisibility=hidden");
-        b.flag("-Wall");
-        b.flag("-Wextra");
+    for &(k, v) in common_cxx_group_defines(is_msvc_cl || is_clang_cl) {
+        b.define(k, v);
+    }
+    for &f in common_cxx_group_flags(is_msvc_cl, is_clang_cl) {
+        b.flag(f);
     }
     b
 }
@@ -831,11 +818,11 @@ fn main() {
         }
     };
 
-    // Group B0: Common baseline (9 TUs, exceptions & RTTI ON).
+    // Group B0: Common baseline (9 TUs, no exceptions/RTTI/LTO).
     compile_group("b0_baseline", "baseline", GROUP_B0, &apply_x86_baseline);
 
     if target_arch == "x86_64" {
-        // Group B1: x86-64 baseline engines (3 TUs, strict SSE2, exceptions & RTTI ON).
+        // Group B1: x86-64 baseline engines (3 TUs, strict SSE2, no exceptions/RTTI/LTO).
         compile_group("b1_x86_baseline", "baseline", GROUP_B1_X86, &apply_x86_baseline);
 
         // Group B2: x86-64 AVX-512 wrappers (3 TUs, strict SSE2 baseline despite filename!).

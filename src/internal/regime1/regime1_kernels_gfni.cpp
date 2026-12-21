@@ -1095,7 +1095,7 @@ CHEETAH_NOINLINE void gf256_r4_cantor_fwd_to_ptrs_t(uint8_t* const* __restrict d
     const __m256i v01 = gf256_mulmat_256(tw01);
     const __m256i v23 = gf256_mulmat_256(tw23);
     if constexpr (DoNt) {
-        constexpr size_t kStageB = 512u;
+        constexpr size_t kStageB = 256u;
         alignas(64) uint8_t stage[4u * kStageB];
         uint8_t* stg = stage;
         CHEETAH_ASM_KEEP("+r"(stg));
@@ -1636,7 +1636,7 @@ CHEETAH_NOINLINE void gf256_r8_fwd_to_ptrs_t(uint8_t* const* __restrict dst_ptrs
         // L1-staged sequential 64B NT-burst egress: compute 8 x kStageB in L1d,
         // then flush ONE destination shard at a time as contiguous 64B NT bursts
         // (eliminates 8-way interleaved 32B half-line WC buffer evictions!).
-        constexpr size_t kStageB = 512u;
+        constexpr size_t kStageB = 256u;
         alignas(64) uint8_t stage[8u * kStageB];
         uint8_t* stg = stage;
         CHEETAH_ASM_KEEP("+r"(stg));
@@ -3139,7 +3139,7 @@ CHEETAH_NOINLINE void gf256_r8_fwd_scale_to_ptrs_t(uint8_t* const* __restrict ds
                                                    uint8_t dst_mask,
                                                    size_t bytes) noexcept {
     if constexpr (DoNt) {
-        constexpr size_t kStageB = 512u;
+        constexpr size_t kStageB = 256u;
         alignas(64) uint8_t stage[8u * kStageB];
         uint8_t* stg = stage;
         CHEETAH_ASM_KEEP("+r"(stg));
@@ -3302,7 +3302,7 @@ CHEETAH_NOINLINE void gf256_r8_fwd_scale_to_ptrs_from_t16_t(uint8_t* const* __re
     };
 
     if constexpr (DoNt) {
-        constexpr size_t kStageB = 512u;
+        constexpr size_t kStageB = 256u;
         alignas(64) uint8_t stage[8u * kStageB];
         uint8_t* stg = stage;
         CHEETAH_ASM_KEEP("+r"(stg));

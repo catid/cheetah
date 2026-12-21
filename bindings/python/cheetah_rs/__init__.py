@@ -191,6 +191,8 @@ _ISA_STR_MAP = {
     "sve2": CpuIsa.SVE2,
 }
 
+_NON_SEQ_UPDATE_TYPES = (bytes, bytearray, str, memoryview)
+
 
 def _invalid_arg_error(message: str) -> InvalidArgumentError:
     err = InvalidArgumentError(f"CHEETAH_INVALID_ARGUMENT: {message}")
@@ -522,7 +524,7 @@ class Plan:
         workspace: Optional[Union[WritableBuffer, Scratch]] = None,
     ) -> List[bytes]:
         """Compute and return ``r`` parity shards as ``list[bytes]``."""
-        return self._plan.encode_bytes(data_shards, workspace=_unwrap_ws(workspace))
+        return self._plan.encode_bytes(data_shards, _unwrap_ws(workspace))
 
     def verify(
         self,
@@ -532,7 +534,7 @@ class Plan:
         workspace: Optional[Union[WritableBuffer, Scratch]] = None,
     ) -> bool:
         """Intact-stripe parity verification (C-33): ``True`` if valid, ``False`` if corrupted."""
-        return bool(self._plan.verify(data_shards, parity_shards, workspace=_unwrap_ws(workspace)))
+        return bool(self._plan.verify(data_shards, parity_shards, _unwrap_ws(workspace)))
 
     def recover(
         self,
@@ -545,9 +547,9 @@ class Plan:
         """Unified erasure recovery over ``shards[0..K+R]`` returning ``K`` (or ``K+R``) ``bytes`` shards."""
         return self._plan.recover_bytes(
             shards,
-            erased=erased,
-            recover_all=bool(recover_all),
-            workspace=_unwrap_ws(workspace),
+            erased,
+            bool(recover_all),
+            _unwrap_ws(workspace),
         )
 
     def locate(
@@ -561,7 +563,7 @@ class Plan:
         """Read-only shard-level error location over ``shards[0..K+R]`` (``2*e + s <= R``)."""
         ml = None if max_locations is None else _strict_int(max_locations, "max_locations")
         indices, num_err, num_era, trunc = self._plan.locate(
-            shards, erased=erased, max_locations=ml, workspace=_unwrap_ws(workspace)
+            shards, erased, ml, _unwrap_ws(workspace)
         )
         return ErrorReport(
             error_indices=indices,
@@ -584,10 +586,10 @@ class Plan:
         flags_val = _strict_int(flags, "flags")
         out_shards, rep_t = self._plan.correct_bytes(
             shards,
-            erased=erased,
-            flags=flags_val,
-            max_locations=ml,
-            workspace=_unwrap_ws(workspace),
+            erased,
+            flags_val,
+            ml,
+            _unwrap_ws(workspace),
         )
         indices, num_err, num_era, trunc = rep_t
         return (
@@ -610,11 +612,11 @@ class Plan:
         workspace: Optional[Union[WritableBuffer, Scratch]] = None,
     ) -> None:
         """Write ``r`` parity shards directly into writable ``parity_out`` buffers."""
-        self._plan.encode_into(data_shards, parity_out, workspace=_unwrap_ws(workspace))
+        self._plan.encode_into(data_shards, parity_out, _unwrap_ws(workspace))
 
     def recover_into(
         self,
-        shards: Sequence[Optional[Union[WritableBuffer, ReadableBuffer]]],
+        shards: Sequence[Optional[WritableBuffer]],
         erased: Sequence[bool],
         *,
         flags: Union[RecoverFlags, int] = RecoverFlags.DATA_ONLY,
@@ -626,14 +628,14 @@ class Plan:
         self._plan.recover_into(
             shards,
             erased,
-            flags=flags_val,
-            shard_bytes=shard_bytes,
-            workspace=_unwrap_ws(workspace),
+            flags_val,
+            shard_bytes,
+            _unwrap_ws(workspace),
         )
 
     def correct_into(
         self,
-        shards: Sequence[Optional[Union[WritableBuffer, ReadableBuffer]]],
+        shards: Sequence[Optional[WritableBuffer]],
         erased: Optional[Sequence[bool]] = None,
         *,
         flags: Union[CorrectFlags, int] = CorrectFlags.DATA_ONLY,
@@ -651,11 +653,11 @@ class Plan:
         flags_val = _strict_int(flags, "flags")
         indices, num_err, num_era, trunc = self._plan.correct_into(
             shards,
-            erased=erased,
-            flags=flags_val,
-            max_locations=ml,
-            shard_bytes=shard_bytes,
-            workspace=_unwrap_ws(workspace),
+            erased,
+            flags_val,
+            ml,
+            shard_bytes,
+            _unwrap_ws(workspace),
         )
         return ErrorReport(
             error_indices=indices,
@@ -682,9 +684,9 @@ class Plan:
         Each entry may be a :class:`ParityUpdate`, a 3-tuple ``(original_index, old_data, new_data)``,
         or a 2-tuple ``(original_index, delta)``.
         """
-        if isinstance(updates, (bytes, bytearray, str, memoryview)):
+        if isinstance(updates, _NON_SEQ_UPDATE_TYPES):
             raise _invalid_arg_error("updates must be a sequence of update descriptors")
-        self._plan.update_parity(updates, parity_shards, workspace=_unwrap_ws(workspace))
+        self._plan.update_parity(updates, parity_shards, _unwrap_ws(workspace))
 
     def __repr__(self) -> str:
         if getattr(self, "_plan", None) is None or self.closed:

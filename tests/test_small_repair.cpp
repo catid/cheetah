@@ -1518,16 +1518,21 @@ void test_cycle1_c3d_w1_tower_r8(bool has_avx512, PinnedThreadPool* pool4) {
                 opts.engine = CHEETAH_ENGINE_PHILCH16;
                 opts.cpu_isa = CHEETAH_ISA_AVX512_GFNI;
                 opts.num_threads = 1u;
-                CheetahPlan* p1 = nullptr;
-                CHECK(cheetah_test_v2::plan_create_s(1536u, 512u, S, &opts, &p1) == CHEETAH_SUCCESS);
-                CHECK(cheetah_test_v2::plan_ws_bytes(p1, S) == exp1);
-                cheetah_plan_destroy(p1);
+                struct ScopedPlan {
+                    CheetahPlan* plan = nullptr;
+                    ~ScopedPlan() {
+                        if (plan) cheetah_plan_destroy(plan);
+                    }
+                } pg1;
+                CHECK(cheetah_test_v2::plan_create_s(1536u, 512u, S, &opts, &pg1.plan) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_isa(pg1.plan) == CHEETAH_ISA_AVX512_GFNI);
+                CHECK(cheetah_test_v2::plan_ws_bytes(pg1.plan, S) == exp1);
                 if (avail_cpus >= 8) {
                     opts.num_threads = 8u;
-                    CheetahPlan* p8 = nullptr;
-                    CHECK(cheetah_test_v2::plan_create_s(1536u, 512u, S, &opts, &p8) == CHEETAH_SUCCESS);
-                    CHECK(cheetah_test_v2::plan_ws_bytes(p8, S) == exp8);
-                    cheetah_plan_destroy(p8);
+                    ScopedPlan pg8;
+                    CHECK(cheetah_test_v2::plan_create_s(1536u, 512u, S, &opts, &pg8.plan) == CHEETAH_SUCCESS);
+                    CHECK(cheetah_plan_isa(pg8.plan) == CHEETAH_ISA_AVX512_GFNI);
+                    CHECK(cheetah_test_v2::plan_ws_bytes(pg8.plan, S) == exp8);
                 }
             }
 
@@ -1845,18 +1850,25 @@ void test_wire_vectors(bool has_avx2_gfni, bool has_avx512_gfni) {
     std::printf("[6/6] 11/11 Frozen Wire Vectors (tests/wire_vectors.json)...\n");
     const auto vecs = load_wire_vectors();
 
+    (void)has_avx2_gfni;
+    (void)has_avx512_gfni;
     std::vector<CheetahCpuIsa> isas;
-    if (has_avx2_gfni) isas.push_back(CHEETAH_ISA_AVX2_GFNI);
-    if (has_avx512_gfni) isas.push_back(CHEETAH_ISA_AVX512_GFNI);
-    const CheetahCpuIsa det = cheetah_detected_isa();
-    if (det == CHEETAH_ISA_NEON || det == CHEETAH_ISA_NEON_SHA3 || det == CHEETAH_ISA_SVE2) {
-        isas.push_back(CHEETAH_ISA_NEON);
-    }
-    if (det == CHEETAH_ISA_NEON_SHA3 || det == CHEETAH_ISA_SVE2) {
-        isas.push_back(CHEETAH_ISA_NEON_SHA3);
-    }
-    if (det == CHEETAH_ISA_SVE2) {
-        isas.push_back(CHEETAH_ISA_SVE2);
+    // R2-P0-15: Probe each compiled + host-supported ISA tier independently via cheetah_plan_create
+    // (never inferring NEON_SHA3 from SVE2!) and assert exact resolved cheetah_plan_isa(plan).
+    for (CheetahCpuIsa cand : {CHEETAH_ISA_AVX2_GFNI,
+                               CHEETAH_ISA_AVX512_GFNI,
+                               CHEETAH_ISA_NEON,
+                               CHEETAH_ISA_NEON_SHA3,
+                               CHEETAH_ISA_SVE2}) {
+        CheetahOptions probe_opts = cheetah_options_default();
+        probe_opts.cpu_isa = cand;
+        probe_opts.num_threads = 1u;
+        CheetahPlanGuard probe_pg;
+        if (cheetah_plan_create(4u, 2u, &probe_opts, &probe_pg.plan) == CHEETAH_SUCCESS &&
+            probe_pg.plan != nullptr) {
+            CHECK(cheetah_plan_isa(probe_pg.plan) == cand);
+            isas.push_back(cand);
+        }
     }
     if (isas.empty()) isas.push_back(CHEETAH_ISA_AUTO);
 
@@ -1870,6 +1882,7 @@ void test_wire_vectors(bool has_avx2_gfni, bool has_avx512_gfni) {
             CheetahPlanGuard pg;
             CHECK(cheetah_test_v2::plan_create_s(v.k, v.r, v.shard_bytes, &opts, &pg.plan) == CHEETAH_SUCCESS);
             CHECK(pg.plan != nullptr);
+            CHECK(cheetah_plan_isa(pg.plan) == ((isa == CHEETAH_ISA_AUTO) ? cheetah_detected_isa() : isa));
 
             const uint32_t N = v.k + v.r;
             const size_t pitch = std::max<size_t>(64u, (v.shard_bytes + 63u) & ~size_t(63u));

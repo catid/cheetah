@@ -18,6 +18,12 @@
 #include "cheetah_compiler.hpp"
 #include "core/gf256.hpp"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define CHEETAH_SEC_OPAQUE_REG(x) __asm__ volatile("" : "+r"(x))
+#else
+#define CHEETAH_SEC_OPAQUE_REG(x) ((void)(x))
+#endif
+
 namespace cheetah_core::shard_ec {
 
 namespace {
@@ -3265,7 +3271,7 @@ CHEETAH_NOINLINE void berlekamp_massey_gf16_avx512(uint16_t* C,
     uint8_t* pB_hi = buf_B_hi;
     uint8_t* sr_lo = buf_sr_lo;
     uint8_t* sr_hi = buf_sr_hi;
-    __asm__ volatile("" : "+r"(pC_lo), "+r"(pC_hi), "+r"(pB_lo), "+r"(pB_hi), "+r"(sr_lo), "+r"(sr_hi));
+    CHEETAH_SEC_OPAQUE_REG(pC_lo); CHEETAH_SEC_OPAQUE_REG(pC_hi); CHEETAH_SEC_OPAQUE_REG(pB_lo); CHEETAH_SEC_OPAQUE_REG(pB_hi); CHEETAH_SEC_OPAQUE_REG(sr_lo); CHEETAH_SEC_OPAQUE_REG(sr_hi);
 
     std::memset(pC_lo, 0, kCap);
     std::memset(pC_hi, 0, kCap);
@@ -3275,17 +3281,17 @@ CHEETAH_NOINLINE void berlekamp_massey_gf16_avx512(uint16_t* C,
     std::memset(sr_hi, 0, kCap);
 
     for (uint32_t k = 0u; k < c_len; ++k) {
-        __asm__ volatile("" : "+r"(k));
+        CHEETAH_SEC_OPAQUE_REG(k);
         pC_lo[k] = static_cast<uint8_t>(C[k] & 0xFFu);
         pC_hi[k] = static_cast<uint8_t>(C[k] >> 8u);
     }
     for (uint32_t k = 0u; k < b_len; ++k) {
-        __asm__ volatile("" : "+r"(k));
+        CHEETAH_SEC_OPAQUE_REG(k);
         pB_lo[k] = static_cast<uint8_t>(B[k] & 0xFFu);
         pB_hi[k] = static_cast<uint8_t>(B[k] >> 8u);
     }
     for (uint32_t k = 0u; k < n_target; ++k) {
-        __asm__ volatile("" : "+r"(k));
+        CHEETAH_SEC_OPAQUE_REG(k);
         const uint16_t sk = S[n_target - 1u - k];
         sr_lo[k] = t_iso(static_cast<uint8_t>(sk & 0xFFu));
         sr_hi[k] = t_iso(static_cast<uint8_t>(sk >> 8u));

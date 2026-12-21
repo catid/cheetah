@@ -654,11 +654,11 @@ def plot_cheetah_architecture(
     )
 
     # -------------------------------------------------------------------------
-    # Bottom Band: Algebraic Scaling & 7 Bit-Exact Runtime CPU Backends
+    # Bottom Band: Algebraic Scaling & 9 Bit-Exact Runtime CPU Backends
     # -------------------------------------------------------------------------
     ax.text(
         2.0, 14.3,
-        "3. ALGEBRAIC SCALING & 7 BIT-EXACT RUNTIME CPU BACKENDS",
+        "3. ALGEBRAIC SCALING & 9 BIT-EXACT RUNTIME CPU BACKENDS",
         fontsize=9.3, fontweight="bold", color="#0F172A", ha="left", va="center",
     )
 
@@ -682,7 +682,7 @@ def plot_cheetah_architecture(
     )
     draw_box(
         67.4, 1.8, 30.6, 11.4,
-        "7 Bit-Exact CPU Backends & Self-Healing",
+        "9 Bit-Exact CPU Backends & Self-Healing",
         "• x86-64: AVX-512+GFNI · AVX2+GFNI · AVX-512 · AVX2 · SSSE3\n"
         "• ARM64: baseline ARMv8.0-A NEON + runtime SHA3 & SVE2\n"
         "• Portable Scalar C++20 · 0 B verify WS on Direct & R = 1\n"
@@ -2038,10 +2038,10 @@ def generate_markdown_tables(
     ch_isa_hdr = "512b AVX-512+GFNI" if primary_isa == "AVX512_GFNI" else "256b GFNI"
     ch_isa_md = "`AVX-512+GFNI`" if primary_isa == "AVX512_GFNI" else "`AVX2+GFNI`"
     ch_isa_note = (
-        "Cheetah `AUTO` runs **512-bit AVX-512F/BW/VL + GFNI (32 ZMMs)** in isolated leaf TUs "
+        "Under the `CHEETAH_2.0` C11/C++20 ABI, Cheetah `AUTO` runs **512-bit AVX-512F/BW/VL + GFNI (32 ZMMs)** in isolated leaf TUs "
         "(across 9 concrete CPU ISAs + `AUTO` — 5 x86-64 SIMD including plain non-GFNI `CHEETAH_ISA_AVX512 = 7`, 3 ARM SIMD [`ARMv9 SVE2`, `ARMv8.2-A NEON+SHA3`, baseline `ARMv8.0-A NEON`], and `Scalar` — while 128-bit `SSSE3` and 256-bit `AVX2` / `AVX2+GFNI` leaf TUs stay untouched at `-mno-avx512*` with 0 EVEX)"
         if primary_isa == "AVX512_GFNI"
-        else "Cheetah is compiled **strictly 256-bit AVX2 + VEX GFNI (`-mno-avx512*`)**"
+        else "Under the `CHEETAH_2.0` C11/C++20 ABI, Cheetah is compiled **strictly 256-bit AVX2 + VEX GFNI (`-mno-avx512*`)**"
     )
     lines.append(
         "> Measured apples-to-apples on an idle **AMD Ryzen Threadripper 9980X (64C/128T, 8 CCDs × 32 MiB L3 = 256 MiB Agg-L3)** "
@@ -2523,7 +2523,7 @@ def generate_markdown_tables(
             "Throughput values report original-payload goodput (`K·S / t_median`, SI decimal GB/s). "
             "Parenthesized ratios in **Verify (Clean)** and **Correct (`0e`)** report **operation latency divided by encode latency** (`t_op / t_enc`; `< 1.00×` is faster than encode, `> 1.00×` is slower). "
             f"Active {len(active_sec_rows)}-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv) "
-            "(note: `TOWER_LCH_GF65536` in historical CSV rows corresponds to `CHEETAH_ENGINE_PHILCH16` at `N <= 65,536` and `CHEETAH_ENGINE_PHILCH32` at `N > 65,536`)."
+            "(note: `TOWER_LCH_GF65536` in historical CSV rows corresponds to `CHEETAH_ENGINE_PHILCH16` at `N <= 65,536` and `CHEETAH_ENGINE_PHILCH32` at `N > 65,536` in the `CHEETAH_2.0` ABI)."
         )
         lines.append("")
         lines.append("![Cheetah Shard-EC Performance](charts/cheetah_shard_ec.png)")
@@ -3147,6 +3147,8 @@ def run_self_test() -> None:
         assert "Power-of-2 Full-Range Sweep" in md_txt and "Non-GFNI `AVX2`" in md_txt and "Shard-Level Error Detection" in md_txt
         assert "12+4 (64 KiB)" in md_txt and "0 B / 64.0 KiB" in md_txt and "operation latency divided by encode latency" in md_txt
         assert "RETIRED_ENGINE" not in md_txt
+        assert "`CHEETAH_2.0`" in md_txt and "ABI" in md_txt, "Generated Markdown missing explicit CHEETAH_2.0 ABI wording!"
+        assert "CHEETAH_ENGINE_PHILCH16" in md_txt and "CHEETAH_ENGINE_PHILCH32" in md_txt
         # Also verify non-GFNI-only input renders cleanly in plot_shard_ec
         sec_avx2_only = [dict(r, isa="AVX2") for r in sec_rows]
         plot_shard_ec(sec_avx2_only, tdir / "shard_ec_avx2.png")

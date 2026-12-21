@@ -166,6 +166,7 @@ public:
     uint32_t f4_pair_mask() const noexcept;
     bool use_nt_stores() const noexcept;
     bool init_valid() const noexcept override;
+    bool init_oom() const noexcept override { return oom_; }
     bool query_aligned_spillover_u(uint32_t& out_u, bool avx512_only) const noexcept override;
     uint32_t aligned_spillover_u() const noexcept;
     bool set_aligned_spillover_u(uint32_t u) noexcept;
@@ -174,6 +175,7 @@ public:
 private:
     struct Impl;
     ScheduleConfig cfg_{};
+    bool oom_ = false;
     std::unique_ptr<Impl> impl_;
 };
 
@@ -182,7 +184,7 @@ private:
 #endif
 
 // Factory hook matching src/optimizer/level2_systems_hc.cpp (`make_regime1_codec(sc)`).
-std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config);
+std::unique_ptr<IErasureCodec> make_regime1_codec(const ScheduleConfig& config, bool* out_oom = nullptr);
 std::unique_ptr<IErasureCodec> make_regime1_codec_with_spill(
     const ScheduleConfig& config,
     bool force_cauchy_spillover,
@@ -190,7 +192,7 @@ std::unique_ptr<IErasureCodec> make_regime1_codec_with_spill(
 bool query_regime1_aligned_spillover_u(const IErasureCodec* codec, uint32_t& out_u) noexcept;
 
 #if defined(CHEETAH_HAS_AVX512_GFNI)
-std::unique_ptr<IErasureCodec> make_regime1_codec_avx512(const ScheduleConfig& config);
+std::unique_ptr<IErasureCodec> make_regime1_codec_avx512(const ScheduleConfig& config, bool* out_oom = nullptr);
 std::unique_ptr<IErasureCodec> make_regime1_codec_avx512_with_spill(
     const ScheduleConfig& config,
     bool force_cauchy_spillover,

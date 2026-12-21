@@ -25,15 +25,25 @@ inline std::atomic<int>& failure_counter() noexcept {
     static std::atomic<int> cnt{0};
     return cnt;
 }
-inline size_t require_scratch_bytes(const CheetahPlan* p, size_t s, uint32_t mask, uint32_t max_u) noexcept {
-    size_t out = 0u;
+[[nodiscard]] inline bool try_scratch_bytes(const CheetahPlan* p,
+                                            size_t s,
+                                            uint32_t mask,
+                                            uint32_t max_u,
+                                            size_t& out) noexcept {
+    out = 0u;
     const CheetahResult rc = ::cheetah_plan_scratch_bytes(p, s, mask, max_u, &out);
     if (rc != CHEETAH_SUCCESS) {
         std::fprintf(stderr, "FAIL [cheetah_plan_scratch_bytes]: s=%zu mask=0x%x u=%u rc=%s\n",
                      s, mask, max_u, ::cheetah_result_string(rc));
         failure_counter().fetch_add(1, std::memory_order_relaxed);
-        return 0u;
+        out = 0u;
+        return false;
     }
+    return true;
+}
+inline size_t require_scratch_bytes(const CheetahPlan* p, size_t s, uint32_t mask, uint32_t max_u) noexcept {
+    size_t out = 0u;
+    (void)try_scratch_bytes(p, s, mask, max_u, out);
     return out;
 }
 inline size_t plan_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
@@ -348,12 +358,20 @@ struct PlanGuard {
 
 struct AlignedMemGuard {
     void* ptr = nullptr;
-    explicit AlignedMemGuard(size_t bytes) : ptr(bytes > 0u ? cheetah_alloc_aligned(bytes) : nullptr) {}
+    size_t requested = 0u;
+    explicit AlignedMemGuard(size_t bytes)
+        : ptr(bytes > 0u ? cheetah_alloc_aligned(bytes) : nullptr), requested(bytes) {
+        if (bytes > 0u && !ptr) {
+            std::fprintf(stderr, "FATAL: cheetah_alloc_aligned(%zu) failed\n", bytes);
+            std::abort();
+        }
+    }
     ~AlignedMemGuard() {
         if (ptr) {
             cheetah_free_aligned(ptr);
         }
     }
+    explicit operator bool() const noexcept { return requested == 0u || ptr != nullptr; }
     AlignedMemGuard(const AlignedMemGuard&) = delete;
     AlignedMemGuard& operator=(const AlignedMemGuard&) = delete;
 };
@@ -1726,6 +1744,7 @@ void test_wave1_wire_vectors_full_grid() {
                 CHECK(cheetah_test_v2::plan_create_s(v.k, v.r, v.shard_bytes, &opts, &pg_wv.plan) == CHEETAH_SUCCESS);
                 CheetahPlan* plan = pg_wv.plan;
                 CHECK(plan != nullptr);
+                CHECK(cheetah_plan_isa(plan) == ((isa == CHEETAH_ISA_AUTO) ? cheetah_detected_isa() : isa));
 
                 for (uint32_t r = 0u; r < v.r; ++r) std::memset(ptrs[v.k + r], 0xA5, v.shard_bytes);
                 const size_t ws_bytes = cheetah_test_v2::plan_ws_bytes(plan, v.shard_bytes);
@@ -1733,6 +1752,7 @@ void test_wave1_wire_vectors_full_grid() {
                 const size_t buf_bytes = std::max(ws_bytes, ver_bytes);
                 AlignedBuffer ws =
                     (buf_bytes > 0u) ? allocate_aligned_buffer(buf_bytes, false, false) : AlignedBuffer{};
+                CHECK(buf_bytes == 0u || static_cast<bool>(ws));
                 CHECK(cheetah_plan_encode(plan, v.shard_bytes, data_ptrs.data(), par_ptrs.data(),
                                           ws.ptr, ws_bytes) == CHEETAH_SUCCESS);
 
@@ -1805,6 +1825,21 @@ void test_wave1_c2a_zero_ws_growth_and_reusable_plan() {
                   CHEETAH_SUCCESS);
             // Streaming O(1) tile scratch ceiling: 1 MiB scratch must not exceed 64 KiB scratch!
             CHECK_KEEP_GOING(ws_1m <= ws_65536);
+            // R2-P0-01: Explicitly exercise 32-thread and 64-thread schedules regardless of host affinity!
+            for (uint32_t forced_nt : {32u, 64u}) {
+                CheetahOptions mt_opts = cheetah_options_default();
+                mt_opts.num_threads = forced_nt;
+                mt_opts.hint_shard_bytes = opts.hint_shard_bytes;
+                PlanGuard mt_pg;
+                CHECK(::cheetah_plan_create(K, R, &mt_opts, &mt_pg.plan) == CHEETAH_SUCCESS &&
+                      mt_pg.plan != nullptr);
+                size_t mt_ws64k = 0u, mt_ws1m = 0u;
+                CHECK(::cheetah_plan_scratch_bytes(mt_pg.plan, 65536u, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER,
+                                                   0u, &mt_ws64k) == CHEETAH_SUCCESS);
+                CHECK(::cheetah_plan_scratch_bytes(mt_pg.plan, 1048576u, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER,
+                                                   0u, &mt_ws1m) == CHEETAH_SUCCESS);
+                CHECK_KEEP_GOING(mt_ws1m <= mt_ws64k);
+            }
 
             for (size_t S : query_sizes) {
                 size_t enc_ws = 0u, ver_ws = 0u, ref_enc_ws = 0u;
@@ -1985,13 +2020,13 @@ void test_wave1_c1_direct_tails_and_nt_store() {
                 sopts.engine = CHEETAH_ENGINE_DIRECT;
                 sopts.cpu_isa = CHEETAH_ISA_SCALAR;
                 sopts.num_threads = 1u;
-                CheetahPlan* splan = nullptr;
-                CHECK(cheetah_test_v2::plan_create_s(K, R, S, &sopts, &splan) == CHEETAH_SUCCESS);
-                const size_t sws = cheetah_test_v2::plan_ws_bytes(splan, S);
+                PlanGuard spg;
+                CHECK(cheetah_test_v2::plan_create_s(K, R, S, &sopts, &spg.plan) == CHEETAH_SUCCESS);
+                const size_t sws = cheetah_test_v2::plan_ws_bytes(spg.plan, S);
                 AlignedBuffer ws = (sws > 0u) ? allocate_aligned_buffer(sws, false, false) : AlignedBuffer{};
-                CHECK(cheetah_plan_encode(splan, S, d_ptrs.data(), p_ptrs.data(), ws.ptr, sws) ==
+                CHECK(sws == 0u || static_cast<bool>(ws));
+                CHECK(cheetah_plan_encode(spg.plan, S, d_ptrs.data(), p_ptrs.data(), ws.ptr, sws) ==
                       CHEETAH_SUCCESS);
-                cheetah_plan_destroy(splan);
             }
 
             AlignedBuffer par_out = allocate_aligned_buffer(static_cast<size_t>(R) * S, false, false);
@@ -2004,10 +2039,12 @@ void test_wave1_c1_direct_tails_and_nt_store() {
                 opts.engine = CHEETAH_ENGINE_DIRECT;
                 opts.cpu_isa = CHEETAH_ISA_AUTO;
                 opts.num_threads = t;
-                CheetahPlan* plan = nullptr;
-                CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+                PlanGuard pg_t;
+                CHECK(cheetah_test_v2::plan_create_s(K, R, S, &opts, &pg_t.plan) == CHEETAH_SUCCESS);
+                CheetahPlan* plan = pg_t.plan;
                 const size_t wsb = cheetah_test_v2::plan_ws_bytes(plan, S);
                 AlignedBuffer ws = (wsb > 0u) ? allocate_aligned_buffer(wsb, false, false) : AlignedBuffer{};
+                CHECK(wsb == 0u || static_cast<bool>(ws));
 
                 std::vector<void*> po(R);
                 for (uint32_t r = 0u; r < R; ++r) {
@@ -2055,7 +2092,6 @@ void test_wave1_c1_direct_tails_and_nt_store() {
                 for (uint32_t j : ed4) {
                     CHECK_KEEP_GOING(std::memcmp(od[j], ref.ptr + static_cast<size_t>(j) * S, S) == 0);
                 }
-                cheetah_plan_destroy(plan);
             }
         }
     }
@@ -2627,7 +2663,17 @@ void test_wave3_ch1_to_ch5_regressions() {
             {CHEETAH_ENGINE_GF256_LCH, 192u, 64u, 4096u, 4u},
             {CHEETAH_ENGINE_GF256_LCH, 200u, 50u, 1408u, 4u},
         };
-        const CheetahCpuIsa isas[] = {CHEETAH_ISA_AUTO, CHEETAH_ISA_AVX2_GFNI};
+        const CheetahCpuIsa isas[] = {
+            CHEETAH_ISA_AUTO,
+            CHEETAH_ISA_SSSE3,
+            CHEETAH_ISA_AVX2,
+            CHEETAH_ISA_AVX2_GFNI,
+            CHEETAH_ISA_AVX512,
+            CHEETAH_ISA_AVX512_GFNI,
+            CHEETAH_ISA_NEON,
+            CHEETAH_ISA_NEON_SHA3,
+            CHEETAH_ISA_SVE2,
+        };
         for (const auto& c : cases) {
             // Scalar reference parity
             CheetahOptions opts_ref = cheetah_options_default();
@@ -2665,6 +2711,7 @@ void test_wave3_ch1_to_ch5_regressions() {
                 const CheetahResult cr = cheetah_test_v2::plan_create_s(c.K, c.R, c.S, &opts, &pg.plan);
                 if (cr == CHEETAH_PLATFORM_UNSUPPORTED) continue;
                 CHECK(cr == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_isa(pg.plan) == ((isa == CHEETAH_ISA_AUTO) ? cheetah_detected_isa() : isa));
                 const size_t ws_b = cheetah_test_v2::plan_ws_bytes(pg.plan, c.S);
                 AlignedMemGuard ws(ws_b);
                 std::memset(par_got_slab.ptr, 0xCC, static_cast<size_t>(c.R) * c.S);
@@ -3056,9 +3103,11 @@ void test_wave3_ch1_to_ch5_regressions() {
             CHEETAH_ISA_SSSE3,
             CHEETAH_ISA_AVX2,
             CHEETAH_ISA_AVX2_GFNI,
-            CHEETAH_ISA_NEON,
             CHEETAH_ISA_AVX512,
             CHEETAH_ISA_AVX512_GFNI,
+            CHEETAH_ISA_NEON,
+            CHEETAH_ISA_NEON_SHA3,
+            CHEETAH_ISA_SVE2,
         };
         for (const auto& dc : dcases) {
             const ScheduleConfig sc = dc.make_cfg(dc.K, dc.R);
@@ -3114,6 +3163,7 @@ void test_wave3_ch1_to_ch5_regressions() {
                 else pub_opts.engine = (dc.K + dc.R > 65536u) ? CHEETAH_ENGINE_PHILCH32 : CHEETAH_ENGINE_PHILCH16;
                 PlanGuard pub_pg;
                 CHECK(cheetah_test_v2::plan_create_s(dc.K, dc.R, dc.S, &pub_opts, &pub_pg.plan) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_isa(pub_pg.plan) == cheetah_detected_isa());
                 if (dc.K + dc.R > 256u && dc.K + dc.R <= 65536u) {
                     CHECK(cheetah_plan_granularity(pub_pg.plan) == 2u);
                 }
@@ -5048,11 +5098,14 @@ int run_ch_r6_p1_01_overlapping_fork_child() {
             g_r6_prep_release.store(true, std::memory_order_release);
             return;
         }
-        const size_t wsb = cheetah_test_v2::plan_ws_bytes(plan, S);
+        size_t wsb = 0u;
+        const bool ws_q_ok = cheetah_test_v2::try_scratch_bytes(
+            plan, S, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, wsb);
         void* ws = (wsb > 0u) ? cheetah_alloc_aligned(wsb) : nullptr;
         std::vector<void*> par_m(R);
         for (uint32_t r = 0; r < R; ++r) par_m[r] = par_ref.data() + r * S;
-        if ((wsb > 0u && !ws) || cheetah_plan_encode(plan, S, orig_c.data(), par_m.data(), ws, wsb) != CHEETAH_SUCCESS) {
+        if (!ws_q_ok || (wsb > 0u && !ws) ||
+            cheetah_plan_encode(plan, S, orig_c.data(), par_m.data(), ws, wsb) != CHEETAH_SUCCESS) {
             cheetah_free_aligned(ws);
             cheetah_plan_destroy(plan);
             worker_err.store(15, std::memory_order_release);
@@ -5106,7 +5159,7 @@ int run_ch_r6_p1_01_overlapping_fork_child() {
         CheetahPlan* inherited = shared_plan.load(std::memory_order_acquire);
         const size_t wsb = shared_wsb.load(std::memory_order_acquire);
         const size_t oswsb = shared_os_wsb.load(std::memory_order_acquire);
-        if (!inherited || wsb == 0u || oswsb == 0u) {
+        if (!inherited) {
             _exit(21);
         }
         // On Linux 4.14+, MADV_WIPEONFORK must be active and wiped to 0u if glibc skipped
@@ -5173,11 +5226,15 @@ int run_ch_r6_p1_01_overlapping_fork_child() {
         if (cheetah_test_v2::plan_create_s(K, R, S, &opts, &fresh) != CHEETAH_SUCCESS || !fresh) {
             _exit(29);
         }
-        const size_t fwsb = cheetah_test_v2::plan_ws_bytes(fresh, S);
+        size_t fwsb = 0u;
+        const bool fws_ok = cheetah_test_v2::try_scratch_bytes(
+            fresh, S, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, fwsb);
         void* fws = (fwsb > 0u) ? cheetah_alloc_aligned(fwsb) : nullptr;
         std::fill(cpar.begin(), cpar.end(), 0u);
-        if ((fwsb > 0u && !fws) || cheetah_plan_encode(fresh, S, orig_c.data(), cpar_m.data(), fws, fwsb) != CHEETAH_SUCCESS ||
-            std::memcmp(cpar.data(), par_ref.data(), R * S) != 0) {
+        if (!fws_ok || (fwsb > 0u && !fws) ||
+            cheetah_plan_encode(fresh, S, orig_c.data(), cpar_m.data(), fws, fwsb) != CHEETAH_SUCCESS ||
+            std::memcmp(cpar.data(), par_ref.data(), R * S) != 0 ||
+            g_failures.load(std::memory_order_relaxed) != 0) {
             _exit(30);
         }
         cheetah_free_aligned(fws);
@@ -5207,6 +5264,9 @@ int run_ch_r6_p1_01_overlapping_fork_child() {
     }
     if (got != cpid || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
         return 31;
+    }
+    if (g_failures.load(std::memory_order_relaxed) != 0) {
+        return 33;
     }
     return 0;
 }
@@ -5308,13 +5368,17 @@ int run_ch_r7_p1_01_earlier_child_handler_test() {
             _exit(49);
         }
         // Encode using the live 2T child-owned plan created inside the earlier callback.
-        const size_t wsb = cheetah_test_v2::plan_ws_bytes(plan, S);
+        size_t wsb = 0u;
+        const bool wsb_ok = cheetah_test_v2::try_scratch_bytes(
+            plan, S, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, wsb);
         void* ws = (wsb > 0u) ? cheetah_alloc_aligned(wsb) : nullptr;
         std::vector<uint8_t> cpar(R * S, 0u);
         std::vector<void*> cpar_m(R);
         for (uint32_t r = 0; r < R; ++r) cpar_m[r] = cpar.data() + r * S;
-        if ((wsb > 0u && !ws) || cheetah_plan_encode(plan, S, orig_c.data(), cpar_m.data(), ws, wsb) != CHEETAH_SUCCESS ||
-            std::memcmp(cpar.data(), ref_par.data(), R * S) != 0) {
+        if (!wsb_ok || (wsb > 0u && !ws) ||
+            cheetah_plan_encode(plan, S, orig_c.data(), cpar_m.data(), ws, wsb) != CHEETAH_SUCCESS ||
+            std::memcmp(cpar.data(), ref_par.data(), R * S) != 0 ||
+            g_failures.load(std::memory_order_relaxed) != 0) {
             _exit(50);
         }
         cheetah_free_aligned(ws);
@@ -5338,6 +5402,9 @@ int run_ch_r7_p1_01_earlier_child_handler_test() {
     }
     if (got != cpid || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
         return 51;
+    }
+    if (g_failures.load(std::memory_order_relaxed) != 0) {
+        return 52;
     }
     return 0;
 }
@@ -5400,6 +5467,121 @@ void test_arm64_hwcap_tiers_and_64k_pages() {
         }
         ab.ptr[sz - 1u] = 0xA5u;
         CHECK(ab.ptr[sz - 1u] == 0xA5u);
+    }
+
+    // R2-P0-08: SpinBarrier::abort() unblocks waiting participants with false, and reset() re-arms cleanly!
+    {
+        cheetah_core::SpinBarrier bar(2u);
+        std::atomic<bool> entered{false};
+        std::atomic<bool> waiter_ok{true};
+        std::thread waiter([&]() {
+            entered.store(true, std::memory_order_release);
+            waiter_ok.store(bar.try_arrive_and_wait(), std::memory_order_release);
+        });
+        while (!entered.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        bar.abort();
+        waiter.join();
+        CHECK(bar.is_aborted());
+        CHECK(!waiter_ok.load(std::memory_order_acquire));
+        CHECK(!bar.try_arrive_and_wait());
+        bar.reset();
+        CHECK(!bar.is_aborted());
+        std::atomic<bool> w2_ok{false};
+        std::thread waiter2([&]() {
+            w2_ok.store(bar.try_arrive_and_wait(), std::memory_order_release);
+        });
+        CHECK(bar.try_arrive_and_wait());
+        waiter2.join();
+        CHECK(w2_ok.load(std::memory_order_acquire));
+    }
+
+    // R2-P0-09 & R2-P1-05: Direct invalid-codec fail-closed contracts (no vtable on invalid Regime0,
+    // out_match = false before !impl_ early return on Regime1 / Regime2B / Regime2B32).
+    {
+        using namespace cheetah_core;
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        for (uint32_t m_bad : {0u, 1u, 2u, 3u}) {
+            const uint32_t k_bad = 4u;
+            const uint32_t n_bad = k_bad + m_bad;
+            Regime0DirectGF256 bad_r0(n_bad, k_bad, 4096u, {1u});  // custom_eval_points.size() != N
+            CHECK(!bad_r0.init_valid());
+            uint8_t emask[8]{};
+            if (m_bad > 0u) emask[0] = 1u;
+            PreparedRepairPlan pplan{};
+            CHECK(bad_r0.prepare_repair_plan(emask, DecodeMode::RecoverDataOnly, pplan) ==
+                  CodecStatus::InvalidArguments);
+            CHECK(!pplan.valid());
+            bool match = true;
+            CodecWorkspace empty_ws{};
+            CHECK(bad_r0.verify_fused(nullptr, nullptr, 64u, empty_ws, match, nullptr) ==
+                  CodecStatus::InvalidArguments);
+            CHECK(!match);
+
+            Regime0DirectGF65536 bad_r0_16(n_bad, k_bad, 0x2Bu, true, 4096u, {1u});
+            CHECK(!bad_r0_16.init_valid());
+            PreparedRepairPlan pplan16{};
+            CHECK(bad_r0_16.prepare_repair_plan(emask, DecodeMode::RecoverDataOnly, pplan16) ==
+                  CodecStatus::InvalidArguments);
+            CHECK(!pplan16.valid());
+        }
+
+        ScheduleConfig bad_r1_cfg{};
+        bad_r1_cfg.N = 300u;  // > 256 -> invalid Regime1GF256LCH
+        bad_r1_cfg.K = 200u;
+        bad_r1_cfg.M = 100u;
+        bad_r1_cfg.family = CodecFamily::Regime1_LCH_GF256;
+        bad_r1_cfg.symbol_bits = 8u;
+        Regime1GF256LCH bad_r1(bad_r1_cfg);
+        CHECK(!bad_r1.init_valid());
+        {
+            bool match = true;
+            CodecWorkspace empty_ws{};
+            CHECK(bad_r1.verify_fused(nullptr, nullptr, 64u, empty_ws, match, nullptr) ==
+                  CodecStatus::InvalidArguments);
+            CHECK(!match);
+            (void)bad_r1.workspace_bytes(64u);
+            PreparedRepairPlan pp{};
+            uint8_t em[300]{};
+            CHECK(bad_r1.prepare_repair_plan(em, DecodeMode::RecoverDataOnly, pp) ==
+                  CodecStatus::InvalidArguments);
+        }
+
+        ScheduleConfig bad_r2_cfg{};
+        bad_r2_cfg.N = 70000u;  // > 65536 -> invalid Regime2BTowerLCH
+        bad_r2_cfg.K = 65536u;
+        bad_r2_cfg.M = 4464u;
+        bad_r2_cfg.family = CodecFamily::Regime2B_TowerLCH;
+        bad_r2_cfg.symbol_bits = 16u;
+        Regime2BTowerLCH bad_r2(bad_r2_cfg);
+        CHECK(!bad_r2.init_valid());
+        {
+            bool match = true;
+            CodecWorkspace empty_ws{};
+            CHECK(bad_r2.verify_fused(nullptr, nullptr, 64u, empty_ws, match, nullptr) ==
+                  CodecStatus::InvalidArguments);
+            CHECK(!match);
+            (void)bad_r2.workspace_bytes(64u);
+        }
+#endif
+        ScheduleConfig bad_r32_cfg{};
+        bad_r32_cfg.N = 10u;
+        bad_r32_cfg.K = 0u;  // K == 0 -> invalid Regime2BTowerLCH32
+        bad_r32_cfg.M = 10u;
+        bad_r32_cfg.family = CodecFamily::Regime2B_TowerLCH;
+        bad_r32_cfg.symbol_bits = 32u;
+        Regime2BTowerLCH32 bad_r32(bad_r32_cfg, nullptr);
+        CHECK(!bad_r32.init_valid());
+        {
+            bool match = true;
+            CodecWorkspace empty_ws{};
+            CHECK(bad_r32.verify_fused(nullptr, nullptr, 64u, empty_ws, match, nullptr) ==
+                  CodecStatus::InvalidArguments);
+            CHECK(!match);
+            (void)bad_r32.workspace_bytes(64u);
+        }
     }
 }
 

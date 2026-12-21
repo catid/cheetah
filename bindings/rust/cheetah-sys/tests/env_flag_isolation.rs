@@ -146,6 +146,30 @@ fn rejects_disallowed_arm64_and_x86_env_overrides_including_cppflags() {
             &[("CL", "/arch:AVX2")],
             "MSVC CL environment flag",
         ),
+        (
+            &[("CL", "/EHsc")],
+            "MSVC CL /EHsc exception flag disallowed",
+        ),
+        (
+            &[("_CL_", "/EHa")],
+            "MSVC _CL_ /EHa async exception flag disallowed",
+        ),
+        (
+            &[("CL", "/GR")],
+            "MSVC CL /GR RTTI flag disallowed",
+        ),
+        (
+            &[("CL", "/GL")],
+            "MSVC CL /GL LTO flag disallowed",
+        ),
+        (
+            &[("CXXFLAGS", "-fexceptions")],
+            "CXXFLAGS -fexceptions disallowed",
+        ),
+        (
+            &[("CXXFLAGS", "-frtti")],
+            "CXXFLAGS -frtti disallowed",
+        ),
         // clang-cl CL / _CL_ `#` -> `=` normalization and quoting checks:
         (
             &[("CL", "-Xclang#-target-feature -Xclang#+sha3")],
@@ -257,7 +281,7 @@ fn rejects_disallowed_arm64_and_x86_env_overrides_including_cppflags() {
             ],
             "CC_SHELL_ESCAPED_FLAGS safe quoted flags",
         ),
-        (&[("CL", "/W4 /EHsc /GL-")], "MSVC CL safe baseline flags"),
+        (&[("CL", "/W4 /EHs-c- /GR- /GL- /D_HAS_EXCEPTIONS=0")], "MSVC CL safe no-exc/no-rtti/no-lto baseline flags"),
         (
             &[(
                 "RUSTFLAGS",
@@ -727,5 +751,42 @@ fn shlex_2_0_1_exact_tokenization_equivalence_and_rustflags_non_shadowing() {
     assert!(
         guard::find_first_unsafe_env_flag(target, Some(target), |k| m.get(k).cloned()).is_some(),
         "empty CARGO_ENCODED_RUSTFLAGS should not mask disallowed RUSTFLAGS"
+    );
+}
+
+#[test]
+fn msvc_and_clang_cl_flags_enforce_no_exceptions_no_rtti_no_lto() {
+    for (is_msvc_cl, is_clang_cl) in [(true, false), (false, true)] {
+        let defs = guard::common_cxx_group_defines(is_msvc_cl || is_clang_cl);
+        assert!(
+            defs.contains(&("_HAS_EXCEPTIONS", "0")),
+            "MSVC/clang-cl defines must include _HAS_EXCEPTIONS=0: got {defs:?}"
+        );
+        let flags = guard::common_cxx_group_flags(is_msvc_cl, is_clang_cl);
+        assert!(flags.contains(&"/GR-"), "missing /GR- in {flags:?}");
+        assert!(flags.contains(&"/GL-"), "missing /GL- in {flags:?}");
+        assert!(flags.contains(&"/EHs-c-"), "missing /EHs-c- in {flags:?}");
+        for banned in ["/EHsc", "-EHsc", "/EHa", "-EHa", "/EHs", "-EHs", "/GL", "-GL", "/GR", "-GR"] {
+            assert!(
+                !flags.contains(&banned),
+                "MSVC/clang-cl flags must omit {banned}: got {flags:?}"
+            );
+        }
+    }
+
+    let posix_defs = guard::common_cxx_group_defines(false);
+    assert!(posix_defs.is_empty());
+    let posix_flags = guard::common_cxx_group_flags(false, false);
+    assert!(posix_flags.contains(&"-fno-exceptions"));
+    assert!(posix_flags.contains(&"-fno-rtti"));
+    assert!(posix_flags.contains(&"-fno-lto"));
+
+    let build_rs = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("build.rs"))
+        .expect("read build.rs");
+    assert!(!build_rs.contains("/EHsc"), "build.rs must never pass /EHsc");
+    assert!(!build_rs.contains("/EHa"), "build.rs must never pass /EHa");
+    assert!(
+        build_rs.contains("common_cxx_group_defines") && build_rs.contains("common_cxx_group_flags"),
+        "build.rs must configure groups via common_cxx_group_defines + common_cxx_group_flags"
     );
 }

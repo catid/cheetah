@@ -709,7 +709,7 @@ CHEETAH_NOINLINE void gf256_matmul_aliased_packed_avx2(uint8_t* const* dsts,
                                                        bool row0_is_ones,
                                                        bool col0_is_ones,
                                                        bool nt_store = false) noexcept {
-    constexpr uint32_t kPackJb = 12u;
+    constexpr uint32_t kPackJb = 8u;
     constexpr size_t kPackTw = 256u;
     constexpr uint32_t kHoistGroups8 = 2u;
     alignas(64) uint8_t sp[kPackJb][kPackTw];
@@ -949,7 +949,7 @@ CHEETAH_NOINLINE void gf65536_matmul_aliased_packed_avx2(uint8_t* const* dsts,
                                                          size_t chunk_bytes,
                                                          bool row0_is_ones,
                                                          bool col0_is_ones) noexcept {
-    constexpr uint32_t kPackJb = 12u;
+    constexpr uint32_t kPackJb = 8u;
     constexpr size_t kPackTw = 256u;
     constexpr uint32_t kHoistGroups = 2u;  // up to 10 planar / 8 interleaved dst rows hoisted
     alignas(64) uint8_t sp[kPackJb][kPackTw];
@@ -1352,7 +1352,8 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
                                            col0_is_ones);
         return;
     }
-    const size_t c_step = (chunk_bytes > 0) ? chunk_bytes : len;
+    const size_t c_step =
+        (chunk_bytes > 0) ? ((chunk_bytes >= size_t{128u}) ? (chunk_bytes & ~size_t{63u}) : size_t{64u}) : len;
     bool did_nt = false;
 
     PackedTowerCoef col_buf[5u * kSourceBatch];

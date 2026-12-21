@@ -129,6 +129,7 @@ public:
 
     // Diagnostic / oracle-alignment accessors
     bool init_valid() const noexcept override;
+    bool init_oom() const noexcept override { return oom_; }
     PhiLCH32Profile profile() const noexcept;
     PhiLCH32SpilloverMode spillover_mode() const noexcept;
     bool has_spillover() const noexcept;
@@ -158,6 +159,7 @@ public:
 private:
     struct Impl;
     ScheduleConfig cfg_{};
+    bool oom_ = false;
     std::unique_ptr<Impl> impl_;
 };
 

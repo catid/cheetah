@@ -1,5 +1,43 @@
 use std::ffi::{OsStr, OsString};
 
+/// Mandatory preprocessor definitions shared across every Cheetah C++ compilation group.
+/// Enforces `_HAS_EXCEPTIONS=0` on MSVC / `clang-cl` so STL headers never emit C++ throws.
+pub fn common_cxx_group_defines(is_msvc_like: bool) -> &'static [(&'static str, &'static str)] {
+    if is_msvc_like {
+        &[("_HAS_EXCEPTIONS", "0")]
+    } else {
+        &[]
+    }
+}
+
+/// Mandatory baseline C++ compiler flags shared across every Cheetah C++ compilation group.
+/// Enforces C++20 with zero exceptions, zero RTTI, and zero LTO across MSVC, `clang-cl`, GCC, and Clang.
+pub fn common_cxx_group_flags(is_msvc_cl: bool, is_clang_cl: bool) -> &'static [&'static str] {
+    if is_msvc_cl {
+        &["/std:c++20", "/GL-", "/GR-", "/EHs-c-", "/W4", "/wd4324"]
+    } else if is_clang_cl {
+        &[
+            "/std:c++20",
+            "/GL-",
+            "/GR-",
+            "/EHs-c-",
+            "/W4",
+            "/wd4324",
+            "-Wno-unused-command-line-argument",
+        ]
+    } else {
+        &[
+            "-std=c++20",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-fno-lto",
+            "-fvisibility=hidden",
+            "-Wall",
+            "-Wextra",
+        ]
+    }
+}
+
 pub fn cc_env_bool_is_true_os(val: &OsStr) -> bool {
     !val.is_empty() && val != "0" && val != "false" && val != "no"
 }
@@ -380,6 +418,22 @@ fn is_unsafe_single_token_core(raw_tok: &str) -> bool {
         || tok == "-ltcg"
         || tok.starts_with("/ltcg:")
         || tok.starts_with("-ltcg:")
+    {
+        return true;
+    }
+    if tok == "-fexceptions"
+        || tok == "-fcxx-exceptions"
+        || tok == "-frtti"
+        || tok == "/gr"
+        || tok == "-gr"
+    {
+        return true;
+    }
+    if (tok.starts_with("/eh") || tok.starts_with("-eh"))
+        && !matches!(
+            tok.as_str(),
+            "/ehs-c-" | "-ehs-c-" | "/ehc-s-" | "-ehc-s-" | "/ehs-" | "-ehs-" | "/ehc-" | "-ehc-"
+        )
     {
         return true;
     }

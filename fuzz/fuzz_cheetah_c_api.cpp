@@ -563,6 +563,71 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
             alias_idx_rep.error_indices = reinterpret_cast<uint32_t*>(ws.ptr);
             FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), nullptr, &alias_idx_rep,
                                            ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+            FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), nullptr,
+                                            CHEETAH_CORRECT_ALL, &alias_idx_rep, ws.ptr, cor_ws) ==
+                       CHEETAH_INVALID_ARGUMENT);
+        }
+        // R2-P1-24: error_indices & out_report overlapping pointer table, erased mask, and plan handle!
+        alias_idx_rep.error_indices = reinterpret_cast<uint32_t*>(shards_ro.data());
+        FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), no_erased.data(), &alias_idx_rep,
+                                       ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+        alias_idx_rep.error_indices = reinterpret_cast<uint32_t*>(shards_rw.data());
+        FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), no_erased.data(),
+                                        CHEETAH_CORRECT_ALL, &alias_idx_rep, ws.ptr, cor_ws) ==
+                   CHEETAH_INVALID_ARGUMENT);
+        alias_idx_rep.error_indices = reinterpret_cast<uint32_t*>(no_erased.data());
+        FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), no_erased.data(), &alias_idx_rep,
+                                       ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+        FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), no_erased.data(),
+                                        CHEETAH_CORRECT_ALL, &alias_idx_rep, ws.ptr, cor_ws) ==
+                   CHEETAH_INVALID_ARGUMENT);
+        alias_idx_rep.error_indices = reinterpret_cast<uint32_t*>(const_cast<CheetahPlan*>(plan));
+        FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), no_erased.data(), &alias_idx_rep,
+                                       ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+        FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), no_erased.data(),
+                                        CHEETAH_CORRECT_ALL, &alias_idx_rep, ws.ptr, cor_ws) ==
+                   CHEETAH_INVALID_ARGUMENT);
+        FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), no_erased.data(),
+                                       reinterpret_cast<CheetahErrorReport*>(const_cast<CheetahPlan*>(plan)),
+                                       ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+        FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), no_erased.data(),
+                                        CHEETAH_CORRECT_ALL,
+                                        reinterpret_cast<CheetahErrorReport*>(const_cast<CheetahPlan*>(plan)),
+                                        ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+        {
+            // Embed all-zero CheetahErrorReport (error_indices=nullptr, max_locations=0) at slot N-1
+            // where shard N-1 (parity) is erased (ptr == nullptr), so both ro_tbl/rw_tbl and *rep_in_tbl
+            // are 100% well-formed while overlapping by sizeof(void*) bytes!
+            alignas(CheetahErrorReport) std::vector<uint8_t> tbl_arena(
+                N * sizeof(void*) + sizeof(CheetahErrorReport), 0u);
+            std::vector<uint8_t> er_last(N, 0u);
+            er_last[N - 1u] = 1u;
+            auto* ro_tbl = reinterpret_cast<const void**>(tbl_arena.data());
+            for (uint32_t i = 0u; i + 1u < N; ++i) ro_tbl[i] = shards_ro[i];
+            ro_tbl[N - 1u] = nullptr;
+            auto* rep_in_tbl = reinterpret_cast<CheetahErrorReport*>(
+                tbl_arena.data() + (N - 1u) * sizeof(void*));
+            FUZZ_CHECK(cheetah_plan_locate(plan, S, ro_tbl, er_last.data(), rep_in_tbl,
+                                           ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+
+            std::fill(tbl_arena.begin(), tbl_arena.end(), uint8_t{0u});
+            auto* rw_tbl = reinterpret_cast<void**>(tbl_arena.data());
+            for (uint32_t i = 0u; i + 1u < N; ++i) rw_tbl[i] = shards_rw[i];
+            rw_tbl[N - 1u] = nullptr;
+            rep_in_tbl = reinterpret_cast<CheetahErrorReport*>(
+                tbl_arena.data() + (N - 1u) * sizeof(void*));
+            FUZZ_CHECK(cheetah_plan_correct(plan, S, rw_tbl, er_last.data(),
+                                            CHEETAH_CORRECT_DATA_ONLY, rep_in_tbl,
+                                            ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+
+            alignas(CheetahErrorReport) std::vector<uint8_t> er_arena(
+                std::max<size_t>(N, sizeof(CheetahErrorReport)), 0u);
+            auto* rep_in_er = reinterpret_cast<CheetahErrorReport*>(er_arena.data());
+            FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), er_arena.data(), rep_in_er,
+                                           ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+            FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), er_arena.data(),
+                                            CHEETAH_CORRECT_ALL, rep_in_er,
+                                            ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
         }
         if (S >= sizeof(CheetahErrorReport)) {
             auto* rep_in_shard = reinterpret_cast<CheetahErrorReport*>(orig_bufs[0].ptr);
@@ -571,6 +636,19 @@ void fuzz_hostile_plan_ops(FuzzedDataProvider& fdp) noexcept {
             std::memset(rep_in_shard, 0, sizeof(CheetahErrorReport));
             FUZZ_CHECK(cheetah_plan_locate(plan, S, shards_ro.data(), nullptr, rep_in_shard,
                                            ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+            FUZZ_CHECK(cheetah_plan_correct(plan, S, shards_rw.data(), nullptr,
+                                            CHEETAH_CORRECT_ALL, rep_in_shard,
+                                            ws.ptr, cor_ws) == CHEETAH_INVALID_ARGUMENT);
+            // R2-P1-24: Verify neither call mutated the embedded zeroed report OR the rest of shard 0
+            // BEFORE restoring saved_bytes!
+            for (size_t b = 0u; b < sizeof(CheetahErrorReport); ++b) {
+                FUZZ_CHECK(orig_bufs[0].ptr[b] == 0u);
+            }
+            if (S > sizeof(CheetahErrorReport)) {
+                FUZZ_CHECK(std::memcmp(orig_bufs[0].ptr + sizeof(CheetahErrorReport),
+                                       orig_snap[0].data() + sizeof(CheetahErrorReport),
+                                       S - sizeof(CheetahErrorReport)) == 0);
+            }
             std::memcpy(rep_in_shard, &saved_bytes, sizeof(CheetahErrorReport));
         }
 
@@ -778,15 +856,18 @@ void fuzz_valid_lifecycle(FuzzedDataProvider& fdp) noexcept {
             cor_rw[i] = p;
             cor_ro[i] = p;
         }
-        std::vector<uint32_t> bad_slots;
-        bad_slots.reserve(n_err);
-        for (uint32_t i = 0u; i < N && bad_slots.size() < n_err; ++i) {
-            const uint32_t cand = (i * 5u + static_cast<uint32_t>(seed & 0xFFu)) % N;
-            if (std::find(bad_slots.begin(), bad_slots.end(), cand) == bad_slots.end()) {
-                bad_slots.push_back(cand);
-            }
+        // R2-P0-14: Select exactly n_err distinct slots via Fisher-Yates permutation (never stride-5 mod N!).
+        std::vector<uint32_t> perm(N);
+        for (uint32_t i = 0u; i < N; ++i) perm[i] = i;
+        for (uint32_t i = 0u; i < n_err; ++i) {
+            uint64_t f_seed = seed ^ (0xBAD51075ULL + i);
+            const uint64_t r = splitmix64(f_seed);
+            const uint32_t j = i + static_cast<uint32_t>(r % (N - i));
+            std::swap(perm[i], perm[j]);
         }
+        std::vector<uint32_t> bad_slots(perm.begin(), perm.begin() + n_err);
         std::sort(bad_slots.begin(), bad_slots.end());
+        FUZZ_CHECK(bad_slots.size() == n_err);
         for (size_t bi = 0u; bi < bad_slots.size(); ++bi) {
             auto* p = static_cast<uint8_t*>(cor_rw[bad_slots[bi]]);
             for (size_t b = 0u; b < S; ++b) {

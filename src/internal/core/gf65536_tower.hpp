@@ -481,10 +481,10 @@ static_assert(verify_default_tower32_artin_schreier(),
 // Shared immortal lock-free per-alpha GF(2^16) multiplicative log/exp tables (F3/O7).
 struct TowerLogExpTables {
     uint8_t alpha = kDefaultTowerAlpha;
-    std::vector<uint16_t> exp_tbl;  // size 65536 (exp_tbl[65535] == exp_tbl[0] == 1)
-    std::vector<uint16_t> log_tbl;  // size 65536 (log_tbl[0] == 0)
+    std::array<uint16_t, 65536> exp_tbl{};  // size 65536 (exp_tbl[65535] == exp_tbl[0] == 1)
+    std::array<uint16_t, 65536> log_tbl{};  // size 65536 (log_tbl[0] == 0)
 
-    CHEETAH_NOINLINE_NOVEC explicit TowerLogExpTables(uint8_t alpha_in);
+    CHEETAH_NOINLINE_NOVEC explicit TowerLogExpTables(uint8_t alpha_in) noexcept;
 };
 
 const TowerLogExpTables* get_shared_tower_log_exp_tables(uint8_t alpha);

@@ -517,7 +517,6 @@ struct PuPanelStepperState {
     uint32_t u_cnt = 0u;
     uint32_t cached_blk = 0xFFFFFFFFu;
     uint32_t cached_st_val = 1u;
-    uint32_t inv_K = 1u;
 
     CHEETAH_NOINLINE void prepare(const PuGeneratorModel& m,
                  const uint32_t* indices,
@@ -527,11 +526,6 @@ struct PuPanelStepperState {
         cached_blk = 0xFFFFFFFFu;
         cached_st_val = 1u;
         if (m.is_direct) {
-            if (!m.desc.is_raid5 && !m.desc.is_raid6 &&
-                !(m.f.bits == 8u && m.desc.direct_parity_mat_8) &&
-                !(m.f.bits == 16u && m.desc.direct_parity_mat_16)) {
-                inv_K = m.f.inv(m.K);
-            }
             return;
         }
         PuDyadicInterval qd_di{};
@@ -726,25 +720,31 @@ static_assert(sizeof(PuPanelStepperState) <= 8192u,
 
 }  // namespace detail_gen
 
-inline void populate_plan_col_cache(const IErasureCodec* codec,
+template <typename ByteVec>
+inline bool populate_plan_col_cache(const IErasureCodec* codec,
                                     uint32_t K,
                                     uint32_t R,
                                     uint8_t granularity,
-                                    std::vector<uint8_t>& out_cache) {
+                                    ByteVec& out_cache) {
     out_cache.clear();
-    if (!codec || K == 0u || R <= 1u) return;
+    if (!codec || K == 0u || R <= 1u) return true;
 
     const ShardECWireDescriptor desc = detail_pu_leaf::pu_codec_describe(codec);
     if (desc.family == ShardECFamily::Unsupported || desc.is_midrate_full ||
         desc.has_gl8_conj || !desc.use_standard_cantor) {
-        return;
+        return true;
     }
 
     detail_gen::PuGeneratorModel m{};
     m.init(desc);
 
     if (granularity == 1u && m.f.bits == 8u && (static_cast<uint64_t>(K) + R) <= 256u) {
-        out_cache.resize(static_cast<size_t>(K) * R);
+        const size_t need = static_cast<size_t>(K) * R;
+        if constexpr (requires(ByteVec& v) { v.try_resize(need); }) {
+            if (!out_cache.try_resize(need)) return false;
+        } else {
+            out_cache.resize(need);
+        }
         if (m.is_direct) {
             for (uint32_t d = 0u; d < K; ++d) {
                 uint8_t* col = out_cache.data() + static_cast<size_t>(d) * R;
@@ -752,7 +752,7 @@ inline void populate_plan_col_cache(const IErasureCodec* codec,
                     col[r] = static_cast<uint8_t>(m.direct_entry(r, d));
                 }
             }
-            return;
+            return true;
         }
         detail_gen::PuDyadicInterval qd_di{};
         if (desc.has_spillover) {
@@ -802,12 +802,17 @@ inline void populate_plan_col_cache(const IErasureCodec* codec,
                 col[r] = gf256_mul(gf256_mul(tf, rf[r]), inv_diff);
             }
         }
-        return;
+        return true;
     }
 
     if (granularity == 2u && desc.family == ShardECFamily::DirectGF16 &&
         (size_t{2u} * static_cast<size_t>(K) * R) <= size_t{65536u}) {
-        out_cache.resize(size_t{2u} * static_cast<size_t>(K) * R);
+        const size_t need = size_t{2u} * static_cast<size_t>(K) * R;
+        if constexpr (requires(ByteVec& v) { v.try_resize(need); }) {
+            if (!out_cache.try_resize(need)) return false;
+        } else {
+            out_cache.resize(need);
+        }
         for (uint32_t d = 0u; d < K; ++d) {
             uint8_t* col = out_cache.data() + static_cast<size_t>(d) * R * 2u;
             for (uint32_t r = 0u; r < R; ++r) {
@@ -816,6 +821,7 @@ inline void populate_plan_col_cache(const IErasureCodec* codec,
             }
         }
     }
+    return true;
 }
 
 }  // namespace cheetah_core::parity_update
