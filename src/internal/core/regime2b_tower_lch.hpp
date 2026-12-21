@@ -95,6 +95,14 @@ public:
                        CodecWorkspace& workspace,
                        PinnedThreadPool* pool = nullptr) const override;
 
+    CodecStatus encode_prevalidated(const uint8_t* const* data_u8,
+                                    const void* const* data_vp,
+                                    uint8_t* const* par_u8,
+                                    void* const* par_vp,
+                                    size_t shard_bytes,
+                                    CodecWorkspace& workspace,
+                                    PinnedThreadPool* pool = nullptr) const override;
+
     CodecStatus decode(uint8_t* const* shards,
                        const uint8_t* erased_mask,
                        size_t shard_bytes,

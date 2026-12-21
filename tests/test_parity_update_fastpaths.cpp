@@ -7,6 +7,67 @@
 
 #include "cheetah.h"
 
+#include <vector>
+// --- CHEETAH_2.0 test migration helpers ---
+namespace cheetah_test_v2 {
+inline size_t plan_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_ver_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_cor_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_upd_ws_bytes(const CheetahPlan* p, size_t s, uint32_t u) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline CheetahResult plan_create_s(uint32_t k, uint32_t r, size_t s,
+                                   const CheetahOptions* opts, CheetahPlan** out) noexcept {
+    CheetahOptions o = opts ? *opts : cheetah_options_default();
+    o.hint_shard_bytes = (s <= 0xFFFFFFFFu) ? static_cast<uint32_t>(s) : 0u;
+    if (o.engine == CHEETAH_ENGINE_PHILCH16 && (k + r > 65536u)) {
+        o.engine = CHEETAH_ENGINE_PHILCH32;
+    }
+    return ::cheetah_plan_create(k, r, &o, out);
+}
+inline CheetahResult plan_decode_s(const CheetahPlan* p, size_t s,
+                                   const void* const* orig_in, const void* const* rec_in,
+                                   void* const* out_orig, void* const* out_rec,
+                                   uint32_t rflags, void* ws, size_t ws_bytes) noexcept {
+    const uint32_t K = cheetah_plan_original_count(p);
+    const uint32_t R = cheetah_plan_recovery_count(p);
+    std::vector<void*> shards(K + R, nullptr);
+    std::vector<uint8_t> erased(K + R, 0u);
+    for (uint32_t i = 0u; i < K; ++i) {
+        if (orig_in[i] != nullptr) shards[i] = const_cast<void*>(orig_in[i]);
+        else { shards[i] = out_orig ? out_orig[i] : nullptr; erased[i] = 1u; }
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (rec_in && rec_in[r] != nullptr) shards[K + r] = const_cast<void*>(rec_in[r]);
+        else {
+            shards[K + r] = ((rflags & CHEETAH_RECOVER_ALL) != 0u && out_rec) ? out_rec[r] : nullptr;
+            erased[K + r] = 1u;
+        }
+    }
+    return cheetah_plan_recover(p, s, shards.data(), erased.data(), rflags, ws, ws_bytes);
+}
+inline CheetahResult plan_decode_data(const CheetahPlan* p, size_t s,
+                                      const void* const* orig_in, const void* const* rec_in,
+                                      void* const* out_orig, void* ws, size_t ws_bytes) noexcept {
+    return plan_decode_s(p, s, orig_in, rec_in, out_orig, nullptr, CHEETAH_RECOVER_DATA_ONLY, ws, ws_bytes);
+}
+}  // namespace cheetah_test_v2
+
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -217,7 +278,7 @@ static CheetahCpuIsa select_stock_control_isa() {
         opts.cpu_isa = cand;
         opts.num_threads = 1u;
         CheetahPlan* p = nullptr;
-        if (cheetah_plan_create(16u, 4u, 64u, &opts, &p) == CHEETAH_SUCCESS && p != nullptr) {
+        if (cheetah_test_v2::plan_create_s(16u, 4u, 64u, &opts, &p) == CHEETAH_SUCCESS && p != nullptr) {
             cheetah_plan_destroy(p);
             return cand;
         }
@@ -256,11 +317,11 @@ static void run_validation_and_mutation_suite() {
         o_ctrl.num_threads = 1u;
 
         CheetahPlan *p_fast = nullptr, *p_ctrl = nullptr;
-        PU_REQUIRE(cheetah_plan_create(k_in, R, S, &o_fast, &p_fast) == CHEETAH_SUCCESS);
-        PU_REQUIRE(cheetah_plan_create(k_in, R, S, &o_ctrl, &p_ctrl) == CHEETAH_SUCCESS);
+        PU_REQUIRE(cheetah_test_v2::plan_create_s(k_in, R, S, &o_fast, &p_fast) == CHEETAH_SUCCESS);
+        PU_REQUIRE(cheetah_test_v2::plan_create_s(k_in, R, S, &o_ctrl, &p_ctrl) == CHEETAH_SUCCESS);
 
-        const size_t ws_fast = cheetah_plan_update_workspace_bytes(p_fast, S, U);
-        const size_t ws_ctrl = cheetah_plan_update_workspace_bytes(p_ctrl, S, U);
+        const size_t ws_fast = cheetah_test_v2::plan_upd_ws_bytes(p_fast, S, U);
+        const size_t ws_ctrl = cheetah_test_v2::plan_upd_ws_bytes(p_ctrl, S, U);
         PU_REQUIRE(ws_fast == ws_ctrl);
         if (k_in == 8192u && R == 1024u && U == 32u && S == 65536u) {
             PU_REQUIRE(ws_fast == 2187264u);
@@ -310,10 +371,8 @@ static void run_validation_and_mutation_suite() {
         for (uint32_t idx : ids) {
             CheetahParityUpdate& v = u[idx_pos];
             std::memset(&v, 0, sizeof(v));
-            v.struct_size    = sizeof(CheetahParityUpdate);
             v.original_index = idx;
-            v.kind           = CHEETAH_UPDATE_REPLACE;
-            v.old_data       = x.data() + static_cast<size_t>(idx_pos) * S + 1u;
+                        v.old_data       = x.data() + static_cast<size_t>(idx_pos) * S + 1u;
             v.new_data       = z.data() + static_cast<size_t>(idx_pos) * S + 2u;
             z[2u + static_cast<size_t>(idx_pos) * S + (rng() % S)] ^= static_cast<uint8_t>(1u << (rng() % 8u));
             ++idx_pos;
@@ -322,21 +381,17 @@ static void run_validation_and_mutation_suite() {
         if (mutation == 1 && U >= 2u) u[1].original_index = u[0].original_index;     // duplicate ID
         if (mutation == 3) u[0].new_data = u[0].old_data;                             // unchanged ptr
         if (mutation == 4) {                                                          // mixed DELTA
-            u[0].kind = CHEETAH_UPDATE_DELTA;
-            u[0].delta = u[0].old_data;
-            u[0].old_data = u[0].new_data = nullptr;
+            u[0].new_data = u[0].old_data;
+            u[0].old_data = nullptr;
         }
         if (mutation == 5 && R >= 2u) { df[1] = df[0]; dc[1] = dc[0]; }               // aliased parity
         if (mutation == 6) u.back().original_index = k_in;                            // out of range
-        if (mutation == 7) u[0].flags = 1u;                                           // invalid flags
-        if (mutation == 8) u.back().old_data = nullptr;                               // null old_data
+        if (mutation == 8) u.back().new_data = nullptr;                               // null new_data
         if (mutation == 9) {                                                          // reversed parity ptrs
             std::reverse(df.begin(), df.end());
             std::reverse(dc.begin(), dc.end());
         }
-        if (mutation == 11 && U >= 2u) std::swap(u[0].original_index, u[1].original_index); // unsorted IDs
-        if (mutation == 12) u[0].struct_size = sizeof(CheetahParityUpdate) - 4u;      // bad struct_size
-        if (mutation == 13) u[0].reserved = 1u;                                       // non-zero reserved
+        if (mutation == 11 && U >= 2u) std::swap(u[0].original_index, u[1].original_index); // unsorted IDs (valid in CHEETAH_2.0!)
 
         std::vector<CheetahParityUpdate> u_ctrl = u;
         if (mutation == 14) {
@@ -344,9 +399,9 @@ static void run_validation_and_mutation_suite() {
             u_ctrl[0].new_data = dc[0];
         }
         const CheetahResult rf =
-            cheetah_plan_update_parity_batch(p_fast, S, U, u.data(), df.data(), pass_wf, cap_f);
+            cheetah_plan_update_parity(p_fast, S, u.data(), U, df.data(), pass_wf, cap_f);
         const CheetahResult rc =
-            cheetah_plan_update_parity_batch(p_ctrl, S, U, u_ctrl.data(), dc.data(), pass_wc, cap_c);
+            cheetah_plan_update_parity(p_ctrl, S, u_ctrl.data(), U, dc.data(), pass_wc, cap_c);
 
         PU_REQUIRE(rf == rc);
         PU_REQUIRE(yf == yc);
@@ -356,10 +411,11 @@ static void run_validation_and_mutation_suite() {
         for (size_t k = 0u; k < 9u; ++k) PU_REQUIRE(yf[k] == y0[k]);
         for (size_t k = 9u + static_cast<size_t>(R) * S; k < y0.size(); ++k) PU_REQUIRE(yf[k] == y0[k]);
 
+        // Under CHEETAH_2.0 (C-27), mutation 1 (duplicate ID) and mutation 11 (unsorted IDs)
+        // are auto-sorted & wave-coalesced and MUST succeed identically across fast & control!
         const bool expect_err =
-            (mutation == 1 || mutation == 2 || mutation == 5 || mutation == 6 ||
-             mutation == 7 || mutation == 8 || mutation == 10 || mutation == 11 ||
-             mutation == 12 || mutation == 13 || mutation == 14);
+            (mutation == 2 || mutation == 5 || mutation == 6 ||
+             mutation == 8 || mutation == 10 || mutation == 14);
         PU_REQUIRE((rf != CHEETAH_SUCCESS) == expect_err);
         if (rf != CHEETAH_SUCCESS) {
             PU_REQUIRE(yf == y0);  // Strictly untouched parity output on invalid input!
@@ -405,10 +461,10 @@ static void run_exhaustive_41664_masks() {
     o_ctrl.num_threads = 1u;
 
     CheetahPlan *p_fast = nullptr, *p_ctrl = nullptr;
-    PU_REQUIRE(cheetah_plan_create(K, R, S, &o_fast, &p_fast) == CHEETAH_SUCCESS);
-    PU_REQUIRE(cheetah_plan_create(K, R, S, &o_ctrl, &p_ctrl) == CHEETAH_SUCCESS);
+    PU_REQUIRE(cheetah_test_v2::plan_create_s(K, R, S, &o_fast, &p_fast) == CHEETAH_SUCCESS);
+    PU_REQUIRE(cheetah_test_v2::plan_create_s(K, R, S, &o_ctrl, &p_ctrl) == CHEETAH_SUCCESS);
 
-    const size_t ws_len = cheetah_plan_update_workspace_bytes(p_fast, S, U);
+    const size_t ws_len = cheetah_test_v2::plan_upd_ws_bytes(p_fast, S, U);
     PU_REQUIRE(ws_len == 204800u);
     AlignedBuf64 ws_buf(ws_len);
     void* ws = ws_buf.ptr;
@@ -442,10 +498,8 @@ static void run_exhaustive_41664_masks() {
                     if (c != i && c != j && c != k) {
                         CheetahParityUpdate& v = u[ptr];
                         std::memset(&v, 0, sizeof(v));
-                        v.struct_size    = sizeof(CheetahParityUpdate);
                         v.original_index = origin + c;
-                        v.kind           = CHEETAH_UPDATE_REPLACE;
-                        v.old_data       = x.data() + static_cast<size_t>(ptr) * S + 3u;
+                                                v.old_data       = x.data() + static_cast<size_t>(ptr) * S + 3u;
                         v.new_data       = z.data() + static_cast<size_t>(ptr) * S + 1u;
                         ++ptr;
                     }
@@ -455,8 +509,8 @@ static void run_exhaustive_41664_masks() {
                     da[r] = a.data() + offset;
                     db[r] = b.data() + offset;
                 }
-                PU_REQUIRE(cheetah_plan_update_parity_batch(p_ctrl, S, U, u, da, ws, ws_len) == CHEETAH_SUCCESS);
-                PU_REQUIRE(cheetah_plan_update_parity_batch(p_fast, S, U, u, db, ws, ws_len) == CHEETAH_SUCCESS);
+                PU_REQUIRE(cheetah_plan_update_parity(p_ctrl, S, u, U, da, ws, ws_len) == CHEETAH_SUCCESS);
+                PU_REQUIRE(cheetah_plan_update_parity(p_fast, S, u, U, db, ws, ws_len) == CHEETAH_SUCCESS);
                 PU_REQUIRE(a == b);
                 ++n;
             }
@@ -498,8 +552,8 @@ static void verify_full_stripe_seed(uint32_t U, uint32_t R, uint32_t S, uint64_t
     o_ctrl.num_threads = 1u;
 
     CheetahPlan *p_fast = nullptr, *p_ctrl = nullptr;
-    PU_REQUIRE(cheetah_plan_create(K, R, S, &o_fast, &p_fast) == CHEETAH_SUCCESS);
-    PU_REQUIRE(cheetah_plan_create(K, R, S, &o_ctrl, &p_ctrl) == CHEETAH_SUCCESS);
+    PU_REQUIRE(cheetah_test_v2::plan_create_s(K, R, S, &o_fast, &p_fast) == CHEETAH_SUCCESS);
+    PU_REQUIRE(cheetah_test_v2::plan_create_s(K, R, S, &o_ctrl, &p_ctrl) == CHEETAH_SUCCESS);
 
     {
         std::vector<const void*> d_ptrs(K);
@@ -507,7 +561,7 @@ static void verify_full_stripe_seed(uint32_t U, uint32_t R, uint32_t S, uint64_t
         std::vector<uint8_t> enc_par(static_cast<size_t>(R) * S);
         std::vector<void*> r_ptrs(R);
         for (uint32_t r = 0u; r < R; ++r) r_ptrs[r] = enc_par.data() + static_cast<size_t>(r) * S;
-        const size_t ews = cheetah_plan_workspace_bytes(p_fast, S);
+        const size_t ews = cheetah_test_v2::plan_ws_bytes(p_fast, S);
         AlignedBuf64 ew_buf(ews);
         PU_REQUIRE(cheetah_plan_encode(p_fast, S, d_ptrs.data(), r_ptrs.data(), ew_buf.ptr, ews) == CHEETAH_SUCCESS);
         PU_REQUIRE(enc_par == old_par);
@@ -541,18 +595,16 @@ static void verify_full_stripe_seed(uint32_t U, uint32_t R, uint32_t S, uint64_t
     for (uint32_t id : ids) {
         CheetahParityUpdate& v = u[j];
         std::memset(&v, 0, sizeof(v));
-        v.struct_size    = sizeof(CheetahParityUpdate);
-        v.kind           = CHEETAH_UPDATE_REPLACE;
-        v.original_index = id;
+                v.original_index = id;
         v.old_data       = data.data() + static_cast<size_t>(id) * S;
         v.new_data       = repl.data() + static_cast<size_t>(j) * S;
         ++j;
     }
 
-    const size_t uws = cheetah_plan_update_workspace_bytes(p_fast, S, U);
+    const size_t uws = cheetah_test_v2::plan_upd_ws_bytes(p_fast, S, U);
     AlignedBuf64 uw_buf(uws);
-    PU_REQUIRE(cheetah_plan_update_parity_batch(p_ctrl, S, U, u.data(), dc.data(), uw_buf.ptr, uws) == CHEETAH_SUCCESS);
-    PU_REQUIRE(cheetah_plan_update_parity_batch(p_fast, S, U, u.data(), df.data(), uw_buf.ptr, uws) == CHEETAH_SUCCESS);
+    PU_REQUIRE(cheetah_plan_update_parity(p_ctrl, S, u.data(), U, dc.data(), uw_buf.ptr, uws) == CHEETAH_SUCCESS);
+    PU_REQUIRE(cheetah_plan_update_parity(p_fast, S, u.data(), U, df.data(), uw_buf.ptr, uws) == CHEETAH_SUCCESS);
 
     for (const auto& v : u) {
         std::memcpy(data.data() + static_cast<size_t>(v.original_index) * S, v.new_data, S);
@@ -584,7 +636,7 @@ static void run_all_available_isa_parity() {
         o_test.cpu_isa = cand;
         o_test.num_threads = 1u;
         CheetahPlan* p_test = nullptr;
-        if (cheetah_plan_create(8192u, 64u, 1408u, &o_test, &p_test) != CHEETAH_SUCCESS || p_test == nullptr) {
+        if (cheetah_test_v2::plan_create_s(8192u, 64u, 1408u, &o_test, &p_test) != CHEETAH_SUCCESS || p_test == nullptr) {
             continue;
         }
         ++tested_isas;
@@ -592,9 +644,9 @@ static void run_all_available_isa_parity() {
         o_ref.cpu_isa = CHEETAH_ISA_SCALAR;
         o_ref.num_threads = 1u;
         CheetahPlan* p_ref = nullptr;
-        PU_REQUIRE(cheetah_plan_create(8192u, 64u, 1408u, &o_ref, &p_ref) == CHEETAH_SUCCESS);
+        PU_REQUIRE(cheetah_test_v2::plan_create_s(8192u, 64u, 1408u, &o_ref, &p_ref) == CHEETAH_SUCCESS);
 
-        const size_t ws_b = cheetah_plan_update_workspace_bytes(p_test, 1408u, 61u);
+        const size_t ws_b = cheetah_test_v2::plan_upd_ws_bytes(p_test, 1408u, 61u);
         std::vector<uint8_t> bf, br;
         uint8_t *rf_raw = nullptr, *rr_raw = nullptr;
         uint8_t* wf = alloc_canary_ws(ws_b, bf, rf_raw);
@@ -610,15 +662,13 @@ static void run_all_available_isa_parity() {
         std::vector<CheetahParityUpdate> u(61u);
         for (uint32_t i = 0u; i < 61u; ++i) {
             std::memset(&u[i], 0, sizeof(CheetahParityUpdate));
-            u[i].struct_size = sizeof(CheetahParityUpdate);
             u[i].original_index = 128u + i;
-            u[i].kind = CHEETAH_UPDATE_REPLACE;
-            u[i].old_data = old_b.data() + static_cast<size_t>(i) * 1408u;
+                        u[i].old_data = old_b.data() + static_cast<size_t>(i) * 1408u;
             u[i].new_data = new_b.data() + static_cast<size_t>(i) * 1408u;
             new_b[static_cast<size_t>(i) * 1408u + (i * 17u) % 1408u] ^= static_cast<uint8_t>(i + 1u);
         }
-        PU_REQUIRE(cheetah_plan_update_parity_batch(p_test, 1408u, 61u, u.data(), dt.data(), wf, ws_b) == CHEETAH_SUCCESS);
-        PU_REQUIRE(cheetah_plan_update_parity_batch(p_ref,  1408u, 61u, u.data(), dr.data(), wr, ws_b) == CHEETAH_SUCCESS);
+        PU_REQUIRE(cheetah_plan_update_parity(p_test, 1408u, u.data(), 61u, dt.data(), wf, ws_b) == CHEETAH_SUCCESS);
+        PU_REQUIRE(cheetah_plan_update_parity(p_ref, 1408u, u.data(), 61u, dr.data(), wr, ws_b) == CHEETAH_SUCCESS);
         PU_REQUIRE(yt == yr);
         check_canary_ws(rf_raw, ws_b);
         check_canary_ws(rr_raw, ws_b);
@@ -629,8 +679,112 @@ static void run_all_available_isa_parity() {
     std::printf("[PASS] Multi-ISA parity-update equivalence verified across %u runtime-supported ISAs!\n", tested_isas);
 }
 
+static void verify_fresh_encode_oracle(uint32_t K,
+                                       uint32_t R,
+                                       uint32_t S,
+                                       const std::vector<uint32_t>& upd_indices,
+                                       bool use_delta,
+                                       uint32_t n_threads,
+                                       uint64_t seed) {
+    CheetahOptions opts = cheetah_options_default();
+    opts.cpu_isa = CHEETAH_ISA_AUTO;
+    opts.num_threads = n_threads;
+    CheetahPlan* plan = nullptr;
+    PU_REQUIRE(cheetah_test_v2::plan_create_s(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+    PU_REQUIRE((S % cheetah_plan_granularity(plan)) == 0u);
+
+    std::mt19937_64 rng(seed);
+    std::vector<uint8_t> data_old(static_cast<size_t>(K) * S);
+    for (size_t i = 0u; i < data_old.size(); ++i) {
+        data_old[i] = static_cast<uint8_t>(rng());
+    }
+    std::vector<uint8_t> data_new = data_old;
+
+    const uint32_t U = static_cast<uint32_t>(upd_indices.size());
+    std::vector<uint8_t> deltas(static_cast<size_t>(U) * S);
+    std::vector<CheetahParityUpdate> upds(U);
+    for (uint32_t u = 0u; u < U; ++u) {
+        const uint32_t idx = upd_indices[u];
+        uint8_t* new_s = data_new.data() + static_cast<size_t>(idx) * S;
+        const uint8_t* old_s = data_old.data() + static_cast<size_t>(idx) * S;
+        uint8_t* del_s = deltas.data() + static_cast<size_t>(u) * S;
+        for (uint32_t b = 0u; b < S; ++b) {
+            const uint8_t dval = static_cast<uint8_t>((rng() & 0xFEu) | 1u);
+            del_s[b] = dval;
+            new_s[b] = static_cast<uint8_t>(old_s[b] ^ dval);
+        }
+        std::memset(&upds[u], 0, sizeof(upds[u]));
+        upds[u].original_index = idx;
+        if (use_delta && ((u & 1u) == 0u)) {
+                        upds[u].old_data = nullptr; upds[u].new_data = del_s;
+        } else {
+                        upds[u].old_data = old_s;
+            upds[u].new_data = new_s;
+        }
+    }
+
+    std::vector<const void*> old_ptrs(K), new_ptrs(K);
+    for (uint32_t i = 0u; i < K; ++i) {
+        old_ptrs[i] = data_old.data() + static_cast<size_t>(i) * S;
+        new_ptrs[i] = data_new.data() + static_cast<size_t>(i) * S;
+    }
+    std::vector<uint8_t> par_inc(static_cast<size_t>(R) * S);
+    std::vector<uint8_t> par_exp(static_cast<size_t>(R) * S);
+    std::vector<void*> inc_ptrs(R), exp_ptrs(R);
+    for (uint32_t r = 0u; r < R; ++r) {
+        inc_ptrs[r] = par_inc.data() + static_cast<size_t>(r) * S;
+        exp_ptrs[r] = par_exp.data() + static_cast<size_t>(r) * S;
+    }
+
+    const size_t ews = cheetah_test_v2::plan_ws_bytes(plan, S);
+    AlignedBuf64 ews_buf(ews);
+    PU_REQUIRE(cheetah_plan_encode(plan, S, old_ptrs.data(), inc_ptrs.data(), ews_buf.ptr, ews) == CHEETAH_SUCCESS);
+    PU_REQUIRE(cheetah_plan_encode(plan, S, new_ptrs.data(), exp_ptrs.data(), ews_buf.ptr, ews) == CHEETAH_SUCCESS);
+
+    const size_t uws = cheetah_test_v2::plan_upd_ws_bytes(plan, S, U);
+    std::vector<uint8_t> uws_backing;
+    uint8_t* uws_raw = nullptr;
+    uint8_t* uws_ptr = alloc_canary_ws(uws, uws_backing, uws_raw);
+
+    PU_REQUIRE(cheetah_plan_update_parity(plan, S, upds.data(), U, inc_ptrs.data(), uws_ptr, uws) == CHEETAH_SUCCESS);
+    if (uws > 0u) {
+        check_canary_ws(uws_raw, uws);
+    }
+    PU_REQUIRE(par_inc == par_exp);
+    cheetah_plan_destroy(plan);
+}
+
+static void run_c1_minilch_and_c2_generalized_cantor_oracles() {
+    // C-1 P0 regression: LowRate MiniLCH spillover across GF(2^16) (65 + 65,409) & GF(2^32) (65 + 4,194,177)!
+    verify_fresh_encode_oracle(65u, 65409u, 66u, {0u}, true, 1u, 0xC1001601ULL);
+    verify_fresh_encode_oracle(65u, 65409u, 130u, {0u, 1u, 31u, 63u, 64u}, true, 4u, 0xC1001602ULL);
+    verify_fresh_encode_oracle(65u, 4194177u, 4u, {0u, 17u, 64u}, true, 8u, 0xC1003201ULL);
+
+    // C-2 / C-9 / C-17: Generalized & MT-parallel Cantor Compact-64 & Rational-32 fresh-encode checks!
+    // 1. Multi-coset Compact-64 (K=4096, R=64, 2 cosets x 10 updates, mixed DELTA/REPLACE, odd S=1410 B, 8T)
+    {
+        std::vector<uint32_t> idxs;
+        for (uint32_t j = 0u; j < 10u; ++j) idxs.push_back(128u + j * 3u);
+        for (uint32_t j = 0u; j < 10u; ++j) idxs.push_back(1024u + j * 5u);
+        verify_fresh_encode_oracle(4096u, 64u, 1410u, idxs, true, 8u, 0xC2006401ULL);
+    }
+    // 2. Generalized Rational-32 across R in {256, 512, 1024, 2048}, multi-chunk U=45, mixed DELTA, tail S=4102 B, 8T
+    {
+        std::vector<uint32_t> idxs17;
+        for (uint32_t j = 0u; j < 17u; ++j) idxs17.push_back(j * 193u);
+        verify_fresh_encode_oracle(4096u, 256u, 4102u, idxs17, true, 8u, 0xC2025601ULL);
+
+        std::vector<uint32_t> idxs45;
+        for (uint32_t j = 0u; j < 45u; ++j) idxs45.push_back(j * 173u);
+        verify_fresh_encode_oracle(8192u, 512u, 8194u, idxs45, true, 8u, 0xC2051201ULL);
+        std::vector<uint32_t> idxs2k;
+        for (uint32_t j = 0u; j < 17u; ++j) idxs2k.push_back(j * 97u);
+        verify_fresh_encode_oracle(2048u, 2048u, 4096u, idxs2k, true, 8u, 0xC2204801ULL);
+    }
+    std::printf("[PASS] C-1 LowRate MiniLCH (GF16 65+65409 & GF32 65+4194177) + C-2/C-9/C-17 generalized MT Cantor oracles exact!\n");
+}
+
 int main() {
-    PU_REQUIRE(cheetah_init() == CHEETAH_SUCCESS);
     run_validation_and_mutation_suite();
     run_all_available_isa_parity();
     run_exhaustive_41664_masks();
@@ -643,5 +797,6 @@ int main() {
         verify_full_stripe_seed(32u, 1024u, 65536u, seed);
     }
     std::printf("[PASS] 6/6 independent full-stripe Cantor + 144 direct Lagrange symbol checks (201,596,928 parity bytes exact)!\n");
+    run_c1_minilch_and_c2_generalized_cantor_oracles();
     return 0;
 }

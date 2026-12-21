@@ -4,14 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Low-level C11 FFI bindings for Cheetah-RS (38-symbol CHEETAH_1.0 + CHEETAH_1.1 ABI)"
+description = "Low-level C11 FFI bindings for Cheetah-RS (27-symbol CHEETAH_2.0 ABI)"
 links = "cheetah"
 build = "build.rs"
 
 [features]
 default = []
 # Link against an externally built libcheetah (via CHEETAH_LIB_DIR or system paths)
-# instead of compiling the 28 C++20 translation units via cc.
+# instead of compiling the C++20 translation units via cc.
 system-cheetah = []
 
 [build-dependencies]

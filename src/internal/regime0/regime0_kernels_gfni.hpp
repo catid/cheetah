@@ -215,5 +215,15 @@ void gf256_mac_rmw_2src_8out(uint8_t* const dsts[8],
                              bool row0_is_ones,
                              size_t len) noexcept;
 
+void gf256_mac_rmw_4src_8out(uint8_t* const dsts[8],
+                             uint32_t num_dst,
+                             const uint8_t* const a[4],
+                             const uint8_t* const b[4],
+                             uint32_t num_src,
+                             const uint8_t* row_major_coeffs,
+                             uint32_t coeff_stride,
+                             bool row0_is_ones,
+                             size_t len) noexcept;
+
 }  // namespace cheetah_core::r0_avx512_gfni
 #endif

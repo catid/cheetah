@@ -25,11 +25,14 @@ struct PuUpdatePairPtrs {
 };
 
 struct PuRational32Plan {
-    uint16_t w_col_major[32 * 32]; // [j * 32 + i] for j in 0..31, i in 0..31
-    uint16_t sc[1024];             // [r] for r in 0..1023
+    uint16_t w_col_major[32 * 32]; // [j * 32 + i] for j in 0..num_active-1, i in 0..31
+    uint16_t sc[1024];             // [r] for r in 0..num_rows-1
     uint16_t hi[4][5];             // [g][lev] for g in 0..3, lev in 0..4
     uint8_t  tw_idx[1024];         // [b + j + h] low-byte twiddle in GF(256)
     uint8_t  levels[4];            // [g] active tower-shift levels (0..5)
+    uint16_t num_rows;             // active parity rows in window (64..1024, multiple of 32)
+    uint8_t  num_active;           // active updates in chunk (1..32)
+    uint8_t  pad0;
 };
 
 struct PuCompact64Plan {
@@ -380,12 +383,16 @@ struct ShardECKernelTable {
     // fast paths reusing caller workspace (0 stack temporaries, 0 hot-path allocations):
     //   1) pu_rational32_gf16: U=32 scattered updates -> R=1024 parities (S % 64 == 0)
     //   2) pu_compact64_gf16:  U<=64 updates inside one aligned 64-point coset -> R=64 parities (S % 64 == 0)
+    // slice_bytes == 0u: expand `plan` once into `ws_shared` (1T pre-dispatch).
+    // slice_bytes > 0u:  read `ws_shared` (const) and process `[slice_off, slice_off + slice_bytes)`
+    //                    using per-thread mutable `ws_worker`.
     void (*pu_rational32_gf16)(const PuRational32Plan* __restrict plan,
                                const PuUpdatePairPtrs* __restrict pairs,
                                void* const* __restrict recovery_data,
                                size_t slice_off,
                                size_t slice_bytes,
-                               void* __restrict ws_scratch) noexcept = nullptr;
+                               void* __restrict ws_shared,
+                               void* __restrict ws_worker) noexcept = nullptr;
 
     void (*pu_compact64_gf16)(const PuCompact64Plan* __restrict plan,
                               const PuUpdatePairPtrs* __restrict pairs,
@@ -393,7 +400,8 @@ struct ShardECKernelTable {
                               void* const* __restrict recovery_data,
                               size_t slice_off,
                               size_t slice_bytes,
-                              void* __restrict ws_scratch) noexcept = nullptr;
+                              void* __restrict ws_shared,
+                              void* __restrict ws_worker) noexcept = nullptr;
 };
 
 // Per-ISA kernel table getters (implemented in isolated leaf TUs).

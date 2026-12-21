@@ -1,14 +1,18 @@
-# Cheetah-RS Rust Bindings (`cheetah-sys` & `cheetah-ec`)
+# `cheetah-ec` & `cheetah-sys` — Safe Rust Bindings for Cheetah-RS (`CHEETAH_2.0`)
 
-Self-contained Rust workspace wrapping Cheetah:
+Safe, zero-copy Rust bindings (`v3.0.0`, `27`-symbol `CHEETAH_2.0` ABI) for Cheetah-RS MDS Reed-Solomon erasure coding, shard-level error correction (`Shard-EC`), and incremental `O(R * S)` parity updates.
 
-- **`cheetah-sys`**: Zero-CMake `cc` build compiling all C++20 translation units across strictly ISA-isolated groups (`-O3`, `-fno-lto`). Enable `--features system-cheetah` to link an externally built `libcheetah` instead.
-- **`cheetah-ec`**: Safe, zero-copy Rust API (`Plan`, `Scratch`, `AlignedBuf`, `ParityUpdate`) with arbitrary 1-byte shard alignment, odd shard sizes (`S % plan.granularity() == 0`), `Shard-EC` error correction, incremental `O(R * S)` parity updates, and drop-in `cheetah_ec::compat::ShredCoder`.
+## Highlights
 
-## Build, Test & Run Demo
+- **Immutable, Lock-Free `Plan` (`Send + Sync`)** with optional shared [`ThreadPool`] (`Arc<ThreadPool>`) across many plans and concurrent callers.
+- **Arbitrary 1-byte aligned slices** and arbitrary `shard_bytes > 0` divisible by `plan.granularity()` (`1` for `GF(2^8)`, `2` for `GF(2^16)`, `4` for `GF(2^32)`).
+- **Zero hot-path heap allocations** via reusable [`Scratch`], including borrowed `&[u32]` `Plan::locate` / `Plan::correct` reports and `Plan::locate_into`.
+- **Unified `(shards, erased: &[bool])` surface** across `recover`, `locate`, `locate_into`, and `correct`, plus `Plan::verify -> Result<bool, Error>` and auto-sorting / duplicate-coalescing `Plan::update_parity`.
+
+## Testing
 
 ```bash
 cd bindings/rust
-cargo test --workspace --release
-cargo run --release --example codec
+cargo test
+cargo run --example codec
 ```

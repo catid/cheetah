@@ -54,7 +54,7 @@ inline uint32_t sec_isa_tier_from_r2b32_name(const char* name) noexcept {
     if (std::strcmp(name, "AVX2_GFNI") == 0) return 4u;
     if (std::strcmp(name, "AVX2") == 0) return 3u;
     if (std::strcmp(name, "SSSE3") == 0) return 2u;
-    if (std::strcmp(name, "NEON") == 0) return 5u;
+    if (std::strcmp(name, "NEON") == 0 || std::strcmp(name, "NEON_SHA3") == 0 || std::strcmp(name, "SVE2") == 0) return 5u;
     return 1u;
 }
 
@@ -488,6 +488,7 @@ struct Regime2BTowerLCH32::Impl {
     uint32_t eff_cap = 4194304u;
     uint32_t sec_isa_tier = 1u;
     bool use_nt_stores = false;
+    uint8_t nt_policy = 0u;
 
     PhiLCH32Profile profile = PhiLCH32Profile::HighRate;
     PhiLCH32SpilloverMode spillover_mode = PhiLCH32SpilloverMode::None;
@@ -3256,6 +3257,7 @@ struct Regime2BTowerLCH32::Impl {
     // ------------------------------------------------------------------------
 
     inline bool can_use_nt_stores() const noexcept {
+        if (nt_policy == 1u) return false;
         return kt != nullptr &&
                kt->has_nt_stores &&
                kt->store_mem_nt != nullptr &&
@@ -5449,7 +5451,8 @@ struct Regime2BTowerLCH32::Impl {
             hw_l3_bytes_per_ccd = uint64_t{32u} * 1024u * 1024u;
         }
         cfg_chunk_bytes = (sc.chunk_bytes >= 128u) ? (sc.chunk_bytes & ~uint32_t(127u)) : 128u;
-        use_nt_stores = false;
+        nt_policy = sc.nt_policy;
+        use_nt_stores = (sc.nt_policy == 2u);
 
         // Canonical 24-vector 2-level Frobenius-aligned Cantor basis
         for (uint32_t j = 0u; j < 8u; ++j) {
@@ -12731,43 +12734,18 @@ struct Regime2BTowerLCH32::Impl {
             if (e <= 1u) return;
             e_sub = e - 1u;
             sub_dsts = dsts + 1;
-        } else if (len >= size_t{2048u} && cnt >= 8u) {
-            // SubfieldBarycentric has no row-0 XOR pass to stream cold DRAM shards into private L2.
-            // Demand-reading 1 qword per 64B line across 4 shards at a time activates the hardware
-            // L2 streamer + DRAM row-buffer bursts (~192 KiB into 1 MiB L2) so the 256B-striped
-            // precomp kernel avoids 48-way cold DRAM/STLB thrash (especially under 8T/64T MT!).
-            const size_t warm_len = std::min<size_t>(len, size_t{8192u});
-            uint64_t sink = 0u;
-            for (uint32_t j = 0u; j < cnt; j += 4u) {
-                const uint32_t jb = std::min<uint32_t>(4u, cnt - j);
-                if (jb == 4u) {
-                    const uint8_t* p0 = srcs[j + 0u];
-                    const uint8_t* p1 = srcs[j + 1u];
-                    const uint8_t* p2 = srcs[j + 2u];
-                    const uint8_t* p3 = srcs[j + 3u];
-                    for (size_t po = 0u; po < warm_len; po += size_t{64u}) {
-                        uint64_t v0, v1, v2, v3;
-                        std::memcpy(&v0, p0 + po, sizeof(v0));
-                        std::memcpy(&v1, p1 + po, sizeof(v1));
-                        std::memcpy(&v2, p2 + po, sizeof(v2));
-                        std::memcpy(&v3, p3 + po, sizeof(v3));
-                        sink ^= (v0 ^ v1) ^ (v2 ^ v3);
-                    }
-                } else {
-                    for (size_t po = 0u; po < warm_len; po += size_t{64u}) {
-                        for (uint32_t k = 0u; k < jb; ++k) {
-                            uint64_t vk;
-                            std::memcpy(&vk, srcs[j + k] + po, sizeof(vk));
-                            sink ^= vk;
-                        }
-                    }
+        } else if (len >= size_t{512u} && cnt >= 4u) {
+            // Non-blocking software L2 prefetches on the initial 512 B window of each source
+            // shard (zero ROB-stalling scalar load dependency chain; rolling lookahead continues
+            // inside sub16_eval_strip256).
+#if defined(__GNUC__) || defined(__clang__)
+            const size_t pf_init = std::min<size_t>(len, size_t{512u});
+            for (uint32_t j = 0u; j < cnt; ++j) {
+                const uint8_t* pj = srcs[j];
+                for (size_t po = 0u; po < pf_init; po += size_t{128u}) {
+                    __builtin_prefetch(pj + po, 0, 2);
                 }
             }
-#if defined(__GNUC__) || defined(__clang__)
-            __asm__ volatile("" : : "r"(sink));
-#else
-            volatile uint64_t keep = sink;
-            (void)keep;
 #endif
         }
         const size_t sub_strip = (e_sub > 8u && len > size_t{8192u}) ? size_t{8192u} : len;

@@ -2440,8 +2440,9 @@ def generate_markdown_tables(
         if small_n_dec_ratios:
             max_r, max_lbl = max(small_n_dec_ratios, key=lambda x: x[0])
             dec_clause = f", and on cold-DRAM multi-core shuffled max-data decode reach `{max_r:.2f}×` on {max_lbl}"
+        ex_suffix = " Representative single-backend examples:" if small_n_wins else ""
         lines.append(
-            f"{sec_idx}. **Small-codeword `GF(2^8)` regime (`N <= 256`):** Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) outperform Cheetah on encode by {sn_rng} on select small-`N` sizes (especially 1T encode and cold-DRAM small-stripe storage){dec_clause}. Representative single-backend examples:"
+            f"{sec_idx}. **Small-codeword `GF(2^8)` regime (`N <= 256`):** Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) outperform Cheetah on encode by {sn_rng} on select small-`N` sizes (especially 1T encode and cold-DRAM small-stripe storage){dec_clause}.{ex_suffix}"
         )
         for item in small_n_wins[:6]:
             lines.append(f"   - {item}")

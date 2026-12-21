@@ -286,12 +286,39 @@ static CHEETAH_FORCE_INLINE void fwht_r64_fused_mod65535(__m512i& v0, __m512i& v
 
 static inline void fwht_stages_from_64(uint16_t* data, uint32_t n, uint32_t start_dist,
                                        __m512i all_ones, __m512i one) noexcept {
-    for (uint32_t dist = start_dist; dist < n; dist <<= 1) {
-        const uint32_t step = dist << 1;
-        for (uint32_t base = 0; base < n; base += step) {
+    uint32_t dist = start_dist;
+    for (; (dist << 2u) <= n; dist <<= 2u) {
+        const uint32_t d1 = dist;
+        const uint32_t d2 = dist << 1u;
+        const uint32_t d3 = d1 + d2;
+        const uint32_t step = dist << 2u;
+        for (uint32_t base = 0u; base < n; base += step) {
+            uint16_t* p0 = data + base;
+            uint16_t* p1 = p0 + d1;
+            uint16_t* p2 = p0 + d2;
+            uint16_t* p3 = p0 + d3;
+            for (uint32_t j = 0u; j < d1; j += 32u) {
+                __m512i a = loadu512(p0 + j);
+                __m512i b = loadu512(p1 + j);
+                __m512i c = loadu512(p2 + j);
+                __m512i d = loadu512(p3 + j);
+                fwht_bfly_mod65535_512(a, b, all_ones, one);
+                fwht_bfly_mod65535_512(c, d, all_ones, one);
+                fwht_bfly_mod65535_512(a, c, all_ones, one);
+                fwht_bfly_mod65535_512(b, d, all_ones, one);
+                storeu512(p0 + j, a);
+                storeu512(p1 + j, b);
+                storeu512(p2 + j, c);
+                storeu512(p3 + j, d);
+            }
+        }
+    }
+    for (; dist < n; dist <<= 1u) {
+        const uint32_t step = dist << 1u;
+        for (uint32_t base = 0u; base < n; base += step) {
             uint16_t* pa = data + base;
             uint16_t* pb = pa + dist;
-            for (uint32_t j = 0; j < dist; j += 64u) {
+            for (uint32_t j = 0u; j < dist; j += 64u) {
                 __m512i a0 = loadu512(pa + j);
                 __m512i b0 = loadu512(pb + j);
                 __m512i a1 = loadu512(pa + j + 32u);
@@ -6379,6 +6406,94 @@ static CHEETAH_NOINLINE void bary_accum_4_512_impl(uint8_t* __restrict d0p,
     }
 }
 
+
+template <bool UseNt>
+static CHEETAH_NOINLINE void bary_accum_8_512_impl(uint8_t* const* __restrict dsts_in,
+                                                   const uint8_t* const* __restrict srcs,
+                                                   const TowerTwiddle* const* __restrict tw8_in,
+                                                   uint32_t count,
+                                                   size_t off,
+                                                   size_t len,
+                                                   bool first_batch) noexcept {
+    uint8_t* dst_arr[8] = {
+        dsts_in[0] + off, dsts_in[1] + off, dsts_in[2] + off, dsts_in[3] + off,
+        dsts_in[4] + off, dsts_in[5] + off, dsts_in[6] + off, dsts_in[7] + off
+    };
+    const TowerTwiddle* tw_arr[8] = {
+        tw8_in[0], tw8_in[1], tw8_in[2], tw8_in[3],
+        tw8_in[4], tw8_in[5], tw8_in[6], tw8_in[7]
+    };
+    size_t pos = 0u;
+    for (; pos + 128u <= len; pos += 128u) {
+        uint8_t* const* dstp = dst_arr;
+        CHEETAH_ASM_KEEP("+r"(dstp));
+        PlanarVec64 a0, a1, a2, a3, a4, a5, a6, a7;
+        if (first_batch) {
+            const __m512i z = _mm512_setzero_si512();
+            a0 = {z, z}; a1 = {z, z}; a2 = {z, z}; a3 = {z, z};
+            a4 = {z, z}; a5 = {z, z}; a6 = {z, z}; a7 = {z, z};
+        } else {
+            a0 = load_planar_128B(dstp[0] + pos); a1 = load_planar_128B(dstp[1] + pos);
+            a2 = load_planar_128B(dstp[2] + pos); a3 = load_planar_128B(dstp[3] + pos);
+            a4 = load_planar_128B(dstp[4] + pos); a5 = load_planar_128B(dstp[5] + pos);
+            a6 = load_planar_128B(dstp[6] + pos); a7 = load_planar_128B(dstp[7] + pos);
+        }
+        const size_t cur = off + pos;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+        for (uint32_t j = 0u; j < count; ++j) {
+            const TowerTwiddle* const* twp = tw_arr;
+            const uint8_t* const* sp = srcs;
+            CHEETAH_ASM_KEEP("+r"(twp), "+r"(sp));
+            const PlanarVec64 x = load_planar_128B(sp[j] + cur);
+            const __m512i sx = _mm512_xor_si512(x.lo, x.hi);
+            __m512i p0 = _mm512_undefined_epi32();
+            __m512i p1 = _mm512_undefined_epi32();
+            __m512i p2 = _mm512_undefined_epi32();
+            auto mac_one = [&](PlanarVec64& acc, uint32_t idx) noexcept {
+                CHEETAH_ASM_KEEP("+v"(p0), "+v"(p1), "+v"(p2), "+r"(twp));
+                const TowerTwiddle tw = twp[idx][j];
+                p0 = gf256_mul_m512(x.lo, bcast_u8_512(tw.k0));
+                p1 = gf256_mul_m512(x.hi, bcast_u8_512(tw.k1));
+                p2 = gf256_mul_m512(sx,   bcast_u8_512(tw.k2));
+                acc.lo = xor3_512(acc.lo, p0, p1);
+                acc.hi = xor3_512(acc.hi, p0, p2);
+            };
+            mac_one(a0, 0u);
+            mac_one(a1, 1u);
+            mac_one(a2, 2u);
+            mac_one(a3, 3u);
+            mac_one(a4, 4u);
+            mac_one(a5, 5u);
+            mac_one(a6, 6u);
+            mac_one(a7, 7u);
+        }
+        dstp = dst_arr;
+        CHEETAH_ASM_KEEP("+r"(dstp));
+        if constexpr (UseNt) {
+            stream_planar_128B(dstp[0] + pos, a0); stream_planar_128B(dstp[1] + pos, a1);
+            stream_planar_128B(dstp[2] + pos, a2); stream_planar_128B(dstp[3] + pos, a3);
+            stream_planar_128B(dstp[4] + pos, a4); stream_planar_128B(dstp[5] + pos, a5);
+            stream_planar_128B(dstp[6] + pos, a6); stream_planar_128B(dstp[7] + pos, a7);
+        } else {
+            store_planar_128B(dstp[0] + pos, a0); store_planar_128B(dstp[1] + pos, a1);
+            store_planar_128B(dstp[2] + pos, a2); store_planar_128B(dstp[3] + pos, a3);
+            store_planar_128B(dstp[4] + pos, a4); store_planar_128B(dstp[5] + pos, a5);
+            store_planar_128B(dstp[6] + pos, a6); store_planar_128B(dstp[7] + pos, a7);
+        }
+    }
+    if (pos + 64u <= len) {
+        bary_accum_4_512_impl<UseNt>(dst_arr[0] + pos, dst_arr[1] + pos, dst_arr[2] + pos, dst_arr[3] + pos,
+                                     srcs, tw_arr[0], tw_arr[1], tw_arr[2], tw_arr[3],
+                                     count, off + pos, 64u, first_batch);
+        bary_accum_4_512_impl<UseNt>(dst_arr[4] + pos, dst_arr[5] + pos, dst_arr[6] + pos, dst_arr[7] + pos,
+                                     srcs, tw_arr[4], tw_arr[5], tw_arr[6], tw_arr[7],
+                                     count, off + pos, 64u, first_batch);
+    }
+}
 }  // namespace
 
 void bary_accum_1_gfni(uint8_t* __restrict dst0,
@@ -6454,6 +6569,27 @@ void bary_accum_4_gfni(uint8_t* const* __restrict dsts,
                              reinterpret_cast<uintptr_t>(d3p)) & 63u) == 0u);
     if (use_nt64) bary_accum_4_512_impl<true>(d0p, d1p, d2p, d3p, srcs, tw0, tw1, tw2, tw3, count, off, len, first_batch);
     else bary_accum_4_512_impl<false>(d0p, d1p, d2p, d3p, srcs, tw0, tw1, tw2, tw3, count, off, len, first_batch);
+}
+
+void bary_accum_8_gfni(uint8_t* const* __restrict dsts,
+                       const uint8_t* const* __restrict srcs,
+                       const TowerTwiddle* const* __restrict tw8,
+                       uint32_t count,
+                       size_t off,
+                       size_t len,
+                       bool first_batch,
+                       bool nt_store) noexcept {
+    bool use_nt64 = nt_store;
+    if (use_nt64) {
+        for (uint32_t m = 0u; m < 8u; ++m) {
+            if (((reinterpret_cast<uintptr_t>(dsts[m] + off) & 63u) != 0u)) {
+                use_nt64 = false;
+                break;
+            }
+        }
+    }
+    if (use_nt64) bary_accum_8_512_impl<true>(dsts, srcs, tw8, count, off, len, first_batch);
+    else bary_accum_8_512_impl<false>(dsts, srcs, tw8, count, off, len, first_batch);
 }
 
 // ============================================================================

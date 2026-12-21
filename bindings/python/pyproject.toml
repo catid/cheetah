@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cheetah-rs"
-version = "2.2.0"
-description = "High-throughput MDS Reed-Solomon erasure coding, shard-level error correction, and O(R*S) incremental parity updates (AVX-512+GFNI, AVX2+GFNI, AVX-512, AVX2, SSSE3, NEON, Scalar)"
+version = "3.0.0"
+description = "High-throughput MDS Reed-Solomon erasure coding, shard-level error correction, and O(R*S) incremental parity updates (AVX-512+GFNI, AVX2+GFNI, AVX-512, AVX2, SSSE3, ARMv9 SVE2, ARMv8.2 SHA3, NEON, Scalar)"
 readme = "README.md"
 license = { file = "License.md" }
 requires-python = ">=3.9"

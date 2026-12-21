@@ -1,4 +1,4 @@
-> **Navigation:** [← Prev: Ch. 5 — 32-Bit Tower-LCH (PhiLCH32)](05-tower-lch-philch32.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 6 — Shard-EC Duals & Syndromes →](06-shard-ec-syndromes.md)
+> **Navigation:** [← Prev: Ch. 5 — 32-Bit Tower-LCH (PhiLCH32)](05-tower-lch-philch32.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [9-ISA Implementation](../../code_details.md) · [Next: Ch. 6 — Shard-EC Duals & Syndromes →](06-shard-ec-syndromes.md)
 
 # Chapter 5b: Proofs for `PhiLCH32` Transposed Cauchy ($`U^\top`$) & Coupled-Projection Group-Loss Rank
 
@@ -149,6 +149,7 @@ Recomputing the coupled side-projection parameter $`b_s \in \mathbb{F}_{2^{16}}`
 | `2048` | `32` | `65 / 128` | `0xD291` | `0x00D7` |
 
 - **Combinatorial Certification Leverage:** At $`(q, t) = (1024, 16)`$, Theorem 4.5 lifts a single $`65 \times 65`$ reduced-group MDS check under $`b_s = \mathtt{0xC2D4}`$ to certify all $`\binom{128}{65} \approx 2.36 \times 10^{37}`$ group-loss masks per box simultaneously. Exhaustive small-domain verification under `0x11D` across all `784` mask/direction pairs (`400` full-rank, `384` rank-deficient) confirms 100% exact equivalence between full erasure rank and reduced group rank.
+- *Production runtime vs. Lean algebraic groundwork:* In `PhiLCH32` runtime dispatch (`regime2b_tower_lch32.cpp`), single-pass cropped-quotient + transposed product-tree Cauchy recovery (§1, `ALGO-03 + NW-6`) outperforms the `P = 64` side-projection Schur solve on real `4 KiB` stripes when $`e_D`$ spills slightly past $`q \in \{512, 1024, 2048\}`$ and therefore remains the active runtime solver; §2 and its `0x11D` $`b_s`$ certificates are retained as machine-checked algebraic groundwork for sub-block coupled-projection extensions.
 - *Formalization scope boundary:* Theorem 4.3 Parts 1–2 (uniform bulk/spillover target recovery and characteristic-2 squaring derivative normalization) together with Theorems 4.4 and 4.5 are machine-checked in the 35-theorem Lean 4 suite in `proofs/tower_lch_shard_ec/` (`transposed_cauchy_recovery_and_char2_sq_norm`, `coupled_projection_check_overlap_ceiling`, and `binary_subspace_group_loss_rank_reduction`; see [Ch. 8](08-references.md)), while Theorem 4.3 Part 3's $`O(q \log q + b \log^2 b)`$ operational recursion count is derived analytically above and the concrete `0x11D` $`b_s`$ certificate table is verified computationally over `0x11D`.
 
 ---

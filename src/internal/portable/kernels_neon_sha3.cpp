@@ -15,6 +15,7 @@
 
 #define CHEETAH_PK_IMPL_NEON 1
 #define CHEETAH_NEON_OPS_STRUCT_NAME NeonSha3Ops
+#define CHEETAH_NEON_OPS_KNAME "NEON_SHA3"
 #include "vec_ops_neon.hpp"
 #include "portable_kernels_template.hpp"
 

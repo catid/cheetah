@@ -1,15 +1,15 @@
 # Cheetah — Build, API, Language Bindings & CLI Guide
 
-> **Navigation:** [Overview](../README.md) · [Benchmarks](BENCHMARKS.md) · [Detailed Tables](benchmark_tables.md) · [Math in 5 Minutes](../math.md) · [Full Proofs](../math_details.md) · [Implementation & 7-ISA SIMD Details](../code_details.md) · [Security](../SECURITY.md)
+> **Navigation:** [Overview](../README.md) · [Benchmarks](BENCHMARKS.md) · [Detailed Tables](benchmark_tables.md) · [Math in 5 Minutes](../math.md) · [Full Proofs](../math_details.md) · [Implementation & 9-ISA SIMD Details](../code_details.md) · [Security](../SECURITY.md)
 
-Complete build, C11/C++20 API, Python (`cheetah-rs`), Rust, Go, CLI, and fuzzing reference for Cheetah.
+Complete build, C11/C++20 API (`CHEETAH_2.0`), Python (`cheetah-rs`), Rust, Go, CLI, and fuzzing reference for Cheetah (`v3.0.0`).
 
 ### Contents
 
 - [Capabilities & Feature Summary](#capabilities--feature-summary)
 - [Build & Integration](#build--integration)
 - [Python Package (`cheetah-rs`) & Cross-Language Examples](#python-package-cheetah-rs--cross-language-examples)
-- [Quickstart: Encode & Decode (C++20 & C11)](#quickstart-encode--decode-c20--c11)
+- [Quickstart: Encode, Recover & Update Parity (C++20 & C11)](#quickstart-encode-recover--update-parity-c20--c11)
 - [Quickstart: Verify, Locate & Self-Heal (C++20 & C11)](#quickstart-verify-locate--self-heal-c20--c11)
 - [API Summary & Contract](#api-summary--contract)
 - [Command-Line Tool & Linux Releases](#command-line-tool--linux-releases)
@@ -19,15 +19,14 @@ Complete build, C11/C++20 API, Python (`cheetah-rs`), Rust, Go, CLI, and fuzzing
 
 ## Capabilities & Feature Summary
 
-- **Full `N = 1 .. 16,777,216 (2^24)` exact MDS coverage**: spans small packet/QUIC FEC, distributed object storage, multi-gigabyte archival stripes, and ultra-wide `131K..16.7M` stripes — exceeding the traditional 16-bit Reed–Solomon `65,536`-shard ceiling by **256×** behind one unified API.
-- **Shard-level error detection & atomic self-healing (`0` extra parity bytes):** `cheetah_plan_verify`, `cheetah_plan_locate`, and `cheetah_plan_correct` detect silent bit-rot and heal `e` corrupted + `s` erased shards (`2e + s <= R`) across **every Cheetah engine (`AUTO`, `DIRECT`, `GF256_LCH`, `TOWER_LCH`) up to `16.7M` shards** on all **7 CPU ISAs** (`0 B` verify workspace on Direct `GF(2^8)`, Direct `GF(2^16)` with `K <= 1,024`, portable direct paths, and RAID-5; strict Verify-Then-Commit atomicity leaving caller shard and recovery buffers untouched on failure).
-- **CPU-agnostic fast algorithms:** Combines Direct Cauchy / RAID-5 / RAID-6 fastpaths (`N <= 65,536`, primitive `GF(2^8)` `0x11D`), Native `GF(2^8)` Pruned LCH-FFT (`N <= 256`), Subfield-Collapsed Quadratic Tower-LCH (`PhiLCH16`, `N <= 65,536`), and Double-Subfield-Collapsed Quartic Tower-LCH (`PhiLCH32`, `N <= 16,777,216`). See [math.md](../math.md), [math_details.md](../math_details.md), and [code_details.md](../code_details.md).
-- **7-ISA runtime dispatch:** Automatically selects `AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512` (no GFNI), `AVX2`, `SSSE3`, `ARM NEON` (baseline `ARMv8.0-A` + runtime `SHA3` / `SVE2`), or portable `Scalar` C++20 at runtime.
-- **Deterministic cross-ISA wire format:** Every engine policy (`CHEETAH_ENGINE_AUTO`, `DIRECT`, `GF256_LCH`, `TOWER_LCH`) produces bit-identical parity strictly from `(K, R)` and the selected engine across all **7 ISAs**, thread counts, and language bindings (C, C++, Python, Rust, and Go).
-- **Zero dynamic heap allocations on hot paths:** Reusable `CheetahPlan` + caller-owned workspace (`1 / 2 / 4 B` unpadded shard lengths and `0 B`-workspace delta parity updates).
-- **Thread-safe & affinity-aware:** Concurrent calls on a shared `const CheetahPlan*` plus live `sched_getaffinity`-filtered, CCD-aware multi-threading (`num_threads > 1` or `0` for auto-tuning).
-- **Clean C99/C11, C++20, Python (`cheetah-rs`), Rust & Go bindings:** One-shot (`cheetah_encode` / `cheetah_decode`) and Plan APIs (`cheetah_plan_*`, fixed-width 32-bit enums with `sizeof(CheetahOptions) == 20 B`), header-only RAII C++20 wrapper (`include/cheetah.hpp`), zero-dependency Python package, Rust crate, Go package, and CMake/`pkg-config` packaging.
-- **Permissive BSD-3-Clause license** with zero external library dependencies.
+- **Full `N = 1 .. 16,777,216 (2^24)` exact MDS coverage**: spans small packet/QUIC FEC, distributed object storage, multi-gigabyte archival stripes, and ultra-wide `131K..16.7M` stripes — exceeding the traditional 16-bit Reed–Solomon `65,536`-shard ceiling by **256×** behind one unified `CHEETAH_2.0` API (`27` C11 exports).
+- **Arbitrary `1 B` shard pointer alignment & `1 / 2 / 4 B` field-granular shard lengths:** Caller data, parity, and delta shard pointers accept arbitrary **1-byte alignment** (64-byte alignment recommended for large-slab non-temporal streaming stores), and `shard_bytes > 0` requires only divisibility by `cheetah_plan_granularity(plan)` (`1` for `R == 0` and `GF(2^8)` plans, `2` for `GF(2^16)` plans, `4` for `GF(2^32)` plans). Only non-`NULL` `workspace` scratch buffers require `CHEETAH_ALIGNMENT` (`64 B`) alignment.
+- **Shard-level error detection & atomic self-healing (`0` extra parity bytes):** `cheetah_plan_verify` (returning `CHEETAH_SUCCESS` with `*out_valid = 1` or `0`), `cheetah_plan_locate`, and `cheetah_plan_correct` detect silent bit-rot and heal `e` corrupted + `s` erased shards (`2e + s <= R`, plus opt-in `CHEETAH_CORRECT_COLLABORATIVE_IRS` scrubbing up to `e <= R - s - 1` random multi-byte corruptions) across **every Cheetah engine (`AUTO`, `DIRECT`, `GF256_LCH`, `PHILCH16`, `PHILCH32`) up to `16.7M` shards** on all **9 CPU ISAs** (`0 B` verify workspace on Direct `GF(2^8)`, Direct `GF(2^16)` with `K <= 1,024`, portable direct paths, and RAID-5; strict Verify-Then-Commit atomicity leaving caller shard buffers untouched on failure).
+- **9-ISA lock-free lazy runtime dispatch (`+ AUTO`):** Automatically selects `AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512` (no GFNI), `AVX2`, `SSSE3`, `ARMv9 SVE2` (`128..2048`-bit VLA + `FEAT_SHA3`), `ARMv8.2-A NEON+SHA3` (`EOR3`), baseline `ARMv8.0-A / ARM32 NEON`, or portable `Scalar` C++20 at runtime with **zero global initialization call** (`cheetah_detected_isa()`).
+- **Deterministic cross-ISA wire format:** For fixed `(K, R, resolved_engine, shard_bytes)`, every engine policy (`CHEETAH_ENGINE_AUTO`, `DIRECT`, `GF256_LCH`, `PHILCH16`, `PHILCH32`) produces bit-identical parity across all **9 ISAs**, thread counts, and language bindings. *(Note: at `R == 1`, all systematic MDS engines share RAID-5 XOR equivalence; for `GF(2^16)` and `GF(2^32)` planar layouts, packet-tail plane packing depends on `shard_bytes % packet_bytes`, so cooperating peers must agree on `shard_bytes`. For `R >= 2`, explicit engines use distinct generator matrices and are not wire-interchangeable.)*
+- **Immutable lock-free `CheetahPlan` & shared `CheetahThreadPool`:** Concurrent threads call `const CheetahPlan*` with zero internal mutex serialization using per-caller scratch workspaces (`cheetah_plan_scratch_bytes`), and many plans can share a single topology-aware `CheetahThreadPool*`.
+- **Auto-sorting & duplicate-coalescing incremental parity updates:** A single `cheetah_plan_update_parity` entry point accepts compact 24-byte `CheetahParityUpdate` descriptors (`old_data == NULL` for precomputed XOR deltas, `old_data != NULL` for `old XOR new` replacements), auto-sorting unsorted `original_index` batches, coalescing duplicate indices across waves, and requiring `0 B` scratch workspace for `U <= 4` when `R <= 64`.
+- **Clean C99/C11, C++20, Python (`cheetah-rs`), Rust & Go bindings:** Fixed-width 32-bit enums (`sizeof(CheetahOptions) == 32 B` on LP64/LLP64, `28 B` on ILP32), header-only RAII C++20 wrapper (`include/cheetah.hpp` with pure 16-byte `AlignedBuffer`, `Scratch`, `ThreadPool`, and `Plan`), zero-dependency Python package (`bindings/python/`), Rust workspace (`bindings/rust/`), Go package (`bindings/go/cheetah/`), and CMake/`pkg-config` packaging.
 
 ---
 
@@ -76,26 +75,27 @@ Downstream targets only include `cheetah.h` or `cheetah.hpp` and do **not** requ
 pip install cheetah-rs   # Python 3.9–3.13 (zero external dependencies)
 ```
 
-Cheetah ships a zero-dependency C11 CPython extension (`python/cheetah_rs/`) that releases the GIL around every C codec call, provides 64-byte aligned PEP 3118 buffers (`AlignedBuffer`) for zero-copy interop with `memoryview`, `mmap`, and NumPy (with transparent staging fallback for unaligned buffers and `O(M log M)` write-overlap validation), and exposes the full `encode`/`decode`/`verify`/`locate`/`correct` API:
+Cheetah ships a zero-dependency C11 CPython extension (`bindings/python/cheetah_rs/`) that pins arbitrary 1-byte-aligned PEP 3118 buffers (`bytes`, `bytearray`, `memoryview`, `mmap`, `AlignedBuffer`, `Scratch`, NumPy `ndarray`) zero-copy without alignment staging, delegates write-overlap validation directly to C `cheetah_plan_*`, releases the GIL around every native call, and exposes `Plan`, `ThreadPool`, `Scratch`, and `AlignedBuffer`:
 
 ```python
 import cheetah_rs as cheetah
 
-codec = cheetah.Codec(k=16, r=6, shard_bytes=4096)
-data, orig_len = cheetah.split_bytes(b"hello world " * 4000, k=16)
-parity = codec.encode(data)
-assert codec.verify(data, parity)
+with cheetah.ThreadPool(4) as pool:
+    plan = cheetah.Plan(k=16, r=6, pool=pool)
+    data, orig_len = cheetah.split_bytes(b"hello world " * 4000, k=16, granularity=plan.granularity)
+    parity = plan.encode(data)
+    assert plan.verify(data, parity) is True
 
-# Corrupt 2 shards + erase 2 shards (2*2 + 2 = 6 <= R) and atomically self-heal
-bad_data, bad_par = list(data), list(parity)
-bad_data[0] = None
-bad_par[0] = None
-bad_data[3] = bytes([bad_data[3][0] ^ 0xFF]) + bad_data[3][1:]
-bad_par[2]  = bytes([bad_par[2][0]  ^ 0x5A]) + bad_par[2][1:]
+    # Corrupt 2 shards + erase 2 shards (2*2 + 2 = 6 <= R) in unified shards[0..K+R]
+    shards = [*data, *parity]
+    shards[0] = None
+    shards[16] = None
+    shards[3] = bytes([shards[3][0] ^ 0xFF]) + shards[3][1:]
+    shards[18] = bytes([shards[18][0] ^ 0x5A]) + shards[18][1:]
 
-healed_data, healed_par, report = codec.correct(bad_data, bad_par, correct_parity=True)
-assert report.error_indices == (3, 18) and report.num_erasures == 2
-assert cheetah.join_bytes(healed_data, orig_len) == b"hello world " * 4000
+    healed_all, report = plan.correct(shards, flags=cheetah.CorrectFlags.ALL)
+    assert report.error_indices == (3, 18) and report.num_erasures == 2
+    assert cheetah.join_bytes(healed_all[:16], orig_len) == b"hello world " * 4000
 ```
 
 Build from source locally with `pip install ./bindings/python` (requires CMake >= 3.20 and a C++20 compiler) and run tests with `pytest bindings/python/tests`.
@@ -104,77 +104,83 @@ Build from source locally with `pip install ./bindings/python` (requires CMake >
 
 All cross-language bindings and examples are optional and localized inside [`bindings/`](../bindings/) and [`examples/`](../examples/):
 
-- **Python:** [`bindings/python/examples/file_protect.py`](../bindings/python/examples/file_protect.py) ([README](../bindings/python/README.md)) — end-to-end demo (incl. zero-copy `AlignedBuffer` throughput snippet) and atomic file `encode`/`verify`/`heal` CLI, tested across Python `3.9`–`3.13`.
-- **Rust (zero external crates):** [`bindings/rust/`](../bindings/rust/README.md) — reusable `cheetah-ec` / `cheetah-sys` safe FFI workspace + demo binary around `include/cheetah.h` (`cargo run --release`, `cargo test --release`).
-- **Go (zero external modules, `cgocheck=2` safe):** [`bindings/go/`](../bindings/go/README.md) — reusable `bindings/go/cheetah` cgo package with C-heap pointer arrays and native Go fuzz targets (`go run .`, `go test ./...`).
+- **Python:** [`bindings/python/examples/codec.py`](../bindings/python/examples/codec.py) & [`bindings/python/examples/file_protect.py`](../bindings/python/examples/file_protect.py) ([README](../bindings/python/README.md)).
+- **Rust (zero external crates):** [`bindings/rust/`](../bindings/rust/README.md) — `cheetah-ec` / `cheetah-sys` safe FFI workspace with `Arc<ThreadPool>`, reusable `Scratch`, and zero-allocation `locate_into` (`cargo test --workspace`, `cargo run --example codec`).
+- **Go (zero external modules, `GOEXPERIMENT=cgocheck2` & `0 allocs/op`):** [`bindings/go/`](../bindings/go/README.md) — `bindings/go/cheetah` cgo package with reusable C-allocated `Scratch`, `AlignedBuf`, `ThreadPool`, and GC finalizer safety nets (`go test -race ./...`, `go run ./cmd/demo`).
 - **C11 / C++20:** [`examples/basic_c_api.cpp`](../examples/basic_c_api.cpp), [`examples/cpp_example.cpp`](../examples/cpp_example.cpp), and [`examples/multithreaded_example.cpp`](../examples/multithreaded_example.cpp).
 
 ---
 
-## Quickstart: Encode & Decode (C++20 & C11)
+## Quickstart: Encode, Recover & Update Parity (C++20 & C11)
 
 ### C++20 (`include/cheetah.hpp`)
 
 ```cpp
 #include "cheetah.hpp"
-#include <cstring>
+#include <cstdint>
 #include <vector>
 
 int main() {
-    const uint32_t K = 1024, R = 256;
-    const size_t S = 4096;  // Multiple of 64 bytes
+    const uint32_t K = 1024, R = 256, N = K + R;
+    const size_t S = 1228; // Any positive multiple of plan.granularity() (2 B for PhiLCH16)
 
-    cheetah::Codec codec(K, R, S);
-    cheetah::Workspace ws = codec.make_workspace(S);
+    cheetah::ThreadPool pool(4);
+    cheetah::Options opts = cheetah::default_options();
+    opts.pool = pool.raw();
 
-    cheetah::AlignedBuffer orig_slab(size_t(K) * S);
-    cheetah::AlignedBuffer rec_slab(size_t(R) * S);
-    cheetah::AlignedBuffer out_slab(size_t(K) * S);
+    cheetah::Plan plan(K, R, opts);
+    cheetah::Scratch scratch = plan.make_scratch(S, CHEETAH_OP_ALL, /*max_updates=*/4);
 
-    for (size_t i = 0; i < orig_slab.size(); ++i) {
-        orig_slab.data()[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    cheetah::AlignedBuffer slab(size_t(N) * S);
+    for (size_t i = 0; i < slab.size(); ++i) {
+        slab.data()[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
     }
 
-    std::vector<const uint8_t*> orig(K), dec_orig(K), dec_rec(R);
-    std::vector<uint8_t*> rec(R), out(K);
-    for (uint32_t i = 0; i < K; ++i) {
-        orig[i] = dec_orig[i] = orig_slab.data() + size_t(i) * S;
-        out[i]  = out_slab.data() + size_t(i) * S;
+    std::vector<const uint8_t*> orig(K);
+    std::vector<uint8_t*> rec(R), shards(N);
+    for (uint32_t i = 0; i < K; ++i) orig[i] = shards[i] = slab.data() + size_t(i) * S;
+    for (uint32_t r = 0; r < R; ++r) rec[r] = shards[K + r] = slab.data() + size_t(K + r) * S;
+
+    // 1. Encode (0 hot-path heap allocations)
+    if (plan.encode(S, orig.data(), rec.data(), scratch) != CHEETAH_SUCCESS) return 1;
+
+    // 2. Drop 256 mixed data & parity shards and recover in-place via unified (shards, erased)
+    std::vector<uint8_t> erased(N, 0u);
+    for (uint32_t i = 0; i < 200; ++i) erased[i * 5] = 1u;
+    for (uint32_t r = 0; r < 56;  ++r) erased[K + r * 4] = 1u;
+
+    if (plan.recover(S, shards.data(), erased.data(), CHEETAH_RECOVER_ALL, scratch) != CHEETAH_SUCCESS) {
+        return 1;
     }
-    for (uint32_t r = 0; r < R; ++r) {
-        rec[r] = rec_slab.data() + size_t(r) * S;
-        dec_rec[r] = rec[r];
-    }
-
-    // 1. Encode (zero heap allocations)
-    codec.encode(S, orig, rec, ws);
-
-    // 2. Drop up to R shards (mark lost slots as nullptr)
-    for (uint32_t i = 0; i < 200; ++i) dec_orig[i * 5] = nullptr;
-    for (uint32_t r = 0; r < 56;  ++r) dec_rec[r * 4]  = nullptr;
-
-    // 3. Recover all lost original shards (zero heap allocations)
-    codec.decode(S, dec_orig, dec_rec, out, ws);
+    return 0;
 }
 ```
 
-### C11 One-Shot API (`include/cheetah.h`)
+### C11 Plan API (`include/cheetah.h`)
 
 ```c
 #include "cheetah.h"
+#include <string.h>
 
-cheetah_init();
+/* No cheetah_init() call required — CPU ISA discovery is lazy & lock-free. */
+CheetahPlan* plan = NULL;
+if (cheetah_plan_create(K, R, NULL, &plan) != CHEETAH_SUCCESS) return 1;
 
-size_t ws_bytes = cheetah_workspace_bytes(K, R, S, NULL);
-void* workspace = cheetah_alloc_aligned(ws_bytes);
+size_t ws_bytes = 0u;
+if (cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &ws_bytes) != CHEETAH_SUCCESS) {
+    cheetah_plan_destroy(plan);
+    return 1;
+}
+void* ws = ws_bytes ? cheetah_alloc_aligned(ws_bytes) : NULL;
 
-/* Encode K original shards into R recovery shards (all pointers 64B-aligned, S % 64 == 0). */
-cheetah_encode(S, K, R, orig_ptrs, rec_ptrs, workspace, ws_bytes);
+/* Shard pointers accept 1-byte alignment; S > 0 divisible by cheetah_plan_granularity(plan). */
+cheetah_plan_encode(plan, S, orig_ptrs, rec_ptrs, ws, ws_bytes);
 
-/* Mark lost shards as NULL; supply writable 64B-aligned buffers in recovered_ptrs for lost originals. */
-cheetah_decode(S, K, R, dec_orig_ptrs, dec_rec_ptrs, recovered_ptrs, workspace, ws_bytes);
+/* Unified shards[0..K+R-1] + erased[0..K+R-1] (nonzero = erased; writable output in shards[i]). */
+cheetah_plan_recover(plan, S, shards, erased, CHEETAH_RECOVER_DATA_ONLY, ws, ws_bytes);
 
-cheetah_free_aligned(workspace);
+cheetah_free_aligned(ws);
+cheetah_plan_destroy(plan);
 ```
 
 ---
@@ -185,111 +191,108 @@ cheetah_free_aligned(workspace);
 
 ```cpp
 #include "cheetah.hpp"
+#include <cstdint>
 #include <vector>
 
 int main() {
-    const uint32_t K = 16, R = 6;
-    const size_t S = 4096;
+    const uint32_t K = 16, R = 6, N = K + R;
+    const size_t S = 987; // Odd 1-byte-granular shard size on GF(2^8)
 
-    cheetah::Codec codec(K, R, S);
-    cheetah::Workspace enc_ws = codec.make_workspace(S);
-    cheetah::Workspace ver_ws = codec.make_verify_workspace(S);
-    cheetah::Workspace cor_ws = codec.make_correct_workspace(S);
+    cheetah::Plan plan(K, R);
+    cheetah::Scratch scratch = plan.make_scratch(S, CHEETAH_OP_ALL);
+    cheetah::AlignedBuffer slab(size_t(N) * S);
 
-    cheetah::AlignedBuffer orig_slab(size_t(K) * S);
-    cheetah::AlignedBuffer rec_slab(size_t(R) * S);
-    cheetah::AlignedBuffer out_orig_slab(size_t(K) * S);
-    cheetah::AlignedBuffer out_rec_slab(size_t(R) * S);
-
-    for (size_t i = 0; i < orig_slab.size(); ++i) {
-        orig_slab.data()[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    for (size_t i = 0; i < size_t(K) * S; ++i) {
+        slab.data()[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
     }
 
-    std::vector<uint8_t*> orig(K), rec(R), out_orig(K), out_rec(R);
-    for (uint32_t i = 0; i < K; ++i) {
-        orig[i] = orig_slab.data() + size_t(i) * S;
-        out_orig[i] = out_orig_slab.data() + size_t(i) * S;
-    }
-    for (uint32_t r = 0; r < R; ++r) {
-        rec[r] = rec_slab.data() + size_t(r) * S;
-        out_rec[r] = out_rec_slab.data() + size_t(r) * S;
-    }
+    std::vector<const uint8_t*> c_orig(K), c_rec(R), c_shards(N);
+    std::vector<uint8_t*> rec(R), shards(N);
+    for (uint32_t i = 0; i < K; ++i) c_orig[i] = c_shards[i] = shards[i] = slab.data() + size_t(i) * S;
+    for (uint32_t r = 0; r < R; ++r) c_rec[r] = c_shards[K + r] = rec[r] = shards[K + r] = slab.data() + size_t(K + r) * S;
 
-    // 1. Encode & fast-scrub intact stripe
-    if (codec.encode(S, orig, rec, enc_ws) != CHEETAH_SUCCESS) return 1;
-    if (codec.verify(S, orig, rec, ver_ws) != CHEETAH_SUCCESS) return 1;
+    // 1. Encode & intact-stripe parity scrub (valid == true when clean, false on bit-rot)
+    if (plan.encode(S, c_orig.data(), rec.data(), scratch) != CHEETAH_SUCCESS) return 1;
+    bool valid = false;
+    if (plan.verify(S, c_orig.data(), c_rec.data(), valid, scratch) != CHEETAH_SUCCESS || !valid) return 1;
 
     // 2. Simulate 2 silent corruptions + 2 known erasures (2*2 + 2 = 6 <= R)
-    orig[3][42] ^= 0xA5u;
-    rec[4][128] ^= 0x3Cu;
-    orig[1] = nullptr;  // known data erasure
-    rec[0]  = nullptr;  // known parity erasure
+    shards[3][42] ^= 0xA5u;
+    shards[K + 4][128] ^= 0x3Cu;
+    std::vector<uint8_t> erased(N, 0u);
+    erased[1] = 1u;
+    erased[K] = 1u;
 
     // 3. Read-only locate (zero shard mutations)
-    std::vector<uint32_t> bad(R);
-    cheetah::ErrorReport rep = cheetah::make_error_report(bad.data(), R);
-    if (codec.locate(S, orig, rec, &rep, cor_ws) != CHEETAH_SUCCESS) return 1;
+    uint32_t bad[R]{};
+    CheetahErrorReport rep{bad, R, 0u, 0u, 0u};
+    if (plan.locate(S, c_shards.data(), erased.data(), &rep, scratch) != CHEETAH_SUCCESS) return 1;
     if (rep.num_errors != 2u || rep.num_erasures != 2u) return 1;
 
-    // 4. Atomic self-heal (repairs corrupted shards in-place + recovers NULL erasures)
-    if (codec.correct(S, orig, rec, out_orig, out_rec,
-                      CHEETAH_CORRECT_ALL, &rep, cor_ws) != CHEETAH_SUCCESS) return 1;
+    // 4. Atomic Verify-Then-Commit self-heal (repairs corrupted + reconstructs erased shards in-place)
+    if (plan.correct(S, shards.data(), erased.data(), CHEETAH_CORRECT_ALL, &rep, scratch) != CHEETAH_SUCCESS) {
+        return 1;
+    }
     return 0;
 }
 ```
 
-### C11 Shard-EC Plan API (`include/cheetah.h`)
+### C11 Shard-EC & Parity Update API (`include/cheetah.h`)
 
 ```c
 #include "cheetah.h"
+#include <stdint.h>
 #include <stdio.h>
 
-/* After cheetah_init() and cheetah_plan_create(K, R, S, NULL, &plan): */
-size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, S);
-size_t cor_wsb = cheetah_plan_correct_workspace_bytes(plan, S);
-void* ver_ws = cheetah_alloc_aligned(ver_wsb); /* NULL ok when ver_wsb == 0 (e.g., Direct GF(2^8), RAID-5) */
-void* cor_ws = cheetah_alloc_aligned(cor_wsb);
+size_t wsb = 0u;
+cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_VERIFY | CHEETAH_OP_CORRECT | CHEETAH_OP_UPDATE, 4u, &wsb);
+void* ws = wsb ? cheetah_alloc_aligned(wsb) : NULL;
 
-/* 1. Fast intact-stripe parity scrub (CHEETAH_SUCCESS or CHEETAH_DATA_CORRUPTED) */
-CheetahResult vr = cheetah_plan_verify(plan, S, orig_const, rec_const, ver_ws, ver_wsb);
-if (vr != CHEETAH_SUCCESS && vr != CHEETAH_DATA_CORRUPTED) {
-    fprintf(stderr, "verify error: %d\n", (int)vr);
-}
+/* 1. Intact-stripe parity scrub: CHEETAH_SUCCESS sets valid = 1 (clean) or 0 (corrupted) */
+uint8_t valid = 0u;
+CheetahResult vr = cheetah_plan_verify(plan, S, orig_const, rec_const, &valid, ws, wsb);
+if (vr != CHEETAH_SUCCESS) fprintf(stderr, "verify API error: %d\n", (int)vr);
 
-/* 2. Atomic errors-and-erasures self-healing (2*e + s <= R) */
+/* 2. Auto-sorting & duplicate-coalescing incremental parity update (old_data == NULL => XOR delta) */
+CheetahParityUpdate upds[2] = {
+    { old_d7, new_d7, 7u },
+    { NULL, delta_d2, 2u }
+};
+cheetah_plan_update_parity(plan, S, upds, 2u, rec_mut, ws, wsb);
+
+/* 3. Atomic errors-and-erasures self-healing (2*e + s <= R) */
 uint32_t bad_indices[64];
-CheetahErrorReport rep = { sizeof(CheetahErrorReport), 64u, bad_indices, 0u, 0u, 0u };
-CheetahResult cr = cheetah_plan_correct(plan, S, orig_mut, rec_mut,
-                                        recovered_orig, recovered_rec,
-                                        CHEETAH_CORRECT_ALL, &rep, cor_ws, cor_wsb);
-if (cr != CHEETAH_SUCCESS) {
-    fprintf(stderr, "correct failed: %d\n", (int)cr);
-}
+CheetahErrorReport rep = { bad_indices, 64u, 0u, 0u, 0u };
+CheetahResult cr = cheetah_plan_correct(plan, S, shards_mut, erased,
+                                        CHEETAH_CORRECT_ALL, &rep, ws, wsb);
+if (cr != CHEETAH_SUCCESS) fprintf(stderr, "correct failed: %d\n", (int)cr);
 
-cheetah_free_aligned(cor_ws);
-cheetah_free_aligned(ver_ws);
+cheetah_free_aligned(ws);
 ```
 
-> **Mathematical derivations & implementation:** For complete proofs of Syndrome-Only Equivalence (`H_P * Syn = H * E`), exact GRS dual descriptors, zero-multiply Cantor-to-Monomial conversion, Adaptive Prefix-BM / Prefix-HGCD / Half-GCD key-equation solvers, unit-constant `(1+zA)(1+zB)` gamma trees, closed-form characteristic-2 degree-3/4 solvers, deterministic Coordinate-Bit Subspace-GCD & `GF(2^32)/GF(2^16)` Subfield-GCD root finders, basis-escape Cantor–Zassenhaus fallback, and the High-Rate Zero-Tail Degree Theorem, read **[math_details.md §5](math/06-shard-ec-syndromes.md#5-shard-level-errors-and-erasures-grs-duals-syndrome-only-equivalence--fast-syndrome-extraction)** and **[math_details.md §6](math/07-shard-ec-solvers-and-repair.md#6-native-packet-projection-adaptive-key-equation-solvers--2-phase-syndrome-domain-repair)**; for workspace overlays, tiling, and repair-path implementation details, see **[code_details.md §5](../code_details.md#5-shard-ec-execution-engine-workspace-overlays--repair-paths)**.
+> **Mathematical derivations & implementation:** For complete proofs of Syndrome-Only Equivalence (`H_P * Syn = H * E`), exact GRS dual descriptors, zero-multiply Cantor-to-Monomial conversion, Narrow-Prefix Vandermonde/Hankel, Adaptive Prefix-BM / Collaborative IRS / Half-GCD solvers, closed-form degree-3/4 solvers, Coordinate-Bit Subspace-GCD & `GF(2^32)/GF(2^16)` Subfield-GCD root finders, and the High-Rate Zero-Tail Degree Theorem, read **[math_details.md §5](math/06-shard-ec-syndromes.md#5-shard-level-errors-and-erasures-grs-duals-syndrome-only-equivalence--fast-syndrome-extraction)** and **[math_details.md §6](math/07-shard-ec-solvers-and-repair.md#6-native-packet-projection-adaptive-key-equation-solvers--2-phase-syndrome-domain-repair)**; for workspace overlays, tiling, and repair-path implementation details, see **[code_details.md §5](../code_details.md#5-shard-ec-execution-engine-workspace-overlays--repair-paths)**.
 
 ---
 
 ## API Summary & Contract
 
-| Operation | C11 Plan API (`include/cheetah.h`) | C++20 RAII API (`include/cheetah.hpp`) | Workspace Sizer |
+| Operation | C11 Plan API (`include/cheetah.h`) | C++20 RAII API (`include/cheetah.hpp`) | `cheetah_plan_scratch_bytes` Bit |
 | :--- | :--- | :--- | :--- |
-| **Systematic Encode** | `cheetah_plan_encode` / `cheetah_encode` | `Codec::encode` | `cheetah_plan_workspace_bytes` / `make_workspace` |
-| **Erasure Decode** | `cheetah_plan_decode` / `cheetah_plan_decode_ex` / `cheetah_decode` | `Codec::decode` / `Codec::decode_all` | `cheetah_plan_workspace_bytes` / `make_workspace` |
-| **Fused Parity Scrub** | `cheetah_plan_verify` | `Codec::verify` | `cheetah_plan_verify_workspace_bytes` / `make_verify_workspace` |
-| **Read-Only Error Locate** | `cheetah_plan_locate` | `Codec::locate` | `cheetah_plan_correct_workspace_bytes` / `make_correct_workspace` |
-| **Atomic Self-Heal (`2e+s <= R`)** | `cheetah_plan_correct` | `Codec::correct` | `cheetah_plan_correct_workspace_bytes` / `make_correct_workspace` |
+| **Shared Worker Pool** | `cheetah_thread_pool_create` / `_destroy` | `cheetah::ThreadPool` | — |
+| **Plan Lifecycle** | `cheetah_plan_create` / `_destroy` | `cheetah::Plan` (`cheetah::Codec` alias) | `CHEETAH_OP_ALL` (`0x3F`) |
+| **Systematic Encode** | `cheetah_plan_encode` | `Plan::encode` | `CHEETAH_OP_ENCODE` |
+| **Unified Erasure Recover** | `cheetah_plan_recover` | `Plan::recover` | `CHEETAH_OP_RECOVER` |
+| **Fused Parity Scrub (`*out_valid`)** | `cheetah_plan_verify` | `Plan::verify` | `CHEETAH_OP_VERIFY` |
+| **Read-Only Error Locate** | `cheetah_plan_locate` | `Plan::locate` | `CHEETAH_OP_LOCATE` |
+| **Atomic Self-Heal (`2e+s <= R`)** | `cheetah_plan_correct` | `Plan::correct` | `CHEETAH_OP_CORRECT` |
+| **Incremental Parity Update** | `cheetah_plan_update_parity` | `Plan::update_parity` | `CHEETAH_OP_UPDATE` (`max_updates <= K`) |
 
 ### API Contract & Edge Cases
 
-- **Global & Engine Domain Errors:** `K == 0` or `K + R > 16,777,216` returns `CHEETAH_INVALID_COUNTS`. Requesting an explicit engine outside its algebraic domain (`CHEETAH_ENGINE_GF256_LCH` at `N > 256` or `CHEETAH_ENGINE_DIRECT` at `N > 65,536`) returns `CHEETAH_UNSUPPORTED`.
-- **Zero-Parity (`R = 0`):** Every engine (`AUTO`, `DIRECT`, `GF256_LCH`, `TOWER_LCH`) accepts `R = 0` within its count domain on encode/decode with zero workspace and zero parity computation, while still validating all `K` original shard pointers (returning `CHEETAH_NEED_MORE_DATA` on decode if any original is `NULL`); `verify` requires `R >= 1` (`CHEETAH_UNSUPPORTED` when `R = 0`), while `locate`/`correct` on `R = 0` validate all `K` original pointers and return `CHEETAH_NEED_MORE_DATA` if any original is `NULL` (`s > R = 0`) and `CHEETAH_UNSUPPORTED` on intact `R = 0` stripes.
-- **Bounded-Distance MDS & Verify-Then-Commit Atomicity:** Any combination of `e` unknown corrupted shards and `s` known `NULL` erasures with `2e + s <= R` is recovered deterministically across all `S` bytes; when `s > R`, `locate` and `correct` return `CHEETAH_NEED_MORE_DATA` before decoding, and when `s <= R` with `2e + s > R`, bounded-distance decoding either returns `CHEETAH_UNCORRECTABLE` or converges to another valid codeword within radius `floor((R - s) / 2)` (see [math_details.md §5.1](math/06-shard-ec-syndromes.md#51-bounded-distance-mds-decoding-contract-d_min--r--1)). Provided caller buffers satisfy the non-overlap contract in `include/cheetah.h`, pre-commit writable overlap validation and Mode-2 replay preflight ensure **zero bytes** of any caller shard or recovery-destination buffer are mutated on failure or under `CHEETAH_CORRECT_LOCATE_ONLY`, and surviving parity buffers are strictly read-only under `CHEETAH_CORRECT_DATA_ONLY`.
-- **Explicit ISA Selection:** Set `opts.cpu_isa` (default `CHEETAH_ISA_AUTO`) and inspect the active backend with `cheetah_detected_isa()` / `cheetah_plan_isa(plan)` / `cheetah_isa_name(isa)`.
+- **Global & Engine Domain Errors:** `K == 0` or `K + R > 16,777,216` returns `CHEETAH_INVALID_COUNTS`. Requesting an explicit engine outside its algebraic domain (`CHEETAH_ENGINE_GF256_LCH` at `N > 256`, or `CHEETAH_ENGINE_DIRECT` / `CHEETAH_ENGINE_PHILCH16` at `N > 65,536`; `CHEETAH_ENGINE_PHILCH32` supports all `1 <= N <= 16,777,216`) returns `CHEETAH_UNSUPPORTED`.
+- **Zero-Parity (`R = 0`):** Every engine accepts `R = 0` within its count domain on `encode`/`recover` with `0 B` scratch and zero parity computation, while still validating all `K` original shard pointers (returning `CHEETAH_NEED_MORE_DATA` on `recover` if any original is erased); `verify` requires `R >= 1` (`CHEETAH_UNSUPPORTED` when `R = 0`), while `locate`/`correct` on `R = 0` return `CHEETAH_NEED_MORE_DATA` if any shard is erased (`s > R = 0`) and `CHEETAH_UNSUPPORTED` on intact `R = 0` stripes.
+- **Bounded-Distance MDS & Verify-Then-Commit Atomicity:** Any combination of `e` unknown corrupted shards and `s` known erasures with `2e + s <= R` is recovered deterministically across all `S` bytes (and opt-in `CHEETAH_CORRECT_COLLABORATIVE_IRS` extends multi-column scrubbing to `e <= R - s - 1` random multi-byte corruptions); when `s > R`, `recover`, `locate`, and `correct` return `CHEETAH_NEED_MORE_DATA` before decoding, and when `s <= R` with `2e + s > R`, standard bounded-distance decoding either returns `CHEETAH_UNCORRECTABLE` or converges to another valid codeword within radius `floor((R - s) / 2)` (see [math_details.md §5.1](math/06-shard-ec-syndromes.md#51-bounded-distance-mds-decoding-contract-d_min--r--1)). Pre-commit writable overlap validation and Mode-2 replay preflight ensure **zero bytes** of any caller shard buffer are mutated on failure, and surviving parity buffers are strictly read-only under `CHEETAH_CORRECT_DATA_ONLY`.
+- **Explicit ISA & Non-Temporal Store Policy:** Set `opts.cpu_isa` (default `CHEETAH_ISA_AUTO`), `opts.nt_policy` (`CHEETAH_NT_AUTO`, `CHEETAH_NT_OFF`, `CHEETAH_NT_ALWAYS`), `opts.spin_hold_us` (`0` = default `1,500 us`, `CHEETAH_SPIN_HOLD_OFF` = `0 us`), and inspect the active backend with `cheetah_detected_isa()` / `cheetah_plan_isa(plan)` / `cheetah_isa_name(isa)`.
 
 See [examples/basic_c_api.cpp](../examples/basic_c_api.cpp), [examples/cpp_example.cpp](../examples/cpp_example.cpp), and [examples/multithreaded_example.cpp](../examples/multithreaded_example.cpp) for complete runnable programs.
 
@@ -332,9 +335,9 @@ cheetah decode stripe_dir -o recovered.bin           # erasure decode + FNV-1a64
 
 ## Verification & Fuzzing
 
-- **Cross-ISA Wire Compatibility:** Bit-identical parity verified across C11/C++20, Python, Rust, Go, the `cheetah` CLI, and all **7 CPU ISAs** (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `NEON`, `Scalar`).
-- **Fixed-Width Public Types & ISA Isolation:** Public enums use explicit 32-bit widths (`sizeof(CheetahOptions) == 20 B`, `-fshort-enums` safe), and non-baseline SIMD instructions are strictly isolated inside runtime-dispatched leaf translation units.
-- **Opt-In Fuzzing (`CHEETAH_BUILD_FUZZERS=ON`):** Three OSS-Fuzz-ready Clang `libFuzzer` targets (`fuzz_cheetah_c_api`, `fuzz_cheetah_codec`, `fuzz_shard_ec`; see [fuzz/README.md](../fuzz/README.md)) plus native Go fuzzers (`FuzzCheetahRoundTrip`, `FuzzCheetahCorrect`) verified under ASan, UBSan, LSan, and TSan with zero crashes, races, leaks, or undefined behavior.
+- **Cross-ISA Wire Compatibility:** Bit-identical parity verified across C11/C++20, Python, Rust, Go, the `cheetah` CLI, and all **9 CPU ISAs** (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `ARMv9 SVE2`, `ARMv8.2 NEON+SHA3`, `ARMv8.0 NEON`, `Scalar`).
+- **Fixed-Width Public Types & ISA Isolation:** Public enums use explicit 32-bit widths (`sizeof(CheetahOptions) == 32 B` on LP64 / `28 B` on ILP32, `-fshort-enums` safe), and non-baseline SIMD instructions are strictly isolated inside runtime-dispatched leaf translation units (`27` `CHEETAH_2.0` C ABI exports).
+- **Opt-In Fuzzing (`CHEETAH_BUILD_FUZZERS=ON`):** Three OSS-Fuzz-ready Clang `libFuzzer` targets (`fuzz_cheetah_c_api`, `fuzz_cheetah_codec`, `fuzz_shard_ec`; see [fuzz/README.md](../fuzz/README.md)) verified under ASan, UBSan, LSan, and TSan with zero crashes, races, leaks, or undefined behavior.
 - **Security Policy:** See [SECURITY.md](../SECURITY.md).
 
 ---

@@ -3,7 +3,7 @@
 This guide explains the core mathematical ideas that let **Cheetah-RS** encode, repair, and self-heal Reed–Solomon stripes from **`2` to `16,777,216` ($`2^{24}`$) shards** at terabyte-per-second throughput with **zero extra parity bytes**.
 
 - **Want every theorem & proof step by step?** Read **[math_details.md](math_details.md)**.
-- **Want the 7-ISA SIMD kernels, cache tiling & Code-to-Math source map?** Read **[code_details.md](code_details.md)**.
+- **Want the 9-ISA SIMD kernels, cache tiling & Code-to-Math source map?** Read **[code_details.md](code_details.md)**.
 - **Want machine-checked Lean 4 proofs?** See **[proofs/tower_lch_shard_ec/](proofs/tower_lch_shard_ec/README.md)** (`35` proved theorems, `12` core definitions, Lean + Mathlib `v4.35.0-rc2`, multi-kernel verified via Lean, `nanoda`, and `con-ron`).
 
 ---
@@ -12,10 +12,10 @@ This guide explains the core mathematical ideas that let **Cheetah-RS** encode, 
 
 To protect $`K`$ equal-sized data shards $`D_0, \dots, D_{K-1}`$ (each $`S`$ bytes) against up to $`R`$ lost shards, Cheetah processes each 1-, 2-, or 4-byte symbol lane independently over a binary finite field $`\mathbb{F}_{2^b}`$ of size $`2^b \ge N = K + R`$.
 
-Assign $`N`$ distinct field elements $`\xi_0, \dots, \xi_{N-1}`$ to the $`K`$ data shards and $`R`$ parity shards (canonical wire formats include Generalized Reed–Solomon scaling on normalized Cauchy/LCH codes and a projective point at infinity on $`\mathbb{F}_{2^8}`$ RAID-6). A polynomial of degree $`\lt K`$ has $`K`$ coefficients and is uniquely fixed by its values at **any $`K`$ distinct points**:
+Assign $`N`$ distinct points $`\xi_0, \dots, \xi_{N-1}`$ and nonzero GRS column multipliers $`g_0, \dots, g_{N-1} \in \mathbb{F}_{2^b}^\times`$ ($`g_i = 1`$ unscaled, plus projective $`c_\infty = g_\infty [x^{K-1}] f(x)`$ at $`\xi = \infty`$ on $`\mathbb{F}_{2^8}`$ RAID-6). Every degree-$`\lt K`$ polynomial $`f(x)`$ is uniquely fixed by its scaled values $`c_i = g_i f(\xi_i)`$ at **any $`K`$ distinct points**:
 
 ```math
-f(\xi_k) = d_k \quad (0 \le k < K), \qquad p_r = f(\xi_{K+r}) \quad (0 \le r < R).
+g_k f(\xi_k) = d_k \quad (0 \le k < K), \qquad p_r = g_{K+r} f(\xi_{K+r}) \quad (0 \le r < R).
 ```
 
 Because two distinct polynomials of degree $`\lt K`$ cannot agree at $`K`$ points (their nonzero difference would have $`\ge K`$ roots), **any $`K`$ surviving shards** out of $`K + R`$ uniquely reconstruct $`f(x)`$ and every missing shard bit-for-bit. This attains the **Maximum Distance Separable (MDS)** bound with shard-level minimum distance $`d_{\min} = R + 1`$.
@@ -73,7 +73,7 @@ s_0(x) = x, \qquad s_{j+1}(x) = s_j(x)\big(s_j(x) \oplus \rho_j\big), \qquad \rh
 yields $`O(N(1 + \log\min(K, R)))`$ systematic coding through additive butterflies $`(x, y) \mapsto (x \oplus w y,\; x \oplus (w \oplus 1) y)`$ and zero-multiply formal derivatives ($`s'_j \equiv 1`$ whenever $`\rho_j = 1`$). Four key factorizations accelerate small-loss and high-rate regimes across both GFNI and portable non-GFNI backends:
 
 - **Stage-3 Dual-Accumulation & Single-Pass $`T = 16 / 64`$ Decode:** Composing each bulk block's top inverse butterfly with Block 0's zero-twiddle forward top butterfly merges both passes into $`A_{\mathrm{lo}} = \bigoplus_b ((1 \oplus w_b) L_b \oplus w_b H_b)`$, $`A_{\mathrm{hi}} = \bigoplus_b (w_b L_b \oplus (1 \oplus w_b) H_b)`$, $`P_{\mathrm{lo}} = F_8(0) A_{\mathrm{lo}}`$, $`P_{\mathrm{hi}} = F_8(8) A_{\mathrm{hi}}`$. On $`\mathbb{F}_{2^8}`$ decode ($`T \in \{16, 64\}`$), fusing bulk accumulation, $`\mathrm{IFFT}_0`$, and dirty-block recovery inside L1d eliminates slab round-trips.
-- **8-Way Barycentric Small-Loss Repair:** For $`1 \le e_D \le 12`$ ($`R \gt 1`$, $`2 e_D K \le 3 N_{\mathrm{par}}\max(1, t)`$) in $`\mathbb{F}_{2^8}`$ LCH, sharing each survivor load across 8 output accumulators avoids full FFT passes.
+- **8-Way Barycentric Small-Loss Repair:** For $`1 \le e_D \le 12`$ ($`24`$ at $`K \le 64`$) in $`\mathbb{F}_{2^8}`$ LCH and `PhiLCH16`, sharing survivor loads across 8 accumulators avoids full FFT passes.
 - **Deferred-Shear 256 / 512 / 1024-Shard Coset Grouping:** Factoring the inverse butterfly as $`B^{-1}(w \oplus h) = U(h) B^{-1}(w)`$ commutes upper-field shears $`\mathcal{U}_H = \prod_{j=j_0}^{\ell-1} U_j(\bar{s}_j(\omega_H))`$ outside cosets of size $`2^g`$ ($`g \in \{8, 9, 10\}`$, $`j_0 = g - 8`$):
   - **256-shard groups ($`g=8, j_0=0`$):** all local stages $`0 \dots \ell-1`$ run in pure $`\mathbb{F}_{2^8}`$.
   - **512-shard groups ($`g=9, j_0=1`$):** shifted stage $`0`$ plus pure-$`\mathbb{F}_{2^8}`$ stages $`1 \dots \ell-1`$.
@@ -130,9 +130,9 @@ On all affine GRS wire families, all $`R`$ power-sum syndromes extract strictly 
 \sigma(z) \, \tilde{S}(z) \equiv \Omega(z) \pmod{z^{R - s}}, \qquad \max(\deg \sigma,\; \deg \Omega + 1) \le \left\lfloor \frac{R - s}{2} \right\rfloor.
 ```
 
-Cheetah projects only the primary column $`p = 0`$ upfront (deferring extra columns to incremental residual deflation — extending live Path-B $`\lambda_{\mathrm{par}}`$ and retaining monotonic verified byte prefixes across retries) and dispatches through $`O(1)`$ Möbius ratio inversion ($`e = 1, s = 0`$: $`\rho = \frac{\mathrm{Syn}[1] R(0)}{\mathrm{Syn}[0] R(1)} \Rightarrow x_{j^*} = \frac{y_0 \oplus \rho y_1}{1 \oplus \rho}`$), Narrow-Prefix Stacked Hankel ($`e \le 4, s_D \le 8`$), closed forms ($`e \le 2`$), SIMD Prefix Berlekamp–Massey (`64`/`256`/`1024`), Prefix Half-GCD (`4096` $`\times 4`$ while $`p \le R'/3`$), and iterative Half-GCD ($`O(R' \log^2 R')`$), followed by strip-major single-barrier Path B repair.
+Cheetah projects column $`p = 0`$ upfront (deferring extra columns to incremental residual deflation) and dispatches via $`O(1)`$ Möbius ratio ($`e = 1, s = 0`$: $`\rho = \frac{\mathrm{Syn}[1] R(0)}{\mathrm{Syn}[0] R(1)} \Rightarrow x_{j^*} = \frac{y_0 \oplus \rho y_1}{1 \oplus \rho}`$), Narrow-Prefix Vandermonde/Hankel ($`e \le 4, s_D \le 8`$, $`h + 1 + s_D`$ fast prefix), closed forms ($`e \le 2`$), SIMD Prefix-BM (`64`/`256`/`1024`, plus opt-in collaborative `irs-BM` up to $`e \le R - s - 1`$), Prefix-HGCD (`4096` $`\times 4`$), and iterative Half-GCD ($`O(R' \log^2 R')`$).
 
-3. **100% Deterministic Root Finding & Zero-Silent-Miscorrection Verification:** Closed-form quadratic, Cardano-cubic (`0` *casus irreducibilis*), and Ferrari-quartic solvers handle $`L \le 4`$; Horner ($`N \le 256`$), Coordinate-Bit Subspace-GCD & $`\mathbb{F}_{2^{32}}/\mathbb{F}_{2^{16}}`$ Subfield-GCD ($`L \le 64`$, or $`L \le 128`$ on large $`\mathbb{F}_{2^{32}}`$ domains), and pruned coset LCH-FFTs handle $`L \ge 5`$, with basis-escape Cantor–Zassenhaus fallback. Checking the **full-stripe residual across all $`R`$ parity rows and all $`S`$ bytes** guarantees **zero silent miscorrection** inside $`2e + s \le R`$, and uncorrectable inputs leave caller buffers untouched.
+3. **Deterministic Root Finding, Buffer Immutability & Radius Caveat:** Closed-form quadratic, Cardano-cubic (`0` *casus irreducibilis*), and Ferrari-quartic solvers handle $`L \le 4`$; Horner ($`N \le 256`$), Subspace/Subfield-GCD ($`L \le 64`$ or $`128`$), and pruned coset LCH-FFTs handle $`L \ge 5`$ (CZ fallback). Full-stripe verification across all $`R`$ rows and $`S`$ bytes ensures **zero silent miscorrection** inside $`2e + s \le R`$; failed calls never mutate caller buffers, while inputs beyond $`2e + s \le R`$ return `CHEETAH_UNCORRECTABLE` or decode to another valid codeword within radius $`\lfloor(R - s)/2\rfloor`$.
 - *Full derivations & proofs:* **[Ch. 6 (§5)](docs/math/06-shard-ec-syndromes.md#5-shard-level-errors-and-erasures-grs-duals-syndrome-only-equivalence--fast-syndrome-extraction)**, **[Ch. 7 (§6)](docs/math/07-shard-ec-solvers-and-repair.md#6-native-packet-projection-adaptive-key-equation-solvers--2-phase-syndrome-domain-repair)**, and **[Ch. 7b](docs/math/07b-shard-ec-solvers-and-roots-proofs.md)**.
 
 ---

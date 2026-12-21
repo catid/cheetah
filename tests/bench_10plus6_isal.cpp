@@ -16,6 +16,67 @@
 
 #include "cheetah.h"
 
+#include <vector>
+// --- CHEETAH_2.0 test migration helpers ---
+namespace cheetah_test_v2 {
+inline size_t plan_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_ver_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_cor_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_upd_ws_bytes(const CheetahPlan* p, size_t s, uint32_t u) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline CheetahResult plan_create_s(uint32_t k, uint32_t r, size_t s,
+                                   const CheetahOptions* opts, CheetahPlan** out) noexcept {
+    CheetahOptions o = opts ? *opts : cheetah_options_default();
+    o.hint_shard_bytes = (s <= 0xFFFFFFFFu) ? static_cast<uint32_t>(s) : 0u;
+    if (o.engine == CHEETAH_ENGINE_PHILCH16 && (k + r > 65536u)) {
+        o.engine = CHEETAH_ENGINE_PHILCH32;
+    }
+    return cheetah_plan_create(k, r, &o, out);
+}
+inline CheetahResult plan_decode_s(const CheetahPlan* p, size_t s,
+                                   const void* const* orig_in, const void* const* rec_in,
+                                   void* const* out_orig, void* const* out_rec,
+                                   uint32_t rflags, void* ws, size_t ws_bytes) noexcept {
+    const uint32_t K = cheetah_plan_original_count(p);
+    const uint32_t R = cheetah_plan_recovery_count(p);
+    std::vector<void*> shards(K + R, nullptr);
+    std::vector<uint8_t> erased(K + R, 0u);
+    for (uint32_t i = 0u; i < K; ++i) {
+        if (orig_in[i] != nullptr) shards[i] = const_cast<void*>(orig_in[i]);
+        else { shards[i] = out_orig ? out_orig[i] : nullptr; erased[i] = 1u; }
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (rec_in && rec_in[r] != nullptr) shards[K + r] = const_cast<void*>(rec_in[r]);
+        else {
+            shards[K + r] = ((rflags & CHEETAH_RECOVER_ALL) != 0u && out_rec) ? out_rec[r] : nullptr;
+            erased[K + r] = 1u;
+        }
+    }
+    return cheetah_plan_recover(p, s, shards.data(), erased.data(), rflags, ws, ws_bytes);
+}
+inline CheetahResult plan_decode_data(const CheetahPlan* p, size_t s,
+                                      const void* const* orig_in, const void* const* rec_in,
+                                      void* const* out_orig, void* ws, size_t ws_bytes) noexcept {
+    return plan_decode_s(p, s, orig_in, rec_in, out_orig, nullptr, CHEETAH_RECOVER_DATA_ONLY, ws, ws_bytes);
+}
+}  // namespace cheetah_test_v2
+
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -418,10 +479,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (cheetah_init() != CHEETAH_SUCCESS) {
-        std::fprintf(stderr, "ERROR: cheetah_init failed\n");
-        return 1;
-    }
 
     const std::vector<int> initial_cpus = get_initial_allowed_cpus();
     const uint32_t eff_mt = std::min<uint32_t>(
@@ -648,13 +705,13 @@ int main(int argc, char** argv) {
                     opts.cpu_isa = ct.isa;
                     opts.num_threads = nt;
                     CheetahPlan* plan = nullptr;
-                    if (cheetah_plan_create(kK, kR, S, &opts, &plan) != CHEETAH_SUCCESS) {
+                    if (cheetah_test_v2::plan_create_s(kK, kR, S, &opts, &plan) != CHEETAH_SUCCESS) {
                         std::fprintf(stderr, "ERROR: cheetah_plan_create failed (%s)\n", ct.name);
                         return 1;
                     }
-                    const size_t ws_b = std::max<size_t>(64u, cheetah_plan_workspace_bytes(plan, S));
+                    const size_t ws_b = std::max<size_t>(64u, cheetah_test_v2::plan_ws_bytes(plan, S));
                     void* ws = cheetah_alloc_aligned(ws_b);
-                    const size_t upd_ws_b = cheetah_plan_update_workspace_bytes(plan, S, 1u);
+                    const size_t upd_ws_b = cheetah_test_v2::plan_upd_ws_bytes(plan, S, 1u);
                     if (upd_ws_b != 0u) {
                         std::fprintf(stderr, "ERROR: expected 0 B update workspace on 10+6 U=1, got %zu\n", upd_ws_b);
                         return 1;
@@ -678,7 +735,7 @@ int main(int argc, char** argv) {
                         for (uint32_t r = 0u; r < kR; ++r) avail_p[r] = par_slab + r * S;
                         rec_d[0] = rec_slab;
                         std::memset(rec_slab, 0xA5, S);
-                        if (cheetah_plan_decode(plan, S, avail_d, avail_p, rec_d, ws, ws_b) != CHEETAH_SUCCESS ||
+                        if (cheetah_test_v2::plan_decode_data(plan, S, avail_d, avail_p, rec_d, ws, ws_b) != CHEETAH_SUCCESS ||
                             std::memcmp(rec_slab, data_slab, S) != 0) {
                             std::fprintf(stderr, "ERROR: Cheetah 1-loss bit-exact check failed (%s)\n", ct.name);
                             return 1;
@@ -689,7 +746,7 @@ int main(int argc, char** argv) {
                             rec_d[d]   = (d < 6u) ? (rec_slab + d * S) : nullptr;
                         }
                         std::memset(rec_slab, 0x5A, 6u * S);
-                        if (cheetah_plan_decode(plan, S, avail_d, avail_p, rec_d, ws, ws_b) != CHEETAH_SUCCESS) return 1;
+                        if (cheetah_test_v2::plan_decode_data(plan, S, avail_d, avail_p, rec_d, ws, ws_b) != CHEETAH_SUCCESS) return 1;
                         for (uint32_t d = 0u; d < 6u; ++d) {
                             if (std::memcmp(rec_slab + d * S, data_slab + d * S, S) != 0) {
                                 std::fprintf(stderr, "ERROR: Cheetah 6-loss bit-exact check failed (%s)\n", ct.name);
@@ -700,11 +757,11 @@ int main(int argc, char** argv) {
                         void* p0[kR];
                         for (uint32_t r = 0u; r < kR; ++r) p0[r] = rec_slab + r * S;
                         for (uint32_t r = 0u; r < kR; ++r) std::memcpy(p0[r], par_slab + r * S, S);
-                        if (cheetah_plan_update_parity(plan, S, 0u, data_slab, new0_slab, p0, nullptr, 0u) !=
+                        if (([&]() { CheetahParityUpdate u{data_slab, new0_slab, 0u}; return cheetah_plan_update_parity(plan, S, &u, 1u, p0, nullptr, 0u); }()) !=
                             CHEETAH_SUCCESS) {
                             return 1;
                         }
-                        if (cheetah_plan_update_parity_delta(plan, S, 0u, del0_slab, p0, nullptr, 0u) !=
+                        if (([&]() { CheetahParityUpdate u{nullptr, del0_slab, 0u}; return cheetah_plan_update_parity(plan, S, &u, 1u, p0, nullptr, 0u); }()) !=
                             CHEETAH_SUCCESS) {
                             return 1;
                         }
@@ -765,7 +822,7 @@ int main(int argc, char** argv) {
                         for (uint32_t d = 1u; d < kK; ++d) avail_d[d] = data_slab + (sl * kK + d) * S;
                         for (uint32_t r = 0u; r < kR; ++r) avail_p[r] = par_slab + (sl * kR + r) * S;
                         rec_d[0] = rec_slab + sl * kR * S;
-                        (void)cheetah_plan_decode(plan, S, avail_d, avail_p, rec_d, ws, ws_b);
+                        (void)cheetah_test_v2::plan_decode_data(plan, S, avail_d, avail_p, rec_d, ws, ws_b);
                     });
 
                     time_cheetah_op("decode_6loss", [&](size_t sl, size_t) {
@@ -777,7 +834,7 @@ int main(int argc, char** argv) {
                             rec_d[d]   = (d < 6u) ? (rec_slab + (sl * kR + d) * S) : nullptr;
                         }
                         for (uint32_t r = 0u; r < kR; ++r) avail_p[r] = par_slab + (sl * kR + r) * S;
-                        (void)cheetah_plan_decode(plan, S, avail_d, avail_p, rec_d, ws, ws_b);
+                        (void)cheetah_test_v2::plan_decode_data(plan, S, avail_d, avail_p, rec_d, ws, ws_b);
                     });
 
                     time_cheetah_op("decode_random", [&](size_t sl, size_t seq) {
@@ -797,21 +854,21 @@ int main(int argc, char** argv) {
                         for (uint32_t r = 0u; r < kR; ++r) {
                             avail_p[r] = (rp.erased[kK + r] != 0u) ? nullptr : (par_slab + (sl * kR + r) * S);
                         }
-                        (void)cheetah_plan_decode(plan, S, avail_d, avail_p, rec_d, ws, ws_b);
+                        (void)cheetah_test_v2::plan_decode_data(plan, S, avail_d, avail_p, rec_d, ws, ws_b);
                     });
 
                     time_cheetah_op("update_parity", [&](size_t sl, size_t) {
                         void* p_io[kR];
                         for (uint32_t r = 0u; r < kR; ++r) p_io[r] = par_slab + (sl * kR + r) * S;
-                        (void)cheetah_plan_update_parity(
-                            plan, S, 0u, data_slab + (sl * kK) * S, new0_slab + sl * S, p_io, nullptr, 0u);
+                        CheetahParityUpdate u{data_slab + (sl * kK) * S, new0_slab + sl * S, 0u};
+                        (void)cheetah_plan_update_parity(plan, S, &u, 1u, p_io, nullptr, 0u);
                     });
 
                     time_cheetah_op("update_parity_delta", [&](size_t sl, size_t) {
                         void* p_io[kR];
                         for (uint32_t r = 0u; r < kR; ++r) p_io[r] = par_slab + (sl * kR + r) * S;
-                        (void)cheetah_plan_update_parity_delta(
-                            plan, S, 0u, del0_slab + sl * S, p_io, nullptr, 0u);
+                        CheetahParityUpdate u{nullptr, del0_slab + sl * S, 0u};
+                        (void)cheetah_plan_update_parity(plan, S, &u, 1u, p_io, nullptr, 0u);
                     });
 
                     cheetah_free_aligned(ws);

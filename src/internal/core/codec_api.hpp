@@ -439,14 +439,7 @@ struct ScheduleConfig {
     uint32_t num_threads = 1;
     ParallelStrategy parallel_strategy = ParallelStrategy::ShardChunkParallel;
     AlgebraicBasis basis{};
-    // Normalized legacy schedule snapshot for +0 B all-S' workspace clamping (C-2a).
-    bool             has_legacy_schedule   = false;
-    uint32_t         legacy_num_threads    = 1;
-    uint32_t         legacy_chunk_bytes    = 4096;
-    uint32_t         legacy_l2_tile_shards = 0;
-    uint32_t         legacy_l3_tile_shards = 0;
-    bool             legacy_use_smt        = false;
-    ParallelStrategy legacy_strategy       = ParallelStrategy::SingleThread;
+    uint8_t          nt_policy             = 0;  // 0 = AUTO, 1 = OFF, 2 = ALWAYS
 };
 
 // Reusable 64-byte aligned scratch workspace owned by the caller so hot encode/decode
@@ -556,6 +549,7 @@ public:
     virtual const char* name() const noexcept = 0;
     virtual CodecFamily family() const noexcept = 0;
     virtual const ScheduleConfig& config() const noexcept = 0;
+    virtual void set_nt_policy(uint8_t policy) noexcept { (void)policy; }
 
     // Required external shard pointer alignment (1 byte in v1.1+) and field-granular shard size.
     virtual size_t min_shard_alignment() const noexcept { return 1u; }
@@ -579,8 +573,8 @@ public:
                                PinnedThreadPool* pool = nullptr) const = 0;
 
     // Internal-only prevalidated systematic encode fastpath for `cheetah_plan_encode`:
-    // Caller guarantees `shard_bytes > 0` (64B-aligned), all shard pointers are non-NULL,
-    // 64B-aligned, span-valid, and disjoint from workspace/outputs, and `workspace` satisfies
+    // Caller guarantees `shard_bytes > 0` (divisible by `shard_size_granularity()`), all shard pointers are non-NULL,
+    // min_shard_alignment()-aligned (1B), span-valid, and disjoint from workspace/outputs, and `workspace` satisfies
     // `workspace_bytes(shard_bytes)`.
     // When `data_u8 != nullptr && par_u8 != nullptr`, codec may use them directly; otherwise
     // codec may read `data_vp` / `par_vp` directly (zero O(K) staging copy into workspace!).
@@ -653,7 +647,7 @@ public:
     // If `prevalidated == false`, concrete overrides MUST validate every entry in
     // `original_data[0..K-1]` and `recovery_data[0..R-1]` (non-NULL and `min_shard_alignment()`
     // aligned) before dispatch. If `prevalidated == true`, caller guarantees all entries are
-    // already validated non-NULL and 64B-aligned.
+    // already validated non-NULL and min_shard_alignment()-aligned (1B).
     // Sets `out_match = true` iff all parity bytes match.
     // On mismatch, workers synchronize cleanly at tile boundaries before early exit.
     virtual CodecStatus verify_fused(const void* const* original_data,
@@ -714,7 +708,7 @@ public:
     //     when `packet_bytes == 128`). When `total_shard_bytes == 0u`, the caller MUST
     //     independently guarantee that a 64B-mod-128 GF32 slice is strictly terminal.
     //   - Once `preflight_encode_slice_zero_null()` returns `true` (and Pass 1 succeeded
-    //     on every dirty tile), `encode_slice_zero_null_noexcept()` MUST execute
+    //     on every dirty tile), `zero_null_slice_par_noexcept()` MUST execute
     //     deterministically with zero heap allocations, zero thrown exceptions, and
     //     infallible `CodecStatus::Ok` completion on all built-in engines.
     static CHEETAH_NOINLINE bool query_preflight_wire_pkt(const IErasureCodec* self,

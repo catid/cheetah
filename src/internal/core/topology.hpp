@@ -331,11 +331,13 @@ public:
     PinnedThreadPool(int num_threads,
                      PinningPolicy policy = PinningPolicy::PhysicalPackedByCcd,
                      const HardwareTopology* topo = nullptr,
-                     bool pin_caller_thread = true);
+                     bool pin_caller_thread = true,
+                     uint32_t spin_hold_us = 0u);
 
     explicit PinnedThreadPool(const std::vector<int>& explicit_cpus,
                               const HardwareTopology* topo = nullptr,
-                              bool pin_caller_thread = true);
+                              bool pin_caller_thread = true,
+                              uint32_t spin_hold_us = 0u);
 
     ~PinnedThreadPool();
 
@@ -611,6 +613,7 @@ private:
 #endif
 
     uint32_t num_threads_ = 1;
+    uint64_t spin_hold_ns_ = 1500000ULL;
     uint32_t num_active_ccds_ = 1;
     uint32_t online_cpus_ = 1;
     int slot0_hw_ccd_ = -1;

@@ -29,9 +29,9 @@ per-TU ISA isolation and public C ABI contracts (BUG-28, BUG-29, BUG-30):
      (zero GFNI/BMI/POPCNT/FMA/F16C/AVX512CD/VBMI*/VNNI/IFMA/BF16/FP16/VAES/VPCLMULQDQ),
      and ``avx512_gfni`` (zero FMA/F16C/AVX512CD/VBMI*/VNNI/IFMA/BF16/FP16/VAES/VPCLMULQDQ;
      runtime CPUID uniformly gates AVX-512 tiers on ``AVX512F+DQ+BW+VL`` across compilers).
-3. Exact 38/38 public C ABI symbol audit (33 CHEETAH_1.0 + 5 CHEETAH_1.1):
+3. Exact 27/27 public C ABI symbol audit (CHEETAH_2.0):
    - Cross-checks ``include/cheetah.h`` ``CHEETAH_EXPORT`` declarations against
-     ``CMakeLists.txt`` ``_cheetah_exported_symbols`` (exact 38 symbols).
+     ``CMakeLists.txt`` ``_cheetah_exported_symbols`` (exact 27 symbols).
    - When ``libcheetah.so`` is present (or ``--require-shared``), verifies dynamic exports
      match 1-to-1 with zero extra/non-``cheetah_*`` exports and zero GNU IFUNC leaks.
 4. Hooks-OFF / Pool-Diag-OFF symbol hygiene (auto-detected from ``CMakeCache.txt`` or
@@ -325,14 +325,7 @@ MACHO_FAT_CIGAM = 0xBEBAFECA
 MACHO_CPU_TYPE_X86_64 = 0x01000007
 MACHO_CPU_TYPE_ARM64 = 0x0100000C
 
-EXPECTED_V1_1_EXPORTS = frozenset({
-    "cheetah_plan_granularity",
-    "cheetah_plan_update_workspace_bytes",
-    "cheetah_plan_update_parity",
-    "cheetah_plan_update_parity_delta",
-    "cheetah_plan_update_parity_batch",
-})
-EXPECTED_PUBLIC_EXPORT_COUNT = 38
+EXPECTED_PUBLIC_EXPORT_COUNT = 27
 
 
 def run_cmd(cmd: Sequence[str]) -> str:
@@ -1324,7 +1317,7 @@ def audit_shared_library(
                     continue
                 if cols[1] == "T" and sym.startswith("cheetah_"):
                     defined_cheetah.append(sym)
-                    exp_ver = "CHEETAH_1.1" if sym in EXPECTED_V1_1_EXPORTS else "CHEETAH_1.0"
+                    exp_ver = "CHEETAH_2.0"
                     if ver != exp_ver:
                         version_errors.append(f"{raw_sym} (expected @@{exp_ver})")
                 else:
@@ -1371,6 +1364,10 @@ def audit_linked_elf(
     is_macho_elf = is_macho_binary(elf_path)
     nm_bin = find_nm_tool(arch, is_macho=is_macho_elf)
     objdump_bin = verify_simd_spills.find_objdump_for_target(elf_path)
+    if arch == "arm64" and "llvm-objdump" not in Path(objdump_bin).name:
+        opt_llvm = find_llvm_objdump_optional()
+        if opt_llvm:
+            objdump_bin = opt_llvm
     nm_bins: List[str] = [nm_bin]
     if "llvm-objdump" in Path(objdump_bin).name:
         sibling_nm = shutil.which(Path(objdump_bin).name.replace("llvm-objdump", "llvm-nm"))
@@ -2936,7 +2933,7 @@ def run_audit(args: argparse.Namespace) -> int:
         for ma in manifest_arches:
             diag_checked = audit_diag_off_symbols(arts, errors, arch=ma)
 
-    # Exact 38/38 public C ABI header/CMake + libcheetah.so/.dylib audit across every slice
+    # Exact 27/27 public C ABI header/CMake + libcheetah.so/.dylib audit across every slice
     header_exports = parse_header_exports(source_dir / "include" / "cheetah.h")
     cmake_exports = parse_cmake_exports(source_dir / "CMakeLists.txt")
     if header_exports != cmake_exports:
@@ -3102,7 +3099,7 @@ def run_object_map_audit(tsv_path: Path, verbose: bool) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Manifest-driven x86-64 & ARM64 ELF/Mach-O ISA purity, spill & 38/38 C ABI symbol auditor for Cheetah (POSIX ELF & Apple Mach-O scope)."
+        description="Manifest-driven x86-64 & ARM64 ELF/Mach-O ISA purity, spill & 27/27 C ABI symbol auditor for Cheetah (POSIX ELF & Apple Mach-O scope)."
     )
     parser.add_argument(
         "build_dir_pos",

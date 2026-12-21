@@ -113,6 +113,8 @@ inline uint32_t isa_tier_from_portable_table(const PortableKernelTable* kt) noex
     if (std::strcmp(kt->isa_name, "AVX512") == 0) return static_cast<uint32_t>(CHEETAH_ISA_AVX512);
     if (std::strcmp(kt->isa_name, "AVX2") == 0) return static_cast<uint32_t>(CHEETAH_ISA_AVX2);
     if (std::strcmp(kt->isa_name, "SSSE3") == 0) return static_cast<uint32_t>(CHEETAH_ISA_SSSE3);
+    if (std::strcmp(kt->isa_name, "SVE2") == 0) return static_cast<uint32_t>(CHEETAH_ISA_SVE2);
+    if (std::strcmp(kt->isa_name, "NEON_SHA3") == 0) return static_cast<uint32_t>(CHEETAH_ISA_NEON_SHA3);
     if (std::strcmp(kt->isa_name, "NEON") == 0) return static_cast<uint32_t>(CHEETAH_ISA_NEON);
     return static_cast<uint32_t>(CHEETAH_ISA_SCALAR);
 }
@@ -514,7 +516,7 @@ public:
     CodecStatus encode(const uint8_t* const* data_shards,
                        uint8_t* const* parity_shards,
                        size_t shard_bytes,
-                       CodecWorkspace&,
+                       CodecWorkspace& ws,
                        PinnedThreadPool* pool) const override {
         if (cfg_.M == 0u || shard_bytes == 0u) return CodecStatus::Ok;
         if (!data_shards || !parity_shards) return CodecStatus::InvalidArguments;
@@ -524,6 +526,18 @@ public:
         for (uint32_t r = 0; r < cfg_.M; ++r) {
             if (!parity_shards[r]) return CodecStatus::InvalidArguments;
         }
+        return encode_prevalidated(data_shards, nullptr, parity_shards, nullptr, shard_bytes, ws, pool);
+    }
+
+    CodecStatus encode_prevalidated(const uint8_t* const* data_shards,
+                                    const void* const*,
+                                    uint8_t* const* parity_shards,
+                                    void* const*,
+                                    size_t shard_bytes,
+                                    CodecWorkspace&,
+                                    PinnedThreadPool* pool) const override {
+        if (!data_shards || !parity_shards) return CodecStatus::UnsupportedConfig;
+        if (cfg_.M == 0u || shard_bytes == 0u) return CodecStatus::Ok;
 
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
         const bool is_avx2_kt = (kt_ == &get_portable_kernels_avx2());
@@ -1409,7 +1423,7 @@ public:
     CodecStatus encode(const uint8_t* const* data_shards,
                        uint8_t* const* parity_shards,
                        size_t shard_bytes,
-                       CodecWorkspace&,
+                       CodecWorkspace& ws,
                        PinnedThreadPool* pool) const override {
         if ((shard_bytes & 1u) != 0u) return CodecStatus::InvalidArguments;
         if (cfg_.M == 0u || shard_bytes == 0u) return CodecStatus::Ok;
@@ -1420,6 +1434,19 @@ public:
         for (uint32_t r = 0; r < cfg_.M; ++r) {
             if (!parity_shards[r]) return CodecStatus::InvalidArguments;
         }
+        return encode_prevalidated(data_shards, nullptr, parity_shards, nullptr, shard_bytes, ws, pool);
+    }
+
+    CodecStatus encode_prevalidated(const uint8_t* const* data_shards,
+                                    const void* const*,
+                                    uint8_t* const* parity_shards,
+                                    void* const*,
+                                    size_t shard_bytes,
+                                    CodecWorkspace&,
+                                    PinnedThreadPool* pool) const override {
+        if ((shard_bytes & 1u) != 0u) return CodecStatus::InvalidArguments;
+        if (!data_shards || !parity_shards) return CodecStatus::UnsupportedConfig;
+        if (cfg_.M == 0u || shard_bytes == 0u) return CodecStatus::Ok;
 
         size_t cb = std::min<size_t>(cfg_.chunk_bytes, 4096u);
         static constexpr uint8_t kOne = 1u;
@@ -2624,13 +2651,7 @@ public:
     size_t workspace_bytes(size_t shard_bytes) const noexcept override {
         if (M_ == 0u || shard_bytes == 0u) return 0u;
         const size_t raw_ws = workspace_bytes_for(shard_bytes, cfg_.num_threads, cfg_.chunk_bytes);
-        if (cfg_.has_legacy_schedule) {
-            const uint32_t leg_chunk = static_cast<uint32_t>(clamp_tile_bytes(cfg_.legacy_chunk_bytes));
-            const size_t leg_ws = workspace_bytes_for(shard_bytes, cfg_.legacy_num_threads, leg_chunk);
-            if (leg_ws != kWorkspaceOverflow) {
-                return std::min<size_t>(raw_ws, leg_ws);
-            }
-        }
+
         return raw_ws;
     }
 
@@ -2661,6 +2682,18 @@ public:
             if (!parity_shards[r]) return CodecStatus::InvalidArguments;
         }
         return encode_internal(data_shards, parity_shards, nullptr, shard_bytes, workspace, pool);
+    }
+
+    CodecStatus encode_prevalidated(const uint8_t* const* data_u8,
+                                    const void* const*,
+                                    uint8_t* const* par_u8,
+                                    void* const*,
+                                    size_t shard_bytes,
+                                    CodecWorkspace& workspace,
+                                    PinnedThreadPool* pool) const override {
+        if (!data_u8 || !par_u8) return CodecStatus::UnsupportedConfig;
+        if (M_ == 0u || shard_bytes == 0u) return CodecStatus::Ok;
+        return encode_internal(data_u8, par_u8, nullptr, shard_bytes, workspace, pool);
     }
 
     CodecStatus decode(uint8_t* const* shards,
@@ -3688,9 +3721,7 @@ private:
         uint8_t* slab_base = ws.data() + meta;
         const size_t avail = ws.capacity_bytes() - meta;
         uint32_t nt = (pool && pool->num_threads() > 1u) ? pool->num_threads() : 1u;
-        if (cfg_.has_legacy_schedule) {
-            nt = std::min<uint32_t>(nt, std::max<uint32_t>(1u, cfg_.num_threads));
-        }
+
         const size_t max_nt_fit = (min_sb > 0u) ? (avail / min_sb) : size_t{1u};
         if (max_nt_fit < static_cast<size_t>(nt)) {
             nt = static_cast<uint32_t>(std::max<size_t>(size_t{1u}, max_nt_fit));
@@ -4983,13 +5014,7 @@ public:
         if (M_ == 0u || shard_bytes == 0u) return 0u;
         if ((shard_bytes & size_t{1u}) != 0u) return kWorkspaceOverflow;
         const size_t raw_ws = workspace_bytes_for(shard_bytes, cfg_.num_threads, cfg_.chunk_bytes);
-        if (cfg_.has_legacy_schedule) {
-            const uint32_t leg_chunk = static_cast<uint32_t>(clamp_tile_bytes(cfg_.legacy_chunk_bytes));
-            const size_t leg_ws = workspace_bytes_for(shard_bytes, cfg_.legacy_num_threads, leg_chunk);
-            if (leg_ws != kWorkspaceOverflow) {
-                return std::min<size_t>(raw_ws, leg_ws);
-            }
-        }
+
         return raw_ws;
     }
 
@@ -5022,6 +5047,19 @@ public:
             if (!parity_shards[r]) return CodecStatus::InvalidArguments;
         }
         return encode_internal(data_shards, parity_shards, nullptr, shard_bytes, workspace, pool);
+    }
+
+    CodecStatus encode_prevalidated(const uint8_t* const* data_u8,
+                                    const void* const*,
+                                    uint8_t* const* par_u8,
+                                    void* const*,
+                                    size_t shard_bytes,
+                                    CodecWorkspace& workspace,
+                                    PinnedThreadPool* pool) const override {
+        if ((shard_bytes & 1u) != 0u) return CodecStatus::InvalidArguments;
+        if (!data_u8 || !par_u8) return CodecStatus::UnsupportedConfig;
+        if (M_ == 0u || shard_bytes == 0u) return CodecStatus::Ok;
+        return encode_internal(data_u8, par_u8, nullptr, shard_bytes, workspace, pool);
     }
 
     CodecStatus decode(uint8_t* const* shards,
@@ -5724,9 +5762,7 @@ private:
         uint8_t* slab_base = ws.data() + meta;
         const size_t avail = ws.capacity_bytes() - meta;
         uint32_t nt = (pool && pool->num_threads() > 1u) ? pool->num_threads() : 1u;
-        if (cfg_.has_legacy_schedule) {
-            nt = std::min<uint32_t>(nt, std::max<uint32_t>(1u, cfg_.num_threads));
-        }
+
         const size_t max_nt_fit = (min_sb > 0u) ? (avail / min_sb) : size_t{1u};
         if (max_nt_fit < static_cast<size_t>(nt)) {
             nt = static_cast<uint32_t>(std::max<size_t>(size_t{1u}, max_nt_fit));
@@ -7068,17 +7104,15 @@ const PortableKernelTable* get_portable_kernels_for_isa(CheetahCpuIsa isa) noexc
 #endif
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON:
-# if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
-            if (cheetah_internal::arm64_has_sve2()) {
-                return &get_portable_kernels_sve2();
-            }
-# endif
-# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
-            if (cheetah_internal::arm64_has_sha3()) {
-                return &get_portable_kernels_neon_sha3();
-            }
-# endif
             return &get_portable_kernels_neon_armv80();
+# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
+        case CHEETAH_ISA_NEON_SHA3:
+            return cheetah_internal::arm64_has_sha3() ? &get_portable_kernels_neon_sha3() : nullptr;
+# endif
+# if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
+        case CHEETAH_ISA_SVE2:
+            return cheetah_internal::arm64_has_sve2() ? &get_portable_kernels_sve2() : nullptr;
+# endif
 #endif
         default:
             return nullptr;

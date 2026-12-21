@@ -1,21 +1,16 @@
-CHEETAH_1.0 {
+CHEETAH_2.0 {
   global:
-    cheetah_init;
-    cheetah_is_supported;
     cheetah_detected_isa;
     cheetah_options_default;
     cheetah_result_string;
     cheetah_engine_name;
     cheetah_isa_name;
     cheetah_alignment;
-    cheetah_granularity;
     cheetah_alloc_aligned;
     cheetah_free_aligned;
-    cheetah_encode_work_count;
-    cheetah_decode_work_count;
-    cheetah_workspace_bytes;
-    cheetah_encode;
-    cheetah_decode;
+    cheetah_thread_pool_create;
+    cheetah_thread_pool_destroy;
+    cheetah_thread_pool_num_threads;
     cheetah_plan_create;
     cheetah_plan_destroy;
     cheetah_plan_engine;
@@ -24,24 +19,14 @@ CHEETAH_1.0 {
     cheetah_plan_original_count;
     cheetah_plan_recovery_count;
     cheetah_plan_num_threads;
-    cheetah_plan_workspace_bytes;
+    cheetah_plan_granularity;
+    cheetah_plan_scratch_bytes;
     cheetah_plan_encode;
-    cheetah_plan_decode;
-    cheetah_plan_decode_ex;
-    cheetah_plan_verify_workspace_bytes;
+    cheetah_plan_recover;
     cheetah_plan_verify;
-    cheetah_plan_correct_workspace_bytes;
     cheetah_plan_locate;
     cheetah_plan_correct;
+    cheetah_plan_update_parity;
   local:
     *;
 };
-
-CHEETAH_1.1 {
-  global:
-    cheetah_plan_granularity;
-    cheetah_plan_update_workspace_bytes;
-    cheetah_plan_update_parity;
-    cheetah_plan_update_parity_delta;
-    cheetah_plan_update_parity_batch;
-} CHEETAH_1.0;

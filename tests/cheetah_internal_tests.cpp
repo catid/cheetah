@@ -168,7 +168,8 @@ const cheetah_core::r2b32::R2B32KernelTable* select_best_r2b32_kt() noexcept {
     opts.num_threads = 1u;
     CheetahPlan* plan = nullptr;
     CheetahCpuIsa isa = CHEETAH_ISA_SCALAR;
-    CHECK(cheetah_plan_create(8u, 2u, 64u, &opts, &plan) == CHEETAH_SUCCESS && plan != nullptr);
+    opts.hint_shard_bytes = 64u;
+    CHECK(cheetah_plan_create(8u, 2u, &opts, &plan) == CHEETAH_SUCCESS && plan != nullptr);
     isa = cheetah_plan_isa(plan);
     cheetah_plan_destroy(plan);
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
@@ -825,10 +826,6 @@ void test_cycle1_regime1_mt_bary8_and_direct_nt(const cheetah_core::HardwareTopo
             ScheduleConfig sc_mt =
                 make_default_regime1_config(N, K, StageRadix::Radix8,
                                             ParallelStrategy::ShardChunkParallel, pool_t, 4096u);
-            sc_mt.has_legacy_schedule = true;
-            sc_mt.legacy_num_threads = leg_t;
-            sc_mt.legacy_chunk_bytes = 64u;
-            sc_mt.legacy_strategy = ParallelStrategy::ShardChunkParallel;
 
             std::vector<std::unique_ptr<IErasureCodec>> codecs;
             if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
@@ -1104,7 +1101,8 @@ void test_cycle2_t16_dual_acc_stack_slab_and_ccd_caps(const cheetah_core::Hardwa
             opts.engine = CHEETAH_ENGINE_GF256_LCH;
             opts.num_threads = 0u;
             CheetahPlan* plan = nullptr;
-            CHECK(cheetah_plan_create(K, R, S, &opts, &plan) == CHEETAH_SUCCESS);
+            opts.hint_shard_bytes = static_cast<uint32_t>(S);
+            CHECK(cheetah_plan_create(K, R, &opts, &plan) == CHEETAH_SUCCESS);
             CHECK(plan != nullptr);
             CHECK(cheetah_plan_num_threads(plan) <= max_ccd_cores);
             cheetah_plan_destroy(plan);
@@ -1246,10 +1244,6 @@ void test_cycle2_t16_dual_acc_stack_slab_and_ccd_caps(const cheetah_core::Hardwa
 
             ScheduleConfig sc_mt = make_default_regime1_config(
                 N, K, StageRadix::Radix8, ParallelStrategy::ShardChunkParallel, odd_t, 4096u);
-            sc_mt.has_legacy_schedule = true;
-            sc_mt.legacy_num_threads = 1u;
-            sc_mt.legacy_chunk_bytes = 64u;
-            sc_mt.legacy_strategy = ParallelStrategy::SingleThread;
 
             std::vector<std::unique_ptr<IErasureCodec>> codecs;
             if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
@@ -1365,7 +1359,6 @@ void test_cycle2_t16_dual_acc_stack_slab_and_ccd_caps(const cheetah_core::Hardwa
 }  // namespace
 
 int main() {
-    CHECK(cheetah_init() == CHEETAH_SUCCESS);
     const cheetah_core::r2b32::R2B32KernelTable* kt = select_best_r2b32_kt();
     const cheetah_core::HardwareTopology eff_topo =
         cheetah_core::filter_topology_by_affinity(cheetah_core::discover_topology());

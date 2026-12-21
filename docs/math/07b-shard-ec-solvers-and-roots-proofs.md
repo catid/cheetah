@@ -63,13 +63,13 @@ Extracting checked $`u^3 = U_1`$ and $`v = p / u`$ returns $`x_j = a \oplus \zet
 
 In $`\mathbb{F}_{2^{2k}} = \mathbb{F}_{2^k}[w]/(w^2 + w + \alpha_k)`$, inverting squaring $`(x_0 + x_1 w)^2 = (x_0^2 \oplus \alpha_k x_1^2) + x_1^2 w`$ costs one half-width multiply: $`x_1 = \sqrt{y_1}`$, $`x_0 = \sqrt{y_0 \oplus \alpha_k y_1}`$.
 
-To solve $`f(X) = X^4 + a X^3 + b X^2 + c X + d = 0`$: if $`d = 0`$, require $`c \ne 0`$ and reduce to $`L = 3`$. When $`a \ne 0`$, find the unique root $`h`$ of $`f'(h) = a h^2 \oplus c = 0`$ via $`h_2 = c / a`$, $`h = \sqrt{h_2}`$, $`f(h) = h_2^2 \oplus b h_2 \oplus d`$ (reject if $`f(h) = 0`$). Substituting $`X = h \oplus Z^{-1}`$ eliminates the cubic term, giving the depressed quartic $`Z^4 + p Z^2 + q Z + r = 0`$ with
+To solve $`f(X) = X^4 + a X^3 + b X^2 + c X + d = 0`$: if $`d = 0`$, require $`c \ne 0`$ and reduce to $`L = 3`$. When $`a = 0`$, $`f`$ is already depressed ($`Z = X`$). When $`a \ne 0`$, find the unique root $`h`$ of $`f'(h) = a h^2 \oplus c = 0`$ via $`h_2 = c / a`$, $`h = \sqrt{h_2}`$, $`f(h) = h_2^2 \oplus b h_2 \oplus d`$ (reject if $`f(h) = 0`$), and substitute $`X = h \oplus Z^{-1}`$ to eliminate the cubic term. Both branches yield the depressed quartic $`Z^4 + p Z^2 + q Z + r = 0`$ with
 
 ```math
 (p, q, r) := \begin{cases} \left(\dfrac{b \oplus a h}{f(h)},\; \dfrac{a}{f(h)},\; \dfrac{1}{f(h)}\right) & (a \neq 0), \\ (b, c, d) & (a = 0). \end{cases}
 ```
 
-Reject $`q = 0`$ (perfect square). Factoring $`(Z^2 + \delta Z + w_0)(Z^2 + \delta Z + w_1)`$ gives the depressed cubic resolvent $`\delta^3 \oplus p \delta \oplus q = 0`$ (whose roots are the three distinct nonzero pairing sums $`z_0 \oplus z_1, z_0 \oplus z_2, z_0 \oplus z_3`$), followed by $`W^2 + (q/\delta) W + r = 0`$ and $`Z^2 + \delta Z + w_{0, 1} = 0`$, and finally $`x_i = h \oplus z_i^{-1}`$ via one 4-element Montgomery batch inversion.
+Reject $`q = 0`$ (perfect square). Factoring $`(Z^2 + \delta Z + w_0)(Z^2 + \delta Z + w_1)`$ gives the depressed cubic resolvent $`\delta^3 \oplus p \delta \oplus q = 0`$ (whose roots are the three distinct nonzero pairing sums $`z_0 \oplus z_1, z_0 \oplus z_2, z_0 \oplus z_3`$), followed by $`W^2 + (q/\delta) W + r = 0`$ and $`Z^2 + \delta Z + w_{0, 1} = 0`$. Finally, map depressed roots $`z_i`$ back to $`x_i = z_i`$ directly when $`a = 0`$ (identity branch, zero inversions), or $`x_i = h \oplus z_i^{-1}`$ via one 4-element Montgomery batch inversion when $`a \ne 0`$.
 
 ### 2.4 Coordinate-Bit Subspace-GCD, $`\mathbb{F}_{2^{32}}/\mathbb{F}_{2^{16}}`$ Subfield-GCD & Basis-Escape CZ
 

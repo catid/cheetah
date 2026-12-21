@@ -1,10 +1,10 @@
-"""Cheetah-RS: High-throughput MDS Reed-Solomon erasure coding and error correction.
+"""Cheetah-RS (CHEETAH_2.0): High-throughput MDS Reed-Solomon erasure coding and error correction.
 
-Supports exact MDS erasure coding and shard-level errors-and-erasures correction
-(``2*e + s <= R``) up to ``16,777,216`` shards with a 100% deterministic
-``(k, r, resolved_engine)`` bit-identical wire format (``Engine.AUTO`` resolves
-deterministically from ``(k, r)`` alone) across x86 AVX-512+GFNI, AVX2+GFNI,
-AVX-512, AVX2, SSSE3, ARM NEON, and portable Scalar backends.
+Supports exact MDS erasure coding, shard-level errors-and-erasures correction
+(``2*e + s <= R``, plus opt-in collaborative IRS scrubbing up to ``e <= R - s - 1``),
+and auto-sorting/coalescing incremental parity updates up to ``16,777,216`` shards
+with a 100% deterministic wire format across x86 AVX-512+GFNI, AVX2+GFNI, AVX-512,
+AVX2, SSSE3, ARMv9 SVE2, ARMv8.2-A NEON+SHA3, ARMv8.0-A NEON, and Scalar backends.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ from . import _cheetah_rs as _c
 from ._cheetah_rs import (
     AlignedBuffer,
     CheetahError,
-    DataCorruptedError,
     InvalidArgumentError,
     NeedMoreDataError,
     UncorrectableError,
@@ -35,78 +34,94 @@ API_VERSION: int = int(_c.CHEETAH_API_VERSION)
 HAS_SHARD_EC: bool = bool(_c.CHEETAH_HAS_SHARD_EC)
 MAX_SHARDS: int = int(_c.CHEETAH_MAX_SHARDS)
 ALIGNMENT: int = int(_c.CHEETAH_ALIGNMENT)
-GRANULARITY: int = int(_c.CHEETAH_GRANULARITY)
+SPIN_HOLD_OFF: int = int(_c.CHEETAH_SPIN_HOLD_OFF)
 
 ReadableBuffer = Union[bytes, bytearray, memoryview, AlignedBuffer]
 WritableBuffer = Union[bytearray, memoryview, AlignedBuffer]
 
 
 class Result(IntEnum):
-    """Status codes matching ``CheetahResult`` in ``cheetah.h``."""
+    """Status codes matching ``CheetahResult`` in ``cheetah.h`` (CHEETAH_2.0)."""
 
-    SUCCESS = 0
-    NEED_MORE_DATA = -1
-    INVALID_ARGUMENT = -2
-    INVALID_COUNTS = -3
-    INVALID_SIZE = -4
-    BAD_ALIGNMENT = -5
-    WORKSPACE_TOO_SMALL = -6
-    UNSUPPORTED = -7
-    PLATFORM_UNSUPPORTED = -8
-    NOT_INITIALIZED = -9
-    OUT_OF_MEMORY = -10
-    INTERNAL_ERROR = -11
-    DATA_CORRUPTED = -12
-    UNCORRECTABLE = -13
+    SUCCESS = int(_c.CHEETAH_SUCCESS)
+    NEED_MORE_DATA = int(_c.CHEETAH_NEED_MORE_DATA)
+    INVALID_ARGUMENT = int(_c.CHEETAH_INVALID_ARGUMENT)
+    INVALID_COUNTS = int(_c.CHEETAH_INVALID_COUNTS)
+    INVALID_SIZE = int(_c.CHEETAH_INVALID_SIZE)
+    BAD_ALIGNMENT = int(_c.CHEETAH_BAD_ALIGNMENT)
+    WORKSPACE_TOO_SMALL = int(_c.CHEETAH_WORKSPACE_TOO_SMALL)
+    UNSUPPORTED = int(_c.CHEETAH_UNSUPPORTED)
+    PLATFORM_UNSUPPORTED = int(_c.CHEETAH_PLATFORM_UNSUPPORTED)
+    OUT_OF_MEMORY = int(_c.CHEETAH_OUT_OF_MEMORY)
+    INTERNAL_ERROR = int(_c.CHEETAH_INTERNAL_ERROR)
+    UNCORRECTABLE = int(_c.CHEETAH_UNCORRECTABLE)
 
 
 class Engine(IntEnum):
     """Reed-Solomon engine policy matching ``CheetahEngine`` in ``cheetah.h``."""
 
-    AUTO = 0
-    DIRECT = 1
-    GF256_LCH = 2
-    TOWER_LCH = 3
+    AUTO = int(_c.CHEETAH_ENGINE_AUTO)
+    DIRECT = int(_c.CHEETAH_ENGINE_DIRECT)
+    GF256_LCH = int(_c.CHEETAH_ENGINE_GF256_LCH)
+    PHILCH16 = int(_c.CHEETAH_ENGINE_PHILCH16)
+    PHILCH32 = int(_c.CHEETAH_ENGINE_PHILCH32)
 
 
 class CpuIsa(IntEnum):
     """Hardware SIMD backend selection matching ``CheetahCpuIsa`` in ``cheetah.h``."""
 
-    AUTO = 0
-    SCALAR = 1
-    SSSE3 = 2
-    AVX2 = 3
-    AVX2_GFNI = 4
-    NEON = 5
-    AVX512_GFNI = 6
-    AVX512 = 7
+    AUTO = int(_c.CHEETAH_ISA_AUTO)
+    SCALAR = int(_c.CHEETAH_ISA_SCALAR)
+    SSSE3 = int(_c.CHEETAH_ISA_SSSE3)
+    AVX2 = int(_c.CHEETAH_ISA_AVX2)
+    AVX2_GFNI = int(_c.CHEETAH_ISA_AVX2_GFNI)
+    NEON = int(_c.CHEETAH_ISA_NEON)
+    AVX512_GFNI = int(_c.CHEETAH_ISA_AVX512_GFNI)
+    AVX512 = int(_c.CHEETAH_ISA_AVX512)
+    NEON_SHA3 = int(_c.CHEETAH_ISA_NEON_SHA3)
+    SVE2 = int(_c.CHEETAH_ISA_SVE2)
 
 
-class DecodeFlags(IntFlag):
-    """Flags for ``decode_into`` matching ``CHEETAH_DECODE_*``."""
+class NtPolicy(IntEnum):
+    """Non-temporal streaming store policy matching ``CheetahNtPolicy`` in ``cheetah.h``."""
 
-    DATA_ONLY = 0
-    ALL = 1
+    AUTO = int(_c.CHEETAH_NT_AUTO)
+    OFF = int(_c.CHEETAH_NT_OFF)
+    ALWAYS = int(_c.CHEETAH_NT_ALWAYS)
+
+
+class OpMask(IntFlag):
+    """Operation bitmask for ``Plan.scratch_bytes`` matching ``CHEETAH_OP_*``."""
+
+    ENCODE = int(_c.CHEETAH_OP_ENCODE)
+    RECOVER = int(_c.CHEETAH_OP_RECOVER)
+    VERIFY = int(_c.CHEETAH_OP_VERIFY)
+    LOCATE = int(_c.CHEETAH_OP_LOCATE)
+    CORRECT = int(_c.CHEETAH_OP_CORRECT)
+    UPDATE = int(_c.CHEETAH_OP_UPDATE)
+    ALL = int(_c.CHEETAH_OP_ALL)
+
+
+class RecoverFlags(IntFlag):
+    """Flags for ``Plan.recover_into`` matching ``CHEETAH_RECOVER_*``."""
+
+    DATA_ONLY = int(_c.CHEETAH_RECOVER_DATA_ONLY)
+    ALL = int(_c.CHEETAH_RECOVER_ALL)
+    PREVALIDATED = int(_c.CHEETAH_FLAG_PREVALIDATED)
 
 
 class CorrectFlags(IntFlag):
-    """Flags for ``correct_into`` matching ``CHEETAH_CORRECT_*``."""
+    """Flags for ``Plan.correct`` / ``Plan.correct_into`` matching ``CHEETAH_CORRECT_*``."""
 
-    DATA_ONLY = 0
-    ALL = 1
-    LOCATE_ONLY = 2
-
-
-class UpdateKind(IntEnum):
-    """Descriptor kind for ``Codec.update_parity_batch`` matching ``CheetahUpdateKind``."""
-
-    REPLACE = int(_c.CHEETAH_UPDATE_REPLACE)
-    DELTA = int(_c.CHEETAH_UPDATE_DELTA)
+    DATA_ONLY = int(_c.CHEETAH_CORRECT_DATA_ONLY)
+    ALL = int(_c.CHEETAH_CORRECT_ALL)
+    COLLABORATIVE_IRS = int(_c.CHEETAH_CORRECT_COLLABORATIVE_IRS)
+    PREVALIDATED = int(_c.CHEETAH_FLAG_PREVALIDATED)
 
 
 @dataclass(frozen=True)
 class ErrorReport:
-    """Result of ``locate()`` or ``correct()`` / ``correct_into()``."""
+    """Result of ``Plan.locate()`` or ``Plan.correct()`` / ``Plan.correct_into()``."""
 
     error_indices: Tuple[int, ...]
     num_errors: int
@@ -116,13 +131,15 @@ class ErrorReport:
 
 @dataclass(frozen=True)
 class ParityUpdate:
-    """Single shard mutation descriptor for ``Codec.update_parity_batch``."""
+    """Compact 24-byte shard mutation descriptor for ``Plan.update_parity`` (C-27).
+
+    When ``old_data is None``, ``new_data`` holds the precomputed XOR delta.
+    When ``old_data is not None``, ``delta := old_data XOR new_data``.
+    """
 
     original_index: int
-    kind: UpdateKind
+    new_data: ReadableBuffer
     old_data: Optional[ReadableBuffer] = None
-    new_data: Optional[ReadableBuffer] = None
-    delta: Optional[ReadableBuffer] = None
 
     @classmethod
     def replace(
@@ -131,26 +148,11 @@ class ParityUpdate:
         old_data: ReadableBuffer,
         new_data: ReadableBuffer,
     ) -> "ParityUpdate":
-        return cls(
-            original_index=original_index,
-            kind=UpdateKind.REPLACE,
-            old_data=old_data,
-            new_data=new_data,
-            delta=None,
-        )
+        return cls(original_index=original_index, new_data=new_data, old_data=old_data)
 
     @classmethod
-    def from_delta(cls, original_index: int, delta: ReadableBuffer) -> "ParityUpdate":
-        return cls(
-            original_index=original_index,
-            kind=UpdateKind.DELTA,
-            old_data=None,
-            new_data=None,
-            delta=delta,
-        )
-
-
-UpdateSpec = ParityUpdate
+    def delta(cls, original_index: int, delta: ReadableBuffer) -> "ParityUpdate":
+        return cls(original_index=original_index, new_data=delta, old_data=None)
 
 
 _ENGINE_STR_MAP = {
@@ -159,10 +161,12 @@ _ENGINE_STR_MAP = {
     "gf256_lch": Engine.GF256_LCH,
     "gf256-lch": Engine.GF256_LCH,
     "gf256": Engine.GF256_LCH,
-    "tower_lch": Engine.TOWER_LCH,
-    "tower-lch": Engine.TOWER_LCH,
-    "tower_lch_gf65536": Engine.TOWER_LCH,
-    "tower": Engine.TOWER_LCH,
+    "philch16": Engine.PHILCH16,
+    "philch-16": Engine.PHILCH16,
+    "tower_lch_gf65536": Engine.PHILCH16,
+    "philch32": Engine.PHILCH32,
+    "philch-32": Engine.PHILCH32,
+    "tower_lch_gf2_32": Engine.PHILCH32,
 }
 
 _ISA_STR_MAP = {
@@ -179,6 +183,9 @@ _ISA_STR_MAP = {
     "avx512": CpuIsa.AVX512,
     "avx512_nogfni": CpuIsa.AVX512,
     "avx512-nogfni": CpuIsa.AVX512,
+    "neon_sha3": CpuIsa.NEON_SHA3,
+    "neon-sha3": CpuIsa.NEON_SHA3,
+    "sve2": CpuIsa.SVE2,
 }
 
 
@@ -206,9 +213,17 @@ def _coerce_isa(cpu_isa: Union[CpuIsa, int, str]) -> int:
     return _strict_int(cpu_isa, "cpu_isa")
 
 
-def is_supported() -> bool:
-    """Return ``True`` if Cheetah-RS can execute on this host CPU."""
-    return bool(_c.is_supported())
+def parse_wire_engine_name(wire_name: str, k: int, r: int) -> Engine:
+    """Resolve frozen ``tests/wire_vectors.json`` engine names to ``Engine``."""
+    key = wire_name.strip().lower()
+    if key in ("tower_lch", "tower_lch_gf65536"):
+        return Engine.PHILCH32 if (_strict_int(k, "k") + _strict_int(r, "r")) > 65536 else Engine.PHILCH16
+    return Engine(_coerce_engine(key))
+
+
+def alignment() -> int:
+    """Return required byte alignment for C workspaces (64 B)."""
+    return int(_c.alignment())
 
 
 def detected_isa() -> CpuIsa:
@@ -257,14 +272,7 @@ def split_bytes(
     *,
     granularity: int = 1,
 ) -> Tuple[List[bytes], int]:
-    """Split an arbitrary-length byte payload into ``k`` equal shards padded to ``granularity`` bytes.
-
-    Defaults to ``granularity=1`` (minimum padding for ``GF(2^8)`` plans; pass
-    ``granularity=codec.shard_granularity`` for ``GF(2^16)``/``GF(2^32)`` plans or
-    ``granularity=GRANULARITY`` for 64-byte-multiple shards).
-    Returns ``(shards, original_length)`` as standard ``bytes`` objects.
-    Reassemble with :func:`join_bytes`.
-    """
+    """Split an arbitrary-length byte payload into ``k`` equal shards padded to ``granularity`` bytes."""
     k_int = _strict_int(k, "k")
     if k_int <= 0:
         raise ValueError("k must be >= 1")
@@ -295,21 +303,92 @@ def join_bytes(shards: Sequence[ReadableBuffer], original_length: int) -> bytes:
     return joined[:orig_len]
 
 
-class Codec:
-    """Reusable, thread-safe Cheetah-RS codec plan.
+class ThreadPool:
+    """Shared topology-aware worker thread pool reusable across many :class:`Plan` instances (C-30)."""
 
-    A single ``Codec`` instance can safely be shared across concurrent Python
-    threads (all C operations release the GIL; pass per-call ``workspace``
-    ``AlignedBuffer`` objects to avoid native Cheetah scratch allocations on
-    hot loops, and stripes with ``k + r <= 64`` additionally avoid C wrapper
-    heap allocations via a thread-safe stack fast-path).
+    __slots__ = ("_raw",)
 
-    Buffer stability & concurrency contract:
-      - PEP 3118 buffer exports pin storage lifetime and prevent resizing, but
-        do NOT freeze mutable buffer contents while the GIL is released.
-      - All readable input buffers MUST remain byte-stable until the call returns.
-      - Writable shard buffers and caller ``workspace`` REQUIRE exclusive access
-        (concurrent calls MUST use disjoint writable storage and workspaces).
+    def __init__(self, num_threads: int = 0, *, spin_hold_us: int = 0) -> None:
+        self._raw = _c._ThreadPool(
+            _strict_int(num_threads, "num_threads"),
+            _strict_int(spin_hold_us, "spin_hold_us"),
+        )
+
+    @property
+    def num_threads(self) -> int:
+        return int(self._raw.num_threads)
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._raw.closed)
+
+    def close(self) -> None:
+        self._raw.close()
+
+    def __enter__(self) -> "ThreadPool":
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def __repr__(self) -> str:
+        return f"ThreadPool(num_threads={self.num_threads}, closed={self.closed})"
+
+
+class Scratch:
+    """Reusable 64-byte aligned scratch workspace sized for one or more :class:`Plan` geometries (C-28)."""
+
+    __slots__ = ("_buf",)
+
+    def __init__(self, initial_bytes: int = 0) -> None:
+        self._buf = AlignedBuffer(_strict_int(initial_bytes, "initial_bytes"))
+
+    @classmethod
+    def for_plan(
+        cls,
+        plan: "Plan",
+        shard_bytes: int,
+        *,
+        op_mask: Union[OpMask, int] = OpMask.ALL,
+        max_updates: Optional[int] = None,
+    ) -> "Scratch":
+        mu = plan.k if (max_updates is None and (int(op_mask) & int(OpMask.UPDATE))) else (max_updates or 0)
+        req = plan.scratch_bytes(shard_bytes, op_mask=op_mask, max_updates=mu)
+        return cls(req)
+
+    def ensure(self, required_bytes: int) -> AlignedBuffer:
+        req = _strict_int(required_bytes, "required_bytes")
+        if req > self._buf.nbytes:
+            self._buf = AlignedBuffer(req)
+        return self._buf
+
+    @property
+    def buffer(self) -> AlignedBuffer:
+        return self._buf
+
+    @property
+    def nbytes(self) -> int:
+        return int(self._buf.nbytes)
+
+    def __len__(self) -> int:
+        return int(self._buf.nbytes)
+
+    def __buffer__(self, flags: int) -> memoryview:
+        return memoryview(self._buf)
+
+
+def _unwrap_ws(ws: Optional[Union[WritableBuffer, Scratch]]) -> Optional[WritableBuffer]:
+    if isinstance(ws, Scratch):
+        return ws.buffer
+    return ws
+
+
+class Plan:
+    """Immutable, lock-free reusable Cheetah-RS codec plan (CHEETAH_2.0).
+
+    A single :class:`Plan` can be shared across concurrent Python threads with zero
+    internal mutex serialization (all C operations release the GIL; pass per-thread
+    :class:`Scratch` or :class:`AlignedBuffer` workspaces).
     """
 
     __slots__ = ("_plan",)
@@ -318,141 +397,154 @@ class Codec:
         self,
         k: int,
         r: int,
-        shard_bytes: int = 4096,
         *,
         engine: Union[Engine, int, str] = Engine.AUTO,
         cpu_isa: Union[CpuIsa, int, str] = CpuIsa.AUTO,
         num_threads: int = 1,
+        spin_hold_us: int = 0,
+        nt_policy: Union[NtPolicy, int] = NtPolicy.AUTO,
+        hint_shard_bytes: int = 0,
+        pool: Optional[ThreadPool] = None,
     ) -> None:
+        raw_pool = None
+        if pool is not None:
+            if not isinstance(pool, ThreadPool):
+                raise TypeError("pool must be a cheetah_rs.ThreadPool or None")
+            raw_pool = pool._raw
         self._plan = _c._Plan(
             k,
             r,
-            shard_bytes,
             _coerce_engine(engine),
             _coerce_isa(cpu_isa),
             num_threads,
+            spin_hold_us,
+            _strict_int(nt_policy, "nt_policy"),
+            hint_shard_bytes,
+            raw_pool,
         )
+
+    def close(self) -> None:
+        self._plan.close()
+
+    def __enter__(self) -> "Plan":
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._plan.closed)
 
     @property
     def k(self) -> int:
-        """Original data shard count ``K``."""
         return int(self._plan.k)
 
     @property
     def r(self) -> int:
-        """Recovery parity shard count ``R``."""
         return int(self._plan.r)
 
     @property
     def n(self) -> int:
-        """Total shard count ``K + R``."""
         return int(self._plan.k) + int(self._plan.r)
 
     @property
     def engine(self) -> Engine:
-        """Resolved Reed-Solomon engine."""
         return Engine(self._plan.engine)
 
     @property
     def engine_detail(self) -> str:
-        """Resolved internal codec class name."""
         return str(self._plan.engine_detail)
 
     @property
     def isa(self) -> CpuIsa:
-        """Resolved SIMD/scalar CPU backend."""
         return CpuIsa(self._plan.isa)
 
     @property
     def num_threads(self) -> int:
-        """Resolved worker thread count."""
         return int(self._plan.num_threads)
 
     @property
-    def shard_granularity(self) -> int:
-        """Minimum shard byte-size quantum (``1`` for ``GF(2^8)``/``r==0``, ``2`` for ``GF(2^16)``, ``4`` for ``GF(2^32)``)."""
+    def granularity(self) -> int:
         return int(self._plan.granularity)
 
-    def update_workspace_bytes(self, shard_bytes: int, num_updates: int = 1) -> int:
-        """Exact minimum 64B-aligned workspace bytes for ``update_parity*`` (0 when ``r <= 64`` and ``num_updates <= 4``)."""
-        return int(self._plan.update_workspace_bytes(shard_bytes, num_updates))
+    @property
+    def shard_granularity(self) -> int:
+        return int(self._plan.granularity)
 
-    def workspace_bytes(self, shard_bytes: int) -> int:
-        """Exact minimum workspace bytes for ``encode``/``decode`` at ``shard_bytes``."""
-        return int(self._plan.workspace_bytes(shard_bytes))
+    def scratch_bytes(
+        self,
+        shard_bytes: int,
+        op_mask: Union[OpMask, int] = OpMask.ALL,
+        max_updates: int = 0,
+    ) -> int:
+        """Exact 64B-aligned scratch workspace bytes required for ``op_mask`` and ``max_updates``."""
+        return int(
+            self._plan.scratch_bytes(
+                shard_bytes,
+                _strict_int(op_mask, "op_mask"),
+                _strict_int(max_updates, "max_updates"),
+            )
+        )
 
-    def verify_workspace_bytes(self, shard_bytes: int) -> int:
-        """Exact minimum workspace bytes for ``verify`` at ``shard_bytes`` (may be 0)."""
-        return int(self._plan.verify_workspace_bytes(shard_bytes))
+    def alloc_scratch(
+        self,
+        shard_bytes: int,
+        op_mask: Union[OpMask, int] = OpMask.ALL,
+        max_updates: int = 0,
+    ) -> AlignedBuffer:
+        """Allocate a reusable 64B-aligned ``AlignedBuffer`` sized for ``op_mask`` and ``max_updates``."""
+        return AlignedBuffer(self.scratch_bytes(shard_bytes, op_mask=op_mask, max_updates=max_updates))
 
-    def correct_workspace_bytes(self, shard_bytes: int) -> int:
-        """Exact minimum workspace bytes for ``locate``/``correct`` at ``shard_bytes``."""
-        return int(self._plan.correct_workspace_bytes(shard_bytes))
-
-    def alloc_workspace(self, shard_bytes: int, *, for_correct: bool = False) -> AlignedBuffer:
-        """Allocate a reusable 64B-aligned workspace sized for ``encode``/``decode`` (or ``correct``)."""
-        need = self.workspace_bytes(shard_bytes)
-        if for_correct:
-            need = max(need, self.correct_workspace_bytes(shard_bytes))
-        return AlignedBuffer(need)
-
-    # ---- High-level returning API (accepts bytes/bytearray/memoryview/AlignedBuffer/NumPy) ----
+    # ---- High-level returning API ----
 
     def encode(
         self,
         data_shards: Sequence[ReadableBuffer],
         *,
-        workspace: Optional[WritableBuffer] = None,
+        workspace: Optional[Union[WritableBuffer, Scratch]] = None,
     ) -> List[bytes]:
         """Compute and return ``r`` parity shards as ``list[bytes]``."""
-        return self._plan.encode_bytes(data_shards, workspace=workspace)
-
-    def decode(
-        self,
-        data_shards: Sequence[Optional[ReadableBuffer]],
-        parity_shards: Sequence[Optional[ReadableBuffer]],
-        *,
-        workspace: Optional[WritableBuffer] = None,
-    ) -> List[bytes]:
-        """Recover all ``k`` original data shards as ``list[bytes]`` (pass ``None`` for lost shards)."""
-        return self._plan.decode_bytes(
-            data_shards, parity_shards, decode_all=False, workspace=workspace
-        )
-
-    def decode_all(
-        self,
-        data_shards: Sequence[Optional[ReadableBuffer]],
-        parity_shards: Sequence[Optional[ReadableBuffer]],
-        *,
-        workspace: Optional[WritableBuffer] = None,
-    ) -> Tuple[List[bytes], List[bytes]]:
-        """Recover both all ``k`` data shards and all ``r`` parity shards as ``(data, parity)``."""
-        return self._plan.decode_bytes(
-            data_shards, parity_shards, decode_all=True, workspace=workspace
-        )
+        return self._plan.encode_bytes(data_shards, workspace=_unwrap_ws(workspace))
 
     def verify(
         self,
         data_shards: Sequence[ReadableBuffer],
         parity_shards: Sequence[ReadableBuffer],
         *,
-        workspace: Optional[WritableBuffer] = None,
+        workspace: Optional[Union[WritableBuffer, Scratch]] = None,
     ) -> bool:
-        """Fast fused intact-stripe parity verification. Returns ``True`` if clean, ``False`` if corrupted."""
-        return bool(self._plan.verify(data_shards, parity_shards, workspace=workspace))
+        """Intact-stripe parity verification (C-33): ``True`` if valid, ``False`` if corrupted."""
+        return bool(self._plan.verify(data_shards, parity_shards, workspace=_unwrap_ws(workspace)))
+
+    def recover(
+        self,
+        shards: Sequence[Optional[ReadableBuffer]],
+        erased: Optional[Sequence[bool]] = None,
+        *,
+        recover_all: bool = False,
+        workspace: Optional[Union[WritableBuffer, Scratch]] = None,
+    ) -> List[bytes]:
+        """Unified erasure recovery over ``shards[0..K+R]`` returning ``K`` (or ``K+R``) ``bytes`` shards."""
+        return self._plan.recover_bytes(
+            shards,
+            erased=erased,
+            recover_all=bool(recover_all),
+            workspace=_unwrap_ws(workspace),
+        )
 
     def locate(
         self,
-        data_shards: Sequence[Optional[ReadableBuffer]],
-        parity_shards: Sequence[Optional[ReadableBuffer]],
+        shards: Sequence[Optional[ReadableBuffer]],
+        erased: Optional[Sequence[bool]] = None,
         *,
         max_locations: Optional[int] = None,
-        workspace: Optional[WritableBuffer] = None,
+        workspace: Optional[Union[WritableBuffer, Scratch]] = None,
     ) -> ErrorReport:
-        """Read-only shard-level error location for up to ``2*e + s <= r``."""
-        ml = -1 if max_locations is None else _strict_int(max_locations, "max_locations")
+        """Read-only shard-level error location over ``shards[0..K+R]`` (``2*e + s <= R``)."""
+        ml = None if max_locations is None else _strict_int(max_locations, "max_locations")
         indices, num_err, num_era, trunc = self._plan.locate(
-            data_shards, parity_shards, max_locations=ml, workspace=workspace
+            shards, erased=erased, max_locations=ml, workspace=_unwrap_ws(workspace)
         )
         return ErrorReport(
             error_indices=indices,
@@ -461,109 +553,28 @@ class Codec:
             truncated=bool(trunc),
         )
 
-    # ---- Incremental O(R * S) parity updates (CHEETAH_1.1) ----
-
-    def update_parity(
-        self,
-        original_index: int,
-        old_data: ReadableBuffer,
-        new_data: ReadableBuffer,
-        parity_shards: Sequence[WritableBuffer],
-        *,
-        workspace: Optional[WritableBuffer] = None,
-    ) -> None:
-        """Incrementally update ``parity_shards`` in place for replacing data shard ``original_index``."""
-        self._plan.update_parity(
-            original_index, old_data, new_data, parity_shards, workspace=workspace
-        )
-
-    def update_parity_delta(
-        self,
-        original_index: int,
-        delta: ReadableBuffer,
-        parity_shards: Sequence[WritableBuffer],
-        *,
-        workspace: Optional[WritableBuffer] = None,
-    ) -> None:
-        """Incrementally update ``parity_shards`` in place using precomputed XOR ``delta``."""
-        self._plan.update_parity_delta(
-            original_index, delta, parity_shards, workspace=workspace
-        )
-
-    def update_parity_batch(
-        self,
-        updates: Sequence[
-            Union[
-                ParityUpdate,
-                Tuple[int, ReadableBuffer, ReadableBuffer],
-                Tuple[int, ReadableBuffer],
-            ]
-        ],
-        parity_shards: Sequence[WritableBuffer],
-        *,
-        workspace: Optional[WritableBuffer] = None,
-    ) -> None:
-        """Fused multi-shard parity update across strictly ascending ``original_index`` entries.
-
-        Each entry may be a :class:`ParityUpdate` / :class:`UpdateSpec`, a 3-tuple
-        ``(original_index, old_data, new_data)``, or a 2-tuple ``(original_index, delta)``.
-        """
-        normalized = []
-        for item in updates:
-            if isinstance(item, ParityUpdate):
-                normalized.append(
-                    (
-                        item.original_index,
-                        int(item.kind),
-                        item.old_data,
-                        item.new_data,
-                        item.delta,
-                    )
-                )
-            elif isinstance(item, tuple):
-                if len(item) == 3:
-                    normalized.append((item[0], int(UpdateKind.REPLACE), item[1], item[2], None))
-                elif len(item) == 2:
-                    normalized.append((item[0], int(UpdateKind.DELTA), None, None, item[1]))
-                elif len(item) == 5:
-                    normalized.append(item)
-                else:
-                    raise InvalidArgumentError(
-                        "update tuple must be (idx, old, new), (idx, delta), or 5-tuple"
-                    )
-            else:
-                raise InvalidArgumentError(
-                    f"unsupported update descriptor type: {type(item).__name__}"
-                )
-        self._plan.update_parity_batch(normalized, parity_shards, workspace=workspace)
-
     def correct(
         self,
-        data_shards: Sequence[Optional[ReadableBuffer]],
-        parity_shards: Sequence[Optional[ReadableBuffer]],
+        shards: Sequence[Optional[ReadableBuffer]],
+        erased: Optional[Sequence[bool]] = None,
         *,
-        correct_parity: bool = False,
+        flags: Union[CorrectFlags, int] = CorrectFlags.DATA_ONLY,
         max_locations: Optional[int] = None,
-        workspace: Optional[WritableBuffer] = None,
-    ) -> Tuple[List[bytes], List[Optional[bytes]], ErrorReport]:
-        """Atomic errors-and-erasures correction returning ``(repaired_data, parity, report)``.
-
-        Never mutates caller buffers. When ``correct_parity=True``, erased and
-        corrupted parity shards are also repaired; otherwise surviving parity
-        shards are returned unchanged and erased parity slots remain ``None``.
-        """
-        ml = -1 if max_locations is None else _strict_int(max_locations, "max_locations")
-        d_out, p_out, rep_t = self._plan.correct_bytes(
-            data_shards,
-            parity_shards,
-            correct_parity=bool(correct_parity),
+        workspace: Optional[Union[WritableBuffer, Scratch]] = None,
+    ) -> Tuple[List[Optional[bytes]], ErrorReport]:
+        """Atomic errors-and-erasures correction returning ``(repaired_shards, report)`` (never mutates caller buffers)."""
+        ml = None if max_locations is None else _strict_int(max_locations, "max_locations")
+        flags_val = _strict_int(flags, "flags")
+        out_shards, rep_t = self._plan.correct_bytes(
+            shards,
+            erased=erased,
+            flags=flags_val,
             max_locations=ml,
-            workspace=workspace,
+            workspace=_unwrap_ws(workspace),
         )
         indices, num_err, num_era, trunc = rep_t
         return (
-            d_out,
-            p_out,
+            out_shards,
             ErrorReport(
                 error_indices=indices,
                 num_errors=int(num_err),
@@ -579,67 +590,55 @@ class Codec:
         data_shards: Sequence[ReadableBuffer],
         parity_out: Sequence[WritableBuffer],
         *,
-        workspace: Optional[WritableBuffer] = None,
+        workspace: Optional[Union[WritableBuffer, Scratch]] = None,
     ) -> None:
-        """Write ``r`` parity shards directly into ``parity_out`` (zero-copy when 64B-aligned)."""
-        self._plan.encode_into(data_shards, parity_out, workspace=workspace)
+        """Write ``r`` parity shards directly into writable ``parity_out`` buffers."""
+        self._plan.encode_into(data_shards, parity_out, workspace=_unwrap_ws(workspace))
 
-    def decode_into(
+    def recover_into(
         self,
-        data_shards: Sequence[Optional[ReadableBuffer]],
-        parity_shards: Sequence[Optional[ReadableBuffer]],
-        recovered_data: Optional[Sequence[Optional[WritableBuffer]]],
+        shards: Sequence[Optional[Union[ReadableBuffer, WritableBuffer]]],
+        erased: Sequence[bool],
         *,
-        recovered_parity: Optional[Sequence[Optional[WritableBuffer]]] = None,
-        decode_all: bool = False,
-        workspace: Optional[WritableBuffer] = None,
+        flags: Union[RecoverFlags, int] = RecoverFlags.DATA_ONLY,
+        shard_bytes: Optional[int] = None,
+        workspace: Optional[Union[WritableBuffer, Scratch]] = None,
     ) -> None:
-        """Recover missing shards directly into preallocated buffers (zero-copy when 64B-aligned)."""
-        self._plan.decode_into(
-            data_shards,
-            parity_shards,
-            recovered_data,
-            recovered_parity=recovered_parity,
-            decode_all=bool(decode_all),
-            workspace=workspace,
+        """Unified zero-copy erasure recovery over ``shards[0..K+R]`` and ``erased[0..K+R]`` (``True`` = erased)."""
+        flags_val = _strict_int(flags, "flags")
+        self._plan.recover_into(
+            shards,
+            erased,
+            flags=flags_val,
+            shard_bytes=shard_bytes,
+            workspace=_unwrap_ws(workspace),
         )
 
     def correct_into(
         self,
-        data_shards: Sequence[Optional[ReadableBuffer]],
-        parity_shards: Sequence[Optional[ReadableBuffer]],
-        recovered_data: Optional[Sequence[Optional[WritableBuffer]]] = None,
-        recovered_parity: Optional[Sequence[Optional[WritableBuffer]]] = None,
+        shards: Sequence[Optional[WritableBuffer]],
+        erased: Optional[Sequence[bool]] = None,
         *,
         flags: Union[CorrectFlags, int] = CorrectFlags.DATA_ONLY,
         max_locations: Optional[int] = None,
-        workspace: Optional[WritableBuffer] = None,
+        shard_bytes: Optional[int] = None,
+        workspace: Optional[Union[WritableBuffer, Scratch]] = None,
     ) -> ErrorReport:
-        """Atomic Verify-Then-Commit in-place error correction + erasure recovery.
+        """Unified atomic Verify-Then-Commit in-place error correction + erasure recovery (C-29, C-31).
 
-        Surviving mutable shards are repaired in-place only after full syndrome
-        verification succeeds. Under ``CorrectFlags.DATA_ONLY`` (default),
-        ``parity_shards`` are treated as strictly read-only.
-
-        Concurrency & commit-boundary contract:
-          - Readable inputs must remain byte-stable and writable shards /
-            ``workspace`` require exclusive access while the GIL is released.
-          - Native correction commits repaired bytes atomically upon
-            ``CHEETAH_SUCCESS`` before the Python ``ErrorReport`` object is
-            constructed. If a Python ``MemoryError`` occurs while constructing
-            ``ErrorReport`` after native success, caller buffers have already
-            been validly repaired.
+        Under ``CorrectFlags.DATA_ONLY`` (default), data slots ``[0..K)`` are repaired in-place
+        (must be writable), surviving parity slots ``[K..K+R)`` are read-only, and erased parity
+        slots may be ``None``. Under ``CorrectFlags.ALL``, all ``K + R`` slots must be writable.
         """
-        ml = -1 if max_locations is None else _strict_int(max_locations, "max_locations")
+        ml = None if max_locations is None else _strict_int(max_locations, "max_locations")
         flags_val = _strict_int(flags, "flags")
         indices, num_err, num_era, trunc = self._plan.correct_into(
-            data_shards,
-            parity_shards,
-            recovered_data=recovered_data,
-            recovered_parity=recovered_parity,
+            shards,
+            erased=erased,
             flags=flags_val,
             max_locations=ml,
-            workspace=workspace,
+            shard_bytes=shard_bytes,
+            workspace=_unwrap_ws(workspace),
         )
         return ErrorReport(
             error_indices=indices,
@@ -648,124 +647,56 @@ class Codec:
             truncated=bool(trunc),
         )
 
+    def update_parity(
+        self,
+        updates: Sequence[
+            Union[
+                ParityUpdate,
+                Tuple[int, ReadableBuffer, ReadableBuffer],
+                Tuple[int, ReadableBuffer],
+            ]
+        ],
+        parity_shards: Sequence[WritableBuffer],
+        *,
+        workspace: Optional[Union[WritableBuffer, Scratch]] = None,
+    ) -> None:
+        """Unified auto-sorting & duplicate-coalescing incremental parity update (C-27).
+
+        Each entry may be a :class:`ParityUpdate`, a 3-tuple ``(original_index, old_data, new_data)``,
+        or a 2-tuple ``(original_index, delta)``.
+        """
+        if isinstance(updates, (bytes, bytearray, str)):
+            raise InvalidArgumentError("updates must be a sequence of update descriptors")
+        normalized = []
+        for item in updates:
+            if isinstance(item, ParityUpdate):
+                normalized.append((item.original_index, item.old_data, item.new_data))
+            elif isinstance(item, tuple):
+                if len(item) == 3:
+                    normalized.append((item[0], item[1], item[2]))
+                elif len(item) == 2:
+                    normalized.append((item[0], None, item[1]))
+                else:
+                    raise InvalidArgumentError(
+                        "update tuple must be (original_index, old_data, new_data) or (original_index, delta)"
+                    )
+            else:
+                raise InvalidArgumentError(
+                    f"unsupported update descriptor type: {type(item).__name__}"
+                )
+        self._plan.update_parity(normalized, parity_shards, workspace=_unwrap_ws(workspace))
+
     def __repr__(self) -> str:
+        if getattr(self, "_plan", None) is None or self.closed:
+            return f"Plan(k={self.k}, r={self.r}, closed=True)"
         return (
-            f"Codec(k={self.k}, r={self.r}, engine={self.engine.name}, "
+            f"Plan(k={self.k}, r={self.r}, engine={self.engine.name}, "
             f"detail={self.engine_detail!r}, isa={self.isa.name}, "
             f"num_threads={self.num_threads})"
         )
 
 
-def _infer_shard_bytes(seqs: Iterable[Sequence[Optional[ReadableBuffer]]]) -> int:
-    for seq in seqs:
-        for item in seq:
-            if item is not None:
-                return len(memoryview(item).cast("B"))
-    return 4096
-
-
-def encode(
-    data_shards: Sequence[ReadableBuffer],
-    r: int,
-    *,
-    engine: Union[Engine, int, str] = Engine.AUTO,
-    cpu_isa: Union[CpuIsa, int, str] = CpuIsa.AUTO,
-    num_threads: int = 1,
-) -> List[bytes]:
-    """One-shot systematic encode returning ``r`` parity shards."""
-    sb = _infer_shard_bytes((data_shards,))
-    return Codec(
-        len(data_shards), r, sb, engine=engine, cpu_isa=cpu_isa, num_threads=num_threads
-    ).encode(data_shards)
-
-
-def decode(
-    data_shards: Sequence[Optional[ReadableBuffer]],
-    parity_shards: Sequence[Optional[ReadableBuffer]],
-    *,
-    engine: Union[Engine, int, str] = Engine.AUTO,
-    cpu_isa: Union[CpuIsa, int, str] = CpuIsa.AUTO,
-    num_threads: int = 1,
-) -> List[bytes]:
-    """One-shot systematic erasure decode returning all ``k`` data shards."""
-    sb = _infer_shard_bytes((data_shards, parity_shards))
-    return Codec(
-        len(data_shards),
-        len(parity_shards),
-        sb,
-        engine=engine,
-        cpu_isa=cpu_isa,
-        num_threads=num_threads,
-    ).decode(data_shards, parity_shards)
-
-
-def verify(
-    data_shards: Sequence[ReadableBuffer],
-    parity_shards: Sequence[ReadableBuffer],
-    *,
-    engine: Union[Engine, int, str] = Engine.AUTO,
-    cpu_isa: Union[CpuIsa, int, str] = CpuIsa.AUTO,
-    num_threads: int = 1,
-) -> bool:
-    """One-shot intact-stripe parity verification."""
-    sb = _infer_shard_bytes((data_shards, parity_shards))
-    return Codec(
-        len(data_shards),
-        len(parity_shards),
-        sb,
-        engine=engine,
-        cpu_isa=cpu_isa,
-        num_threads=num_threads,
-    ).verify(data_shards, parity_shards)
-
-
-def locate(
-    data_shards: Sequence[Optional[ReadableBuffer]],
-    parity_shards: Sequence[Optional[ReadableBuffer]],
-    *,
-    max_locations: Optional[int] = None,
-    engine: Union[Engine, int, str] = Engine.AUTO,
-    cpu_isa: Union[CpuIsa, int, str] = CpuIsa.AUTO,
-    num_threads: int = 1,
-) -> ErrorReport:
-    """One-shot read-only shard-level error location."""
-    sb = _infer_shard_bytes((data_shards, parity_shards))
-    return Codec(
-        len(data_shards),
-        len(parity_shards),
-        sb,
-        engine=engine,
-        cpu_isa=cpu_isa,
-        num_threads=num_threads,
-    ).locate(data_shards, parity_shards, max_locations=max_locations)
-
-
-def correct(
-    data_shards: Sequence[Optional[ReadableBuffer]],
-    parity_shards: Sequence[Optional[ReadableBuffer]],
-    *,
-    correct_parity: bool = False,
-    max_locations: Optional[int] = None,
-    engine: Union[Engine, int, str] = Engine.AUTO,
-    cpu_isa: Union[CpuIsa, int, str] = CpuIsa.AUTO,
-    num_threads: int = 1,
-) -> Tuple[List[bytes], List[Optional[bytes]], ErrorReport]:
-    """One-shot atomic shard-level errors-and-erasures correction."""
-    sb = _infer_shard_bytes((data_shards, parity_shards))
-    return Codec(
-        len(data_shards),
-        len(parity_shards),
-        sb,
-        engine=engine,
-        cpu_isa=cpu_isa,
-        num_threads=num_threads,
-    ).correct(
-        data_shards,
-        parity_shards,
-        correct_parity=correct_parity,
-        max_locations=max_locations,
-    )
-
+Codec = Plan
 
 __all__ = [
     "__version__",
@@ -774,37 +705,37 @@ __all__ = [
     "HAS_SHARD_EC",
     "MAX_SHARDS",
     "ALIGNMENT",
-    "GRANULARITY",
+    "SPIN_HOLD_OFF",
+    "ReadableBuffer",
+    "WritableBuffer",
     "Result",
     "Engine",
     "CpuIsa",
-    "DecodeFlags",
+    "NtPolicy",
+    "OpMask",
+    "RecoverFlags",
     "CorrectFlags",
-    "UpdateKind",
     "ParityUpdate",
-    "UpdateSpec",
     "ErrorReport",
     "AlignedBuffer",
+    "Scratch",
+    "ThreadPool",
+    "Plan",
     "Codec",
     "CheetahError",
     "NeedMoreDataError",
-    "DataCorruptedError",
     "UncorrectableError",
     "UnsupportedError",
     "InvalidArgumentError",
-    "is_supported",
+    "alignment",
     "detected_isa",
     "supported_isas",
     "isa_name",
     "engine_name",
     "result_string",
+    "parse_wire_engine_name",
     "alloc_aligned",
     "alloc_shards",
     "split_bytes",
     "join_bytes",
-    "encode",
-    "decode",
-    "verify",
-    "locate",
-    "correct",
 ]

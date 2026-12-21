@@ -4,11 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Safe, zero-copy Rust bindings for Cheetah-RS MDS Reed-Solomon erasure coding and incremental parity updates"
+description = "Safe, zero-copy Rust bindings for Cheetah-RS MDS Reed-Solomon erasure coding, Shard-EC, and O(R*S) parity updates (CHEETAH_2.0)"
 
 [features]
 default = []
 system-cheetah = ["cheetah-sys/system-cheetah"]
 
 [dependencies]
-cheetah-sys = { path = "../cheetah-sys", version = "2.2.0" }
+cheetah-sys = { path = "../cheetah-sys", version = "3.0.0" }

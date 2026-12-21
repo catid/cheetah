@@ -56,17 +56,19 @@ const ShardECKernelTable& get_shard_ec_kernels(uint32_t isa_tier) noexcept {
 #endif
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON:
-# if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
-            if (cheetah_internal::arm64_has_sve2()) {
-                return get_shard_ec_kernels_sve2();
-            }
-# endif
-# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
-            if (cheetah_internal::arm64_has_sha3()) {
-                return get_shard_ec_kernels_neon_sha3();
-            }
-# endif
             return get_shard_ec_kernels_neon_armv80();
+# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
+        case CHEETAH_ISA_NEON_SHA3:
+            return cheetah_internal::arm64_has_sha3()
+                       ? get_shard_ec_kernels_neon_sha3()
+                       : get_shard_ec_kernels_neon_armv80();
+# endif
+# if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
+        case CHEETAH_ISA_SVE2:
+            return cheetah_internal::arm64_has_sve2()
+                       ? get_shard_ec_kernels_sve2()
+                       : get_shard_ec_kernels_neon_armv80();
+# endif
 #endif
         case CHEETAH_ISA_SCALAR:
         default:
@@ -5522,6 +5524,7 @@ struct ShardECWorkView {
     HrDirtyItem* hr_blk_items = nullptr; // CSR items [0..min(K,R)) (HR LCH only)
     size_t     hr_blk_items_bytes = 0u;
     ShardECModel* model_storage = nullptr;
+    void**     surv_ptrs = nullptr;
     uint8_t*   state_blob = nullptr;     // Persistent 2048B slot for SupportState + Nw3Candidate
 
     uint32_t m_a_max = 1u;
@@ -5692,6 +5695,9 @@ bool build_shard_ec_layout_pure(const ShardECWireDescriptor& desc,
         out.hr_blk_items = lay_p.alloc_array<HrDirtyItem>(min_kr);
         out.hr_blk_items_bytes = static_cast<size_t>(min_kr) * sizeof(HrDirtyItem);
     }
+    size_t kr_tot = 0u;
+    if (!checked_add_sz(K, R, kr_tot)) return false;
+    out.surv_ptrs = lay_p.alloc_array<void*>(kr_tot);
     out.model_storage = lay_p.alloc_array<ShardECModel>(1u);
     out.state_blob = lay_p.alloc_bytes(size_t{4096u});
     if (lay_p.overflow) return false;
@@ -11239,6 +11245,236 @@ bool solve_and_union_column(const ShardECModel& model,
     return union_sorted_errors(cand_err, e_cnt, more_slots, more_cnt, e_max, out_grew);
 }
 
+// C-18 Part 2: Schmidt-Sidorenko-Bossert (2009) Multi-Sequence Collaborative irs-BM
+// (CHEETAH_CORRECT_COLLABORATIVE_IRS), solving up to e <= R - s - 1 multi-lane random
+// corruptions in PolyArena (0 heap allocations, < 2 KiB stack!).
+CHEETAH_NOINLINE bool solve_collaborative_irs_columns(const ShardECModel& model,
+                                                      const ShardECKernelTable& kt,
+                                                      ShardECWorkView& ws,
+                                                      const uint8_t* syn_buf,
+                                                      size_t row_stride,
+                                                      size_t row_rel_off,
+                                                      size_t slen,
+                                                      const uint32_t* erased_d,
+                                                      uint32_t s_D,
+                                                      const uint32_t* erased_p,
+                                                      uint32_t s_P,
+                                                      uint32_t* cand_err,
+                                                      uint32_t& e_cnt,
+                                                      uint32_t e_max,
+                                                      PinnedThreadPool* pool) noexcept {
+    const uint32_t s = s_D + s_P;
+    const uint32_t R = model.R;
+    if (s >= R || e_max == 0u) return false;
+    const uint32_t R_prime = R - s;
+    if (R_prime < 2u) return false;
+
+    const FieldOps& f = model.f;
+    const size_t sb = f.sym_bytes;
+    const size_t total_lanes = slen / sb;
+    if (total_lanes == 0u) return false;
+
+    PolyArena arena{};
+    arena.init(f, ws.ov2_arena, ws.ov2_arena_bytes);
+    FftMulScratch fft{};
+    fft.init(f, ws.ov2_fft, ws.ov2_fft_slot_bytes, ws.ov2_fft_sz, &kt, pool);
+
+    const size_t arena_cap_syms = ws.ov2_arena_bytes / sb;
+    const size_t per_col_need = static_cast<size_t>(2u) * static_cast<size_t>(R_prime + 2u);
+    const size_t fixed_need = static_cast<size_t>(4u) * static_cast<size_t>(R + 4u);
+    if (arena_cap_syms <= fixed_need + per_col_need) return false;
+    const uint32_t max_arena_m =
+        static_cast<uint32_t>((arena_cap_syms - fixed_need) / per_col_need);
+    const uint32_t cap_m = (R_prime <= 16u) ? 15u : 8u;
+    const uint32_t target_m =
+        std::max<uint32_t>(1u, std::min<uint32_t>({cap_m, max_arena_m, R_prime - 1u, static_cast<uint32_t>(std::min<size_t>(total_lanes, size_t{16u}))}));
+
+    uint32_t* erased_alphas = ws.support_slot3;
+    for (uint32_t i = 0u; i < s_D; ++i) erased_alphas[i] = model.alpha_of(erased_d[i]);
+    for (uint32_t i = 0u; i < s_P; ++i) erased_alphas[s_D + i] = model.alpha_of(model.K + erased_p[i]);
+    const bool use_fft = (R > 256u);
+    PolySpan gamma{};
+    if (s > 0u) {
+        gamma = build_gamma_product_tree(arena, fft, erased_alphas, s, use_fft && (s > 32u));
+        if (arena.oom) return false;
+    }
+
+    PolySpan T_seqs[16]{};
+    for (uint32_t h = 0u; h < target_m; ++h) {
+        T_seqs[h] = arena.alloc_zero(R_prime);
+        if (arena.oom) return false;
+    }
+    const size_t after_t_mark = arena.mark();
+
+    uint8_t* syn_slot0 = ws.ov2_syn_buf;
+    uint8_t* S_out = ws.ov2_syn_buf + ws.ov2_syn_slot_bytes;
+    uint8_t* gf16_64k = nullptr;
+    uint8_t* v_par_cache = nullptr;
+    bool v_par_ready = false;
+    if (!model.is_direct && model.desc.is_highrate) {
+        if (f.bits == 8u) v_par_cache = ws.ov2_syn_buf + size_t{2u} * ws.ov2_syn_slot_bytes;
+        else if (f.bits == 16u && R <= 32768u) v_par_cache = fft.buf[3];
+        else if (f.bits == 32u) v_par_cache = fft.buf[4];
+    }
+
+    auto build_one_t_seq = [&](const uint8_t* y_col, uint32_t dst_h) noexcept -> bool {
+        arena.restore(after_t_mark);
+        model.compute_grs_syndromes(y_col, syn_slot0, S_out, gf16_64k, &kt, pool, v_par_cache, &v_par_ready);
+        uint8_t* t_dst = arena.ptr_of(T_seqs[dst_h].off);
+        if (s == 0u) {
+            std::memcpy(t_dst, S_out, static_cast<size_t>(R_prime) * sb);
+        } else {
+            PolySpan S_sp = arena.make_from_raw(S_out, R);
+            PolySpan xi = poly_mul_lch(arena, fft, gamma, S_sp, use_fft, R);
+            if (arena.oom) return false;
+            std::memset(t_dst, 0, static_cast<size_t>(R_prime) * sb);
+            if (xi.len > s) {
+                const size_t cp = std::min<size_t>(xi.len - s, R_prime);
+                std::memcpy(t_dst, arena.ptr_of(xi.off + s), cp * sb);
+            }
+        }
+        arena.restore(after_t_mark);
+        for (uint32_t i = 0u; i < R_prime; ++i) {
+            if (f.load_sym(t_dst, i) != 0u) return true;
+        }
+        return false;
+    };
+
+    uint32_t m_col = 0u;
+    std::memset(ws.proj_cols, 0, static_cast<size_t>(ws.p0) * R * sb);
+    project_syn_slice_accumulate(model, kt, syn_buf, row_stride, row_rel_off, 0u, slen,
+                                 ws.p0, ws.proj_cols, pool);
+    for (uint32_t p = 0u; p < ws.p0 && m_col < target_m; ++p) {
+        const uint8_t* p_col = ws.proj_cols + static_cast<size_t>(p) * R * sb;
+        if (build_one_t_seq(p_col, m_col)) ++m_col;
+    }
+
+    uint8_t* raw_y = fft.buf[2];
+    const size_t max_probes = std::min<size_t>(total_lanes, size_t{64u});
+    const size_t stride_lane = std::max<size_t>(1u, total_lanes / max_probes);
+    for (size_t pr = 0u; pr < max_probes && m_col < target_m; ++pr) {
+        const size_t lane = (pr * stride_lane) % total_lanes;
+        bool any_nz_y = false;
+        uint32_t ep_i = 0u;
+        for (uint32_t r = 0u; r < R; ++r) {
+            if (ep_i < s_P && erased_p[ep_i] == r) {
+                ++ep_i;
+                f.store_sym(raw_y, r, 0u);
+                continue;
+            }
+            const uint8_t* row_r = syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off;
+            const uint32_t v = extract_wire_lane(model.desc, row_r, slen, lane);
+            f.store_sym(raw_y, r, v);
+            if (v != 0u) any_nz_y = true;
+        }
+        if (!any_nz_y) continue;
+        if (build_one_t_seq(raw_y, m_col)) ++m_col;
+    }
+
+    if (m_col == 0u) return true;
+
+    arena.restore(after_t_mark);
+    PolySpan C = arena.alloc_zero(R_prime + 1u);
+    PolySpan C_old = arena.alloc_zero(R_prime + 1u);
+    PolySpan B_aux[16]{};
+    for (uint32_t h = 0u; h < m_col; ++h) {
+        B_aux[h] = arena.alloc_zero(R_prime + 1u);
+    }
+    if (arena.oom) return false;
+    arena.set(C, 0u, 1u);
+
+    uint32_t L = 0u;
+    bool     has_aux[16]{};
+    uint32_t L_aux[16]{};
+    uint32_t n_aux[16]{};
+    uint32_t d_aux[16]{};
+
+    for (uint32_t n = 0u; n < R_prime; ++n) {
+        for (uint32_t h = 0u; h < m_col; ++h) {
+            if (n < L) continue;
+            const uint8_t* seq_h = arena.ptr_of(T_seqs[h].off);
+            uint32_t d = f.load_sym(seq_h, n);
+            const uint8_t* c_ptr = arena.ptr_of(C.off);
+            for (uint32_t j = 1u; j <= L; ++j) {
+                const uint32_t cj = f.load_sym(c_ptr, j);
+                if (cj != 0u) {
+                    const uint32_t sv = f.load_sym(seq_h, n - j);
+                    if (sv != 0u) d ^= f.mul(cj, sv);
+                }
+            }
+            if (d == 0u) continue;
+
+            const uint32_t L_old = L;
+            std::memcpy(arena.ptr_of(C_old.off), c_ptr, static_cast<size_t>(L_old + 1u) * sb);
+            if (!has_aux[h]) {
+                std::memcpy(arena.ptr_of(B_aux[h].off), arena.ptr_of(C_old.off),
+                            static_cast<size_t>(L_old + 1u) * sb);
+                L_aux[h] = L_old;
+                n_aux[h] = n;
+                d_aux[h] = d;
+                has_aux[h] = true;
+                L = n + 1u;
+            } else {
+                const uint32_t delta = n - n_aux[h];
+                const uint32_t scale = f.mul(d, f.inv(d_aux[h]));
+                const uint32_t L_cand = L_aux[h] + delta;
+                if (L_cand > R_prime) return false;
+                uint8_t* cmut = arena.ptr_of(C.off);
+                const uint8_t* bh_ptr = arena.ptr_of(B_aux[h].off);
+                for (uint32_t j = 0u; j <= L_aux[h]; ++j) {
+                    const uint32_t bj = f.load_sym(bh_ptr, j);
+                    if (bj != 0u) {
+                        const uint32_t prev = f.load_sym(cmut, j + delta);
+                        f.store_sym(cmut, j + delta, prev ^ f.mul(scale, bj));
+                    }
+                }
+                if (L_cand > L) {
+                    std::memcpy(arena.ptr_of(B_aux[h].off), arena.ptr_of(C_old.off),
+                                static_cast<size_t>(L_old + 1u) * sb);
+                    L_aux[h] = L_old;
+                    n_aux[h] = n;
+                    d_aux[h] = d;
+                    L = L_cand;
+                }
+            }
+        }
+    }
+
+    if (L == 0u || L > e_max) return false;
+
+    {
+        const uint8_t* c_ptr = arena.ptr_of(C.off);
+        for (uint32_t h = 0u; h < m_col; ++h) {
+            const uint8_t* seq_h = arena.ptr_of(T_seqs[h].off);
+            for (uint32_t n = L; n < R_prime; ++n) {
+                uint32_t d = f.load_sym(seq_h, n);
+                for (uint32_t j = 1u; j <= L; ++j) {
+                    const uint32_t cj = f.load_sym(c_ptr, j);
+                    if (cj != 0u) {
+                        const uint32_t sv = f.load_sym(seq_h, n - j);
+                        if (sv != 0u) d ^= f.mul(cj, sv);
+                    }
+                }
+                if (d != 0u) return false;
+            }
+        }
+    }
+
+    PolySpan fl = forward_locator_from_bm(arena, L, PolySpan{C.off, L + 1u});
+    PolySpan tlam = arena.compact_to(0u, fl);
+    if (arena.oom) return false;
+
+    uint32_t* more_slots = ws.support_slot3;
+    uint32_t more_cnt = 0u;
+    if (!model.locate_roots(arena, fft, tlam, erased_d, s_D, erased_p, s_P,
+                            more_slots, e_max, more_cnt)) {
+        return false;
+    }
+    if (more_cnt != L) return false;
+    bool grew = false;
+    return union_sorted_errors(cand_err, e_cnt, more_slots, more_cnt, e_max, grew);
+}
+
 // Dispatch Verify-Only across Path A / Path B / Path C for one dirty tile.
 size_t verify_only_tile_dispatch(const IErasureCodec* codec,
                                  const ShardECModel& model,
@@ -11878,21 +12114,31 @@ struct Nw3Candidate {
     alignas(64) uint8_t m_inv[kNw3MaxData * kNw3MaxData * 4u]{};
 };
 
-inline bool nw3_eligible(const ShardECModel& model,
-                         uint32_t s_D,
-                         uint32_t s_P,
-                         uint32_t e_max) noexcept {
-    if (e_max == 0u || s_D > kNw3MaxErasuresD) return false;
+inline bool nw3_eligible_for_m(const ShardECModel& model,
+                               uint32_t s_D,
+                               uint32_t s_P,
+                               uint32_t e_max,
+                               uint32_t m) noexcept {
+    if (e_max == 0u || s_D > kNw3MaxErasuresD || m <= s_D || m > kNw3MaxM) return false;
     if (model.is_direct &&
         (model.desc.is_raid5 || model.desc.is_raid6 ||
          model.desc.direct_parity_mat_8 != nullptr ||
          model.desc.direct_parity_mat_16 != nullptr)) {
         return false;
     }
-    const uint32_t h_max = std::min<uint32_t>(kNw3MaxH, e_max);
-    const uint32_t m = 2u * h_max + s_D;
-    // Require R > m (strictly narrower than full-R projection) and enough surviving parity rows.
     return (model.R > m) && (model.R - s_P >= m);
+}
+
+inline bool nw3_eligible(const ShardECModel& model,
+                         uint32_t s_D,
+                         uint32_t s_P,
+                         uint32_t e_max) noexcept {
+    const uint32_t h_max = std::min<uint32_t>(kNw3MaxH, e_max);
+    const uint32_t m_full = 2u * h_max + s_D;
+    if (model.R < m_full + 4u) return false;
+    const uint32_t m_fast = h_max + 1u + s_D;
+    return nw3_eligible_for_m(model, s_D, s_P, e_max, m_fast) ||
+           nw3_eligible_for_m(model, s_D, s_P, e_max, m_full);
 }
 
 // Solve overdetermined `n_eq x u` system `A * x = rhs` (`1 <= u <= 4`) over `model.f`.
@@ -11942,26 +12188,26 @@ bool nw3_gauss_solve_overdet(const FieldOps& f,
 // Identify deterministic narrow-prefix `e <= 4` candidate from `m = 2*h_max + s_D` surviving
 // parity rows via streaming RCEF column-basis extraction + stacked Hankel recurrence + closed-form
 // `L = 1..4` root solvers. Rejects full-rank `e >= 5` on the very first 64/128B packet (< 1 us).
-CHEETAH_NOINLINE bool identify_nw3_candidate(const ShardECModel& model,
-                                             const ShardECKernelTable& kt,
-                                             const uint8_t* syn_buf,
-                                             size_t row_stride,
-                                             size_t row_rel_off,
-                                             size_t slen,
-                                             const uint32_t* erased_d,
-                                             uint32_t s_D,
-                                             const uint32_t* erased_p,
-                                             uint32_t s_P,
-                                             uint32_t e_max,
-                                             Nw3Candidate& out) noexcept {
+CHEETAH_NOINLINE bool identify_nw3_candidate_with_m(const ShardECModel& model,
+                                                    const ShardECKernelTable& kt,
+                                                    const uint8_t* syn_buf,
+                                                    size_t row_stride,
+                                                    size_t row_rel_off,
+                                                    size_t slen,
+                                                    const uint32_t* erased_d,
+                                                    uint32_t s_D,
+                                                    const uint32_t* erased_p,
+                                                    uint32_t s_P,
+                                                    uint32_t e_max,
+                                                    uint32_t m,
+                                                    Nw3Candidate& out) noexcept {
     out = Nw3Candidate{};
-    if (!nw3_eligible(model, s_D, s_P, e_max)) return false;
+    if (!nw3_eligible_for_m(model, s_D, s_P, e_max, m)) return false;
 
     const FieldOps& f = model.f;
     const uint32_t K = model.K;
     const uint32_t R = model.R;
     const uint32_t h_max = std::min<uint32_t>(kNw3MaxH, e_max);
-    const uint32_t m = 2u * h_max + s_D;
     const uint32_t r_cap = h_max + s_D;  // <= 12
 
     // 1. Collect first `m` surviving parity rows `B_rows[0..m-1]` (skipping `erased_p`).
@@ -12189,7 +12435,7 @@ CHEETAH_NOINLINE bool identify_nw3_candidate(const ShardECModel& model,
     }
 
     // 5. Compute annihilated narrow moments `T[c][0..m'-1]` (`m' = 2 * h_max`).
-    const uint32_t m_p = 2u * h_max;
+    const uint32_t m_p = m - s_D;
     uint32_t T_seqs[kNw3MaxData][2u * kNw3MaxH]{};
     uint32_t rho = 0u;
     for (uint32_t c = 0u; c < k; ++c) {
@@ -12233,6 +12479,7 @@ CHEETAH_NOINLINE bool identify_nw3_candidate(const ShardECModel& model,
     } else {
         bool solved = false;
         for (uint32_t u = 1u; u <= h_max; ++u) {
+            if (m_p <= u) continue;
             const uint32_t per_seq = m_p - u;
             const uint32_t n_eq = rho * per_seq;
             if (n_eq < u || n_eq > kNw3MaxData * (2u * kNw3MaxH)) continue;
@@ -12356,6 +12603,37 @@ CHEETAH_NOINLINE bool identify_nw3_candidate(const ShardECModel& model,
 
     out.valid = true;
     return true;
+}
+
+CHEETAH_NOINLINE bool identify_nw3_candidate(const ShardECModel& model,
+                                             const ShardECKernelTable& kt,
+                                             const uint8_t* syn_buf,
+                                             size_t row_stride,
+                                             size_t row_rel_off,
+                                             size_t slen,
+                                             const uint32_t* erased_d,
+                                             uint32_t s_D,
+                                             const uint32_t* erased_p,
+                                             uint32_t s_P,
+                                             uint32_t e_max,
+                                             Nw3Candidate& out) noexcept {
+    out = Nw3Candidate{};
+    if (!nw3_eligible(model, s_D, s_P, e_max)) return false;
+    const uint32_t h_max = std::min<uint32_t>(kNw3MaxH, e_max);
+    const uint32_t m_fast = h_max + 1u + s_D;
+    const uint32_t m_full = 2u * h_max + s_D;
+    if (slen / model.f.sym_bytes >= size_t{64u} &&
+        nw3_eligible_for_m(model, s_D, s_P, e_max, m_fast)) {
+        if (identify_nw3_candidate_with_m(model, kt, syn_buf, row_stride, row_rel_off, slen,
+                                          erased_d, s_D, erased_p, s_P, e_max, m_fast, out)) {
+            return true;
+        }
+    }
+    if (m_full != m_fast && nw3_eligible_for_m(model, s_D, s_P, e_max, m_full)) {
+        return identify_nw3_candidate_with_m(model, kt, syn_buf, row_stride, row_rel_off, slen,
+                                             erased_d, s_D, erased_p, s_P, e_max, m_full, out);
+    }
+    return false;
 }
 
 // Deterministic full-row, full-lane verification of an `Nw3Candidate` on one dirty tile:
@@ -13052,9 +13330,14 @@ CheetahResult execute_plan_verify(const IErasureCodec* codec,
                                   size_t buffer_bytes,
                                   const void* const* original_data,
                                   const void* const* recovery_data,
+                                  uint8_t* out_valid,
                                   void* workspace,
                                   size_t workspace_bytes,
                                   PinnedThreadPool* pool) {
+    if (!out_valid || !overlap::span_valid(out_valid, 1u)) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    const overlap::ByteSpan valid_span = overlap::make_span(out_valid, 1u);
     // Step 2: Buffer size check (BEFORE R == 0!)
     const size_t gran = codec ? codec->shard_size_granularity() : size_t{1u};
     if (!is_valid_buffer_size(buffer_bytes, gran)) {
@@ -13073,16 +13356,24 @@ CheetahResult execute_plan_verify(const IErasureCodec* codec,
     overlap::ByteSpan rec_arr{};
     if (!original_data || !recovery_data ||
         !overlap::ptr_array_span(original_data, K, orig_arr) ||
-        !overlap::ptr_array_span(recovery_data, R, rec_arr)) {
+        !overlap::ptr_array_span(recovery_data, R, rec_arr) ||
+        overlap::spans_overlap(valid_span, orig_arr) ||
+        overlap::spans_overlap(valid_span, rec_arr)) {
         return CHEETAH_INVALID_ARGUMENT;
     }
     for (uint32_t j = 0u; j < K; ++j) {
         if (!original_data[j]) return CHEETAH_INVALID_ARGUMENT;
         if (!overlap::span_valid(original_data[j], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+        if (overlap::spans_overlap(valid_span, overlap::make_span(original_data[j], buffer_bytes))) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
     }
     for (uint32_t r = 0u; r < R; ++r) {
         if (!recovery_data[r]) return CHEETAH_INVALID_ARGUMENT;
         if (!overlap::span_valid(recovery_data[r], buffer_bytes)) return CHEETAH_INVALID_ARGUMENT;
+        if (overlap::spans_overlap(valid_span, overlap::make_span(recovery_data[r], buffer_bytes))) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
     }
     // Step 7: Workspace check reusing validated `desc` (accepts (NULL, 0) for valid 0B codecs;
     // rejects bogus (NULL, >0) and misaligned workspace even when req_ws == 0 — !).
@@ -13106,7 +13397,9 @@ CheetahResult execute_plan_verify(const IErasureCodec* codec,
     // (preserving valid read-only shard deduplication).
     if (workspace != nullptr && workspace_bytes > 0u) {
         const overlap::ByteSpan ws_span = overlap::make_span(workspace, workspace_bytes);
-        if (overlap::spans_overlap(ws_span, orig_arr) || overlap::spans_overlap(ws_span, rec_arr)) {
+        if (overlap::spans_overlap(ws_span, orig_arr) ||
+            overlap::spans_overlap(ws_span, rec_arr) ||
+            overlap::spans_overlap(ws_span, valid_span)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
         for (uint32_t j = 0u; j < K; ++j) {
@@ -13128,7 +13421,8 @@ CheetahResult execute_plan_verify(const IErasureCodec* codec,
     if (st != CodecStatus::Ok) {
         return map_internal_codec_status(st);
     }
-    return match ? CHEETAH_SUCCESS : CHEETAH_DATA_CORRUPTED;
+    *out_valid = match ? uint8_t{1u} : uint8_t{0u};
+    return CHEETAH_SUCCESS;
 }
 
 static inline bool ensure_correct_support_tables(const ShardECModel& model,
@@ -13191,6 +13485,7 @@ struct PlanCorrectPreparedCtx {
     uint32_t e_max = 0u;
     bool correct_all = false;
     bool locate_only = false;
+    bool collaborative_irs = false;
     bool done_early = false;
 };
 
@@ -13309,87 +13604,10 @@ static CHEETAH_NOINLINE CheetahResult materialize_layout_and_ctx_pure(
     return CHEETAH_SUCCESS;
 }
 
-[[maybe_unused]] static CHEETAH_NOINLINE CheetahResult carve_correct_ctx_in_ws(
-    const IErasureCodec* codec,
-    uint32_t K,
-    uint32_t R,
-    size_t buffer_bytes,
-    void* const* original_data,
-    void* const* recovery_data,
-    void* const* recovered_original,
-    void* const* recovered_recovery,
-    uint32_t correct_flags,
-    uint32_t s_D,
-    uint32_t s_P,
-    const CorrectMetaSpans& meta,
-    void* workspace,
-    size_t workspace_bytes,
-    PlanCorrectPreparedCtx*& out_ctx) noexcept {
-    out_ctx = nullptr;
-    static_assert(sizeof(ShardECWireDescriptor) <= size_t{512u},
-                  "Scratch descriptor fits in validated >=4 KiB workspace prefix");
-    auto* ws_u8 = static_cast<uint8_t*>(workspace);
-    auto* d_ws = new (static_cast<void*>(ws_u8)) ShardECWireDescriptor{};
-    size_t enc_ws = 0u, ver_ws = 0u;
-    if (!query_desc_and_enc_ws_small(codec, buffer_bytes, *d_ws, enc_ws, ver_ws)) {
-        return CHEETAH_INTERNAL_ERROR;
-    }
-    ShardECWireDescriptor* desc_s = nullptr;
-    PlanCorrectPreparedCtx* ctx = nullptr;
-    if (const CheetahResult mrc = materialize_layout_and_ctx_pure(
-            d_ws, enc_ws, ver_ws, buffer_bytes, ws_u8, workspace_bytes, desc_s, ctx);
-        mrc != CHEETAH_SUCCESS) {
-        return mrc;
-    }
-    ctx->ws.model_storage->init(*desc_s);
-    if (!shard_ec_phys_bytes(*desc_s, buffer_bytes, ctx->s_phys)) {
-        return CHEETAH_INVALID_SIZE;
-    }
-    const bool correct_all = (correct_flags & CHEETAH_CORRECT_ALL) != 0u;
-    const bool locate_only = (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
-    uint32_t* erased_d = ctx->ws.support_slot0;
-    uint32_t* erased_p = ctx->ws.support_slot0 + s_D;
-    if (s_D > 0u) {
-        uint32_t di = 0u;
-        for (uint32_t j = 0u; j < K; ++j) {
-            if (original_data[j] == nullptr) erased_d[di++] = j;
-        }
-    }
-    if (s_P > 0u) {
-        uint32_t pi = 0u;
-        for (uint32_t r = 0u; r < R; ++r) {
-            if (recovery_data[r] == nullptr) erased_p[pi++] = r;
-        }
-    }
-    if (!locate_only && (s_D > 0u || (correct_all && s_P > 0u))) {
-        bool borrowed_unused = false;
-        if (!validate_writable_commit_disjoint(K, R, buffer_bytes,
-                                               original_data, recovery_data,
-                                               recovered_original, recovered_recovery,
-                                               correct_all, erased_d, s_D, erased_p, s_P,
-                                               meta, ctx->ws.ov2_arena, ctx->ws.ov2_arena_bytes,
-                                               borrowed_unused)) {
-            return CHEETAH_INVALID_ARGUMENT;
-        }
-    }
-    std::memset(ctx->ws.dirty_tile_bits, 0, (ctx->ws.part.bitmap_bits + 7u) / 8u);
-    ctx->meta = meta;
-    ctx->s_D = s_D;
-    ctx->s_P = s_P;
-    ctx->s = s_D + s_P;
-    ctx->e_max = (R - ctx->s) >> 1u;
-    ctx->correct_all = correct_all;
-    ctx->locate_only = locate_only;
-    out_ctx = ctx;
-    return CHEETAH_SUCCESS;
-}
-
 struct CorrectCallBox {
     const IErasureCodec* codec;
-    void* const* original_data;
-    void* const* recovery_data;
-    void* const* recovered_original;
-    void* const* recovered_recovery;
+    void* const* shards;
+    const uint8_t* erased;
     CheetahErrorReport* out_report;
     void* workspace;
     PinnedThreadPool* pool;
@@ -13399,6 +13617,7 @@ struct CorrectCallBox {
     uint32_t R;
     uint32_t correct_flags;
     CheetahEngine resolved_engine;
+    bool locate_only;
 };
 
 static CHEETAH_NOINLINE CheetahResult preflight_correct_before_ws_pure(
@@ -13410,39 +13629,44 @@ static CHEETAH_NOINLINE CheetahResult preflight_correct_before_ws_pure(
     uint32_t& out_s_P) noexcept {
     const uint32_t K = cb->K;
     const uint32_t R = cb->R;
-    const CheetahEngine resolved_engine = cb->resolved_engine;
+    const uint32_t N = K + R;
     const size_t buffer_bytes = cb->buffer_bytes;
-    void* const* original_data = cb->original_data;
-    void* const* recovery_data = cb->recovery_data;
-    void* const* recovered_original = cb->recovered_original;
-    void* const* recovered_recovery = cb->recovered_recovery;
+    void* const* shards = cb->shards;
+    const uint8_t* erased = cb->erased;
     const uint32_t correct_flags = cb->correct_flags;
+    const bool locate_only = cb->locate_only;
     CheetahErrorReport* out_report = cb->out_report;
     void* workspace = cb->workspace;
     const size_t workspace_bytes = cb->workspace_bytes;
-    static_assert(((sizeof(SupportState) + size_t{63u}) & ~size_t{63u}) + ((sizeof(Nw3Candidate) + size_t{63u}) & ~size_t{63u}) <= size_t{2048u},
+    static_assert(((sizeof(SupportState) + size_t{63u}) & ~size_t{63u}) +
+                      ((sizeof(Nw3Candidate) + size_t{63u}) & ~size_t{63u}) <=
+                      size_t{2048u},
                   "ShardECWorkView::state_blob must fit SupportState + Nw3Candidate");
     meta = CorrectMetaSpans{};
     out_s_D = 0u;
     out_s_P = 0u;
-    // --- Strict 7-Step Validation Precedence (docs/shard_ec_design.md §6.2) ---
-    // Step 2: Buffer size check (BEFORE R == 0 check; NEVER touches out_report!)
+
+    // Step 2: Buffer size check (BEFORE R == 0; NEVER touches out_report!)
     if (!is_valid_buffer_size(buffer_bytes, gran)) {
         return CHEETAH_INVALID_SIZE;
     }
     // Step 3: Flags validation
-    if ((correct_flags & ~uint32_t{3u}) != 0u) {
+    const uint32_t allowed_flags =
+        locate_only
+            ? 0u
+            : (CHEETAH_CORRECT_ALL | CHEETAH_CORRECT_COLLABORATIVE_IRS | CHEETAH_FLAG_PREVALIDATED);
+    if ((correct_flags & ~allowed_flags) != 0u) {
         return CHEETAH_INVALID_ARGUMENT;
     }
-    const bool correct_all = (correct_flags & CHEETAH_CORRECT_ALL) != 0u;
-    const bool locate_only = (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
+    if (locate_only && out_report == nullptr) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    const bool correct_all = !locate_only && ((correct_flags & CHEETAH_CORRECT_ALL) != 0u);
+    const bool prevalidated = !locate_only && ((correct_flags & CHEETAH_FLAG_PREVALIDATED) != 0u);
 
-    // Step 4: Report validation (24B ILP32 / 32B LP64 + span wraparound/overlap; NEVER touches out_report!)
+    // Step 4: Report validation (NEVER touches out_report on error!)
     if (out_report != nullptr) {
         if (!overlap::span_valid(out_report, sizeof(CheetahErrorReport))) {
-            return CHEETAH_INVALID_ARGUMENT;
-        }
-        if (out_report->struct_size != static_cast<uint32_t>(sizeof(CheetahErrorReport))) {
             return CHEETAH_INVALID_ARGUMENT;
         }
         meta.rep = overlap::make_span(out_report, sizeof(CheetahErrorReport));
@@ -13463,17 +13687,30 @@ static CHEETAH_NOINLINE CheetahResult preflight_correct_before_ws_pure(
         }
     }
 
-    // Step 5: R == 0 support check (BEFORE workspace checks!)
-    (void)resolved_engine;
-    if (R == 0u) {
-        if (!original_data || !overlap::ptr_array_span(original_data, K, meta.orig_arr)) {
+    if (!shards || !overlap::ptr_array_span(shards, N, meta.orig_arr)) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    if (erased != nullptr) {
+        if (!overlap::span_valid(erased, N)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
+        meta.rec_arr = overlap::make_span(erased, N);
+    }
+    if (overlap::spans_overlap(meta.rep, meta.orig_arr) ||
+        overlap::spans_overlap(meta.rep, meta.rec_arr) ||
+        overlap::spans_overlap(meta.idx, meta.orig_arr) ||
+        overlap::spans_overlap(meta.idx, meta.rec_arr)) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+
+    // Step 5: R == 0 check (NeedMoreData if erased > 0, else Unsupported!)
+    if (R == 0u) {
         uint32_t s_D0 = 0u;
         for (uint32_t j = 0u; j < K; ++j) {
-            if (original_data[j] == nullptr) {
+            const bool is_er = (erased != nullptr && erased[j] != 0u);
+            if (is_er) {
                 ++s_D0;
-            } else if (!overlap::span_valid(original_data[j], buffer_bytes)) {
+            } else if (!shards[j] || !overlap::span_valid(shards[j], buffer_bytes)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
         }
@@ -13490,35 +13727,25 @@ static CHEETAH_NOINLINE CheetahResult preflight_correct_before_ws_pure(
             meta.ws = overlap::make_span(workspace, workspace_bytes);
             if (overlap::spans_overlap(meta.ws, meta.rep) ||
                 overlap::spans_overlap(meta.ws, meta.idx) ||
-                overlap::spans_overlap(meta.ws, meta.orig_arr)) {
+                overlap::spans_overlap(meta.ws, meta.orig_arr) ||
+                overlap::spans_overlap(meta.ws, meta.rec_arr)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
         }
-        if (overlap::spans_overlap(meta.rep, meta.orig_arr) ||
-            overlap::spans_overlap(meta.idx, meta.orig_arr)) {
-            return CHEETAH_INVALID_ARGUMENT;
-        }
-        for (uint32_t j = 0u; j < K; ++j) {
-            if (original_data[j] != nullptr) {
-                const overlap::ByteSpan s_j = overlap::make_span(original_data[j], buffer_bytes);
-                if (overlap::spans_overlap(s_j, meta.ws) ||
-                    overlap::spans_overlap(s_j, meta.rep) ||
-                    overlap::spans_overlap(s_j, meta.idx)) {
-                    return CHEETAH_INVALID_ARGUMENT;
+        if (!prevalidated) {
+            for (uint32_t j = 0u; j < K; ++j) {
+                const bool is_er = (erased != nullptr && erased[j] != 0u);
+                if (!is_er) {
+                    const overlap::ByteSpan s_j = overlap::make_span(shards[j], buffer_bytes);
+                    if (overlap::spans_overlap(s_j, meta.ws) ||
+                        overlap::spans_overlap(s_j, meta.rep) ||
+                        overlap::spans_overlap(s_j, meta.idx)) {
+                        return CHEETAH_INVALID_ARGUMENT;
+                    }
                 }
             }
         }
         if (s_D0 > 0u) {
-            // Unread-destination rule (cheetah.h): on R == 0 with erasures, recovered_original[]
-            // entries are never dereferenced; guard the supplied pointer array span itself.
-            if (out_report != nullptr && !locate_only && recovered_original != nullptr) {
-                overlap::ByteSpan tmp_out_orig{};
-                if (!overlap::ptr_array_span(recovered_original, K, tmp_out_orig) ||
-                    overlap::spans_overlap(meta.rep, tmp_out_orig) ||
-                    overlap::spans_overlap(meta.idx, tmp_out_orig)) {
-                    return CHEETAH_INVALID_ARGUMENT;
-                }
-            }
             write_report_failure(out_report, s_D0);
             return CHEETAH_NEED_MORE_DATA;
         }
@@ -13528,39 +13755,31 @@ static CHEETAH_NOINLINE CheetahResult preflight_correct_before_ws_pure(
         return CHEETAH_UNSUPPORTED;
     }
 
-    // Step 6: Shard pointer, 64B alignment, span wraparound, erasure count & destination preflight!
-    if (!original_data || !recovery_data ||
-        !overlap::ptr_array_span(original_data, K, meta.orig_arr) ||
-        !overlap::ptr_array_span(recovery_data, R, meta.rec_arr)) {
-        return CHEETAH_INVALID_ARGUMENT;
-    }
-    if (overlap::spans_overlap(meta.rep, meta.orig_arr) ||
-        overlap::spans_overlap(meta.rep, meta.rec_arr) ||
-        overlap::spans_overlap(meta.idx, meta.orig_arr) ||
-        overlap::spans_overlap(meta.idx, meta.rec_arr)) {
-        return CHEETAH_INVALID_ARGUMENT;
-    }
+    // Step 6: Surviving shard validation & erasure count BEFORE s > R check!
     uint32_t s_D = 0u;
     uint32_t s_P = 0u;
     for (uint32_t j = 0u; j < K; ++j) {
-        if (original_data[j] == nullptr) {
+        const bool is_er = (erased != nullptr && erased[j] != 0u);
+        if (is_er) {
             ++s_D;
-        } else if (!overlap::span_valid(original_data[j], buffer_bytes)) {
+        } else if (!shards[j] || !overlap::span_valid(shards[j], buffer_bytes)) {
             return CHEETAH_INVALID_ARGUMENT;
-        } else {
-            const overlap::ByteSpan s_j = overlap::make_span(original_data[j], buffer_bytes);
+        } else if (!prevalidated) {
+            const overlap::ByteSpan s_j = overlap::make_span(shards[j], buffer_bytes);
             if (overlap::spans_overlap(s_j, meta.rep) || overlap::spans_overlap(s_j, meta.idx)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
         }
     }
     for (uint32_t r = 0u; r < R; ++r) {
-        if (recovery_data[r] == nullptr) {
+        const uint32_t idx = K + r;
+        const bool is_er = (erased != nullptr && erased[idx] != 0u);
+        if (is_er) {
             ++s_P;
-        } else if (!overlap::span_valid(recovery_data[r], buffer_bytes)) {
+        } else if (!shards[idx] || !overlap::span_valid(shards[idx], buffer_bytes)) {
             return CHEETAH_INVALID_ARGUMENT;
-        } else {
-            const overlap::ByteSpan s_r = overlap::make_span(recovery_data[r], buffer_bytes);
+        } else if (!prevalidated) {
+            const overlap::ByteSpan s_r = overlap::make_span(shards[idx], buffer_bytes);
             if (overlap::spans_overlap(s_r, meta.rep) || overlap::spans_overlap(s_r, meta.idx)) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
@@ -13568,82 +13787,48 @@ static CHEETAH_NOINLINE CheetahResult preflight_correct_before_ws_pure(
     }
     const uint32_t s = s_D + s_P;
     if (s > R) {
-        // Before writing failure report, verify out_report / error_indices do NOT overlap
-        // caller workspace or supplied active recovery pointer arrays (never mutate aliased memory!).
-        if (out_report != nullptr) {
-            if (workspace != nullptr && workspace_bytes > 0u &&
-                overlap::span_valid(workspace, workspace_bytes)) {
-                const overlap::ByteSpan ws_tmp = overlap::make_span(workspace, workspace_bytes);
-                if (overlap::spans_overlap(meta.rep, ws_tmp) ||
-                    overlap::spans_overlap(meta.idx, ws_tmp)) {
-                    return CHEETAH_INVALID_ARGUMENT;
-                }
-            }
-            if (!locate_only) {
-                // Unread-destination rule (cheetah.h): on s > R, destination entries are never
-                // dereferenced; guard any supplied active recovery pointer array spans themselves.
-                if (s_D > 0u && recovered_original != nullptr) {
-                    overlap::ByteSpan tmp_out_orig{};
-                    if (!overlap::ptr_array_span(recovered_original, K, tmp_out_orig) ||
-                        overlap::spans_overlap(meta.rep, tmp_out_orig) ||
-                        overlap::spans_overlap(meta.idx, tmp_out_orig)) {
-                        return CHEETAH_INVALID_ARGUMENT;
-                    }
-                }
-                if (correct_all && recovered_recovery != nullptr) {
-                    overlap::ByteSpan tmp_out_rec{};
-                    if (!overlap::ptr_array_span(recovered_recovery, R, tmp_out_rec) ||
-                        overlap::spans_overlap(meta.rep, tmp_out_rec) ||
-                        overlap::spans_overlap(meta.idx, tmp_out_rec)) {
-                        return CHEETAH_INVALID_ARGUMENT;
-                    }
-                }
+        if (out_report != nullptr && workspace != nullptr && workspace_bytes > 0u &&
+            overlap::span_valid(workspace, workspace_bytes)) {
+            const overlap::ByteSpan ws_tmp = overlap::make_span(workspace, workspace_bytes);
+            if (overlap::spans_overlap(meta.rep, ws_tmp) ||
+                overlap::spans_overlap(meta.idx, ws_tmp)) {
+                return CHEETAH_INVALID_ARGUMENT;
             }
         }
         write_report_failure(out_report, s);
         return CHEETAH_NEED_MORE_DATA;
     }
+
     if (!locate_only) {
         if (s_D > 0u) {
-            if (!recovered_original ||
-                !overlap::ptr_array_span(recovered_original, K, meta.out_orig_arr) ||
-                overlap::spans_overlap(meta.rep, meta.out_orig_arr) ||
-                overlap::spans_overlap(meta.idx, meta.out_orig_arr)) {
-                return CHEETAH_INVALID_ARGUMENT;
-            }
             for (uint32_t j = 0u; j < K; ++j) {
-                if (original_data[j] == nullptr) {
-                    if (!recovered_original[j]) return CHEETAH_INVALID_ARGUMENT;
-                    if (!overlap::span_valid(recovered_original[j], buffer_bytes)) {
+                if (erased != nullptr && erased[j] != 0u) {
+                    if (!shards[j] || !overlap::span_valid(shards[j], buffer_bytes)) {
                         return CHEETAH_INVALID_ARGUMENT;
                     }
-                    const overlap::ByteSpan d_j =
-                        overlap::make_span(recovered_original[j], buffer_bytes);
-                    if (overlap::spans_overlap(d_j, meta.rep) ||
-                        overlap::spans_overlap(d_j, meta.idx)) {
-                        return CHEETAH_INVALID_ARGUMENT;
+                    if (!prevalidated) {
+                        const overlap::ByteSpan d_j = overlap::make_span(shards[j], buffer_bytes);
+                        if (overlap::spans_overlap(d_j, meta.rep) ||
+                            overlap::spans_overlap(d_j, meta.idx)) {
+                            return CHEETAH_INVALID_ARGUMENT;
+                        }
                     }
                 }
             }
         }
         if (correct_all && s_P > 0u) {
-            if (!recovered_recovery ||
-                !overlap::ptr_array_span(recovered_recovery, R, meta.out_rec_arr) ||
-                overlap::spans_overlap(meta.rep, meta.out_rec_arr) ||
-                overlap::spans_overlap(meta.idx, meta.out_rec_arr)) {
-                return CHEETAH_INVALID_ARGUMENT;
-            }
             for (uint32_t r = 0u; r < R; ++r) {
-                if (recovery_data[r] == nullptr) {
-                    if (!recovered_recovery[r]) return CHEETAH_INVALID_ARGUMENT;
-                    if (!overlap::span_valid(recovered_recovery[r], buffer_bytes)) {
+                const uint32_t idx = K + r;
+                if (erased != nullptr && erased[idx] != 0u) {
+                    if (!shards[idx] || !overlap::span_valid(shards[idx], buffer_bytes)) {
                         return CHEETAH_INVALID_ARGUMENT;
                     }
-                    const overlap::ByteSpan d_r =
-                        overlap::make_span(recovered_recovery[r], buffer_bytes);
-                    if (overlap::spans_overlap(d_r, meta.rep) ||
-                        overlap::spans_overlap(d_r, meta.idx)) {
-                        return CHEETAH_INVALID_ARGUMENT;
+                    if (!prevalidated) {
+                        const overlap::ByteSpan d_r = overlap::make_span(shards[idx], buffer_bytes);
+                        if (overlap::spans_overlap(d_r, meta.rep) ||
+                            overlap::spans_overlap(d_r, meta.idx)) {
+                            return CHEETAH_INVALID_ARGUMENT;
+                        }
                     }
                 }
             }
@@ -13659,10 +13844,9 @@ static CHEETAH_NOINLINE CheetahResult validate_correct_ws_nonoverlap(
     uint32_t K,
     uint32_t R,
     size_t buffer_bytes,
-    void* const* original_data,
-    void* const* recovery_data,
-    void* const* recovered_original,
-    void* const* recovered_recovery,
+    void* const* shards,
+    const uint8_t* erased,
+    bool locate_only,
     uint32_t correct_flags,
     size_t req_ws,
     void* workspace,
@@ -13672,37 +13856,33 @@ static CHEETAH_NOINLINE CheetahResult validate_correct_ws_nonoverlap(
     if (!is_aligned64(workspace)) return CHEETAH_BAD_ALIGNMENT;
     if (!overlap::span_valid(workspace, workspace_bytes)) return CHEETAH_INVALID_ARGUMENT;
     if (workspace_bytes < req_ws) return CHEETAH_WORKSPACE_TOO_SMALL;
-    const bool correct_all = (correct_flags & CHEETAH_CORRECT_ALL) != 0u;
-    const bool locate_only = (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
+    const bool correct_all = !locate_only && ((correct_flags & CHEETAH_CORRECT_ALL) != 0u);
+    const bool prevalidated = !locate_only && ((correct_flags & CHEETAH_FLAG_PREVALIDATED) != 0u);
     meta.ws = overlap::make_span(workspace, workspace_bytes);
+    if (prevalidated) {
+        return CHEETAH_SUCCESS;
+    }
     if (overlap::spans_overlap(meta.ws, meta.rep) ||
         overlap::spans_overlap(meta.ws, meta.idx) ||
         overlap::spans_overlap(meta.ws, meta.orig_arr) ||
-        overlap::spans_overlap(meta.ws, meta.rec_arr) ||
-        overlap::spans_overlap(meta.ws, meta.out_orig_arr) ||
-        overlap::spans_overlap(meta.ws, meta.out_rec_arr)) {
+        overlap::spans_overlap(meta.ws, meta.rec_arr)) {
         return CHEETAH_INVALID_ARGUMENT;
     }
     for (uint32_t j = 0u; j < K; ++j) {
-        if (original_data[j] != nullptr) {
-            if (overlap::spans_overlap(meta.ws, overlap::make_span(original_data[j], buffer_bytes))) {
+        const bool is_er = (erased != nullptr && erased[j] != 0u);
+        if (!is_er || !locate_only) {
+            if (overlap::spans_overlap(meta.ws, overlap::make_span(shards[j], buffer_bytes))) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
-        } else if (!locate_only &&
-                   overlap::spans_overlap(meta.ws,
-                                          overlap::make_span(recovered_original[j], buffer_bytes))) {
-            return CHEETAH_INVALID_ARGUMENT;
         }
     }
     for (uint32_t r = 0u; r < R; ++r) {
-        if (recovery_data[r] != nullptr) {
-            if (overlap::spans_overlap(meta.ws, overlap::make_span(recovery_data[r], buffer_bytes))) {
+        const uint32_t idx = K + r;
+        const bool is_er = (erased != nullptr && erased[idx] != 0u);
+        if (!is_er || (!locate_only && correct_all)) {
+            if (overlap::spans_overlap(meta.ws, overlap::make_span(shards[idx], buffer_bytes))) {
                 return CHEETAH_INVALID_ARGUMENT;
             }
-        } else if (!locate_only && correct_all &&
-                   overlap::spans_overlap(meta.ws,
-                                          overlap::make_span(recovered_recovery[r], buffer_bytes))) {
-            return CHEETAH_INVALID_ARGUMENT;
         }
     }
     return CHEETAH_SUCCESS;
@@ -14029,19 +14209,28 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
                 // Gate projection & solver on `e_max > 0u`
                 if (e_max > 0u && !(model.is_direct && desc.is_raid6)) {
                     tile_projected = true;
-                    // M-CH-5B: True p=0-only upfront syndrome projection (4x less GF8, 2x less GF16/GF32!).
-                    // Any rare cancelled root is resolved directly via `bad_lane` from live `ws.syn_buf`.
-                    std::memset(ws.proj_cols, 0, static_cast<size_t>(R) * model.f.sym_bytes);
-                    project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride, 0u, off, slen,
-                                                 1u, ws.proj_cols, pool);
-                    bool v_par_ready = false;
-                    bool grew = false;
-                    if (!solve_and_union_column(model, kt, ws, ws.proj_cols, erased_d, s_D, erased_p, s_P,
-                                                cand_err, e_cnt, e_max, grew, pool, &v_par_ready)) {
-                        write_report_failure(out_report, s);
-                        return CHEETAH_UNCORRECTABLE;
+                    if (ctx.collaborative_irs) {
+                        const uint32_t prev_e = e_cnt;
+                        if (!solve_collaborative_irs_columns(model, kt, ws, ws.syn_buf, syn_stride,
+                                                             0u, slen, erased_d, s_D, erased_p, s_P,
+                                                             cand_err, e_cnt, e_max, pool)) {
+                            write_report_failure(out_report, s);
+                            return CHEETAH_UNCORRECTABLE;
+                        }
+                        if (e_cnt != prev_e) tables_dirty = true;
+                    } else {
+                        std::memset(ws.proj_cols, 0, static_cast<size_t>(R) * model.f.sym_bytes);
+                        project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride, 0u, off, slen,
+                                                     1u, ws.proj_cols, pool);
+                        bool v_par_ready = false;
+                        bool grew = false;
+                        if (!solve_and_union_column(model, kt, ws, ws.proj_cols, erased_d, s_D, erased_p, s_P,
+                                                    cand_err, e_cnt, e_max, grew, pool, &v_par_ready)) {
+                            write_report_failure(out_report, s);
+                            return CHEETAH_UNCORRECTABLE;
+                        }
+                        if (grew) tables_dirty = true;
                     }
-                    if (grew) tables_dirty = true;
                 }
             }
 
@@ -14697,16 +14886,23 @@ static CHEETAH_NOINLINE CheetahResult finish_mode1_phase2_from_blob(
          !model.desc.has_spillover && model.R == model.T);
 
     if (need_proj) {
-        // M-CH-5B: Solve p=0 upfront; any rare missed/cancelled root is resolved directly from
-        // live `ws.syn_buf` via deterministic `fail_lane` extraction (0 extra R*S projection passes!).
-        bool v_par_ready = false;
-        bool grew_unused = false;
-        if (!solve_and_union_column(model, kt, ws, ws.proj_cols, erased_d, s_D, erased_p, s_P,
-                                    cand_err, e_cnt, e_max, grew_unused, pool, &v_par_ready,
-                                    can_cache_lam ? ws.support_tables : nullptr,
-                                    can_cache_lam ? &cached_lam_deg : nullptr)) {
-            write_report_failure(out_report, s);
-            return CHEETAH_UNCORRECTABLE;
+        if (ctx.collaborative_irs) {
+            if (!solve_collaborative_irs_columns(model, kt, ws, ws.syn_buf, syn_stride,
+                                                 0u, s_phys, erased_d, s_D, erased_p, s_P,
+                                                 cand_err, e_cnt, e_max, pool)) {
+                write_report_failure(out_report, s);
+                return CHEETAH_UNCORRECTABLE;
+            }
+        } else {
+            bool v_par_ready = false;
+            bool grew_unused = false;
+            if (!solve_and_union_column(model, kt, ws, ws.proj_cols, erased_d, s_D, erased_p, s_P,
+                                        cand_err, e_cnt, e_max, grew_unused, pool, &v_par_ready,
+                                        can_cache_lam ? ws.support_tables : nullptr,
+                                        can_cache_lam ? &cached_lam_deg : nullptr)) {
+                write_report_failure(out_report, s);
+                return CHEETAH_UNCORRECTABLE;
+            }
         }
     }
 
@@ -14909,9 +15105,8 @@ static CHEETAH_NOINLINE CheetahResult validate_correct_all_pure(
     }
     if (!check_ws) return CHEETAH_SUCCESS;
     return validate_correct_ws_nonoverlap(
-        cb->K, cb->R, cb->buffer_bytes, cb->original_data, cb->recovery_data,
-        cb->recovered_original, cb->recovered_recovery, cb->correct_flags,
-        req_ws, cb->workspace, cb->workspace_bytes, meta);
+        cb->K, cb->R, cb->buffer_bytes, cb->shards, cb->erased, cb->locate_only,
+        cb->correct_flags, req_ws, cb->workspace, cb->workspace_bytes, meta);
 }
 
 static CHEETAH_NOINLINE CheetahResult carve_correct_ctx_from_box(
@@ -14946,27 +15141,43 @@ static CHEETAH_NOINLINE CheetahResult carve_correct_ctx_from_box(
         vrc != CHEETAH_SUCCESS) {
         return vrc;
     }
-    const bool correct_all = (cb->correct_flags & CHEETAH_CORRECT_ALL) != 0u;
-    const bool locate_only = (cb->correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
+    const bool locate_only = cb->locate_only;
+    const bool correct_all = !locate_only && ((cb->correct_flags & CHEETAH_CORRECT_ALL) != 0u);
+    const bool prevalidated = !locate_only && ((cb->correct_flags & CHEETAH_FLAG_PREVALIDATED) != 0u);
     uint32_t* erased_d = ctx->ws.support_slot0;
     uint32_t* erased_p = ctx->ws.support_slot0 + s_D;
     if (s_D > 0u) {
         uint32_t di = 0u;
         for (uint32_t j = 0u; j < cb->K; ++j) {
-            if (cb->original_data[j] == nullptr) erased_d[di++] = j;
+            if (cb->erased != nullptr && cb->erased[j] != 0u) erased_d[di++] = j;
         }
     }
     if (s_P > 0u) {
         uint32_t pi = 0u;
         for (uint32_t r = 0u; r < cb->R; ++r) {
-            if (cb->recovery_data[r] == nullptr) erased_p[pi++] = r;
+            if (cb->erased != nullptr && cb->erased[cb->K + r] != 0u) erased_p[pi++] = r;
         }
     }
-    if (!locate_only && (s_D > 0u || (correct_all && s_P > 0u))) {
+    if (s_D + s_P == 0u) {
+        ctx->original_data = cb->shards;
+        ctx->recovery_data = cb->shards + cb->K;
+    } else {
+        void** sp = ctx->ws.surv_ptrs;
+        const uint32_t N = cb->K + cb->R;
+        for (uint32_t i = 0u; i < N; ++i) {
+            sp[i] = (cb->erased != nullptr && cb->erased[i] != 0u) ? nullptr : cb->shards[i];
+        }
+        ctx->original_data = sp;
+        ctx->recovery_data = sp + cb->K;
+    }
+    ctx->recovered_original = cb->shards;
+    ctx->recovered_recovery = cb->shards + cb->K;
+
+    if (!locate_only && !prevalidated && (s_D > 0u || (correct_all && s_P > 0u))) {
         bool borrowed_unused = false;
         if (!validate_writable_commit_disjoint(cb->K, cb->R, cb->buffer_bytes,
-                                               cb->original_data, cb->recovery_data,
-                                               cb->recovered_original, cb->recovered_recovery,
+                                               ctx->original_data, ctx->recovery_data,
+                                               ctx->recovered_original, ctx->recovered_recovery,
                                                correct_all, erased_d, s_D, erased_p, s_P,
                                                ctx->meta, ctx->ws.ov2_arena, ctx->ws.ov2_arena_bytes,
                                                borrowed_unused)) {
@@ -14974,16 +15185,15 @@ static CHEETAH_NOINLINE CheetahResult carve_correct_ctx_from_box(
         }
     }
     std::memset(ctx->ws.dirty_tile_bits, 0, (ctx->ws.part.bitmap_bits + 7u) / 8u);
-    ctx->original_data = cb->original_data;
-    ctx->recovery_data = cb->recovery_data;
-    ctx->recovered_original = cb->recovered_original;
-    ctx->recovered_recovery = cb->recovered_recovery;
     ctx->out_report = cb->out_report;
     ctx->buffer_bytes = cb->buffer_bytes;
     ctx->s_D = s_D;
     ctx->s_P = s_P;
     ctx->s = s_D + s_P;
-    ctx->e_max = (cb->R - ctx->s) >> 1u;
+    ctx->collaborative_irs = (cb->correct_flags & CHEETAH_CORRECT_COLLABORATIVE_IRS) != 0u;
+    ctx->e_max = ctx->collaborative_irs
+                     ? ((cb->R > ctx->s) ? (cb->R - ctx->s - 1u) : 0u)
+                     : ((cb->R - ctx->s) >> 1u);
     ctx->correct_all = correct_all;
     ctx->locate_only = locate_only;
     out_ctx = ctx;
@@ -14996,10 +15206,9 @@ static CHEETAH_NOINLINE CheetahResult setup_correct_ctx_box(
     uint32_t R,
     CheetahEngine resolved_engine,
     size_t buffer_bytes,
-    void* const* original_data,
-    void* const* recovery_data,
-    void* const* recovered_original,
-    void* const* recovered_recovery,
+    void* const* shards,
+    const uint8_t* erased,
+    bool locate_only,
     uint32_t correct_flags,
     CheetahErrorReport* out_report,
     void* workspace,
@@ -15010,8 +15219,8 @@ static CHEETAH_NOINLINE CheetahResult setup_correct_ctx_box(
     out_done_early = false;
     out_ctx = nullptr;
     const CorrectCallBox cb{
-        codec, original_data, recovery_data, recovered_original, recovered_recovery,
-        out_report, workspace, pool, buffer_bytes, workspace_bytes, K, R, correct_flags, resolved_engine
+        codec, shards, erased, out_report, workspace, pool,
+        buffer_bytes, workspace_bytes, K, R, correct_flags, resolved_engine, locate_only
     };
     size_t gran = 1u;
     bool corr_ok = false;
@@ -15024,8 +15233,7 @@ static CHEETAH_NOINLINE CheetahResult setup_correct_ctx_box(
     size_t req_ws = 0u;
     bool speculate_verify = false;
     const uint32_t s = s_D + s_P;
-    if (!query_correct_ws_and_spec(
-            codec, buffer_bytes, s, (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u, req_ws, speculate_verify)) {
+    if (!query_correct_ws_and_spec(codec, buffer_bytes, s, locate_only, req_ws, speculate_verify)) {
         return CHEETAH_INVALID_SIZE;
     }
     if (const CheetahResult wrc = validate_correct_all_pure(&cb, gran, corr_ok, true, req_ws, nullptr, s_D, s_P);
@@ -15033,11 +15241,15 @@ static CHEETAH_NOINLINE CheetahResult setup_correct_ctx_box(
         return wrc;
     }
     if (speculate_verify) {
+        const uint32_t e_max_spec =
+            ((correct_flags & CHEETAH_CORRECT_COLLABORATIVE_IRS) != 0u)
+                ? ((R > s) ? (R - s - 1u) : 0u)
+                : ((R - s) >> 1u);
         const CheetahResult src = run_correct_speculate_verify(
             codec, buffer_bytes,
-            static_cast<const void* const*>(original_data),
-            static_cast<const void* const*>(recovery_data),
-            out_report, workspace, workspace_bytes, pool, (R - s) >> 1u, out_done_early);
+            static_cast<const void* const*>(shards),
+            static_cast<const void* const*>(shards + K),
+            out_report, workspace, workspace_bytes, pool, e_max_spec, out_done_early);
         if (src != CHEETAH_SUCCESS || out_done_early) {
             return src;
         }
@@ -15051,10 +15263,9 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                                    CheetahEngine resolved_engine,
                                    CheetahCpuIsa resolved_isa,
                                    size_t buffer_bytes,
-                                   void* const* original_data,
-                                   void* const* recovery_data,
-                                   void* const* recovered_original,
-                                   void* const* recovered_recovery,
+                                   void* const* shards,
+                                   const uint8_t* erased,
+                                   bool locate_only,
                                    uint32_t correct_flags,
                                    CheetahErrorReport* out_report,
                                    void* workspace,
@@ -15064,8 +15275,8 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     PlanCorrectPreparedCtx* ctx = nullptr;
     if (const CheetahResult prc = setup_correct_ctx_box(
             codec, K, R, resolved_engine, buffer_bytes,
-            original_data, recovery_data, recovered_original, recovered_recovery,
-            correct_flags, out_report, workspace, workspace_bytes, pool,
+            shards, erased, locate_only, correct_flags,
+            out_report, workspace, workspace_bytes, pool,
             done_early, ctx);
         prc != CHEETAH_SUCCESS || done_early) {
         return prc;
@@ -15974,6 +16185,19 @@ CHEETAH_NOINLINE void pu_gf8_mac_rmw_2src_8out(uint8_t* const dsts[8],
     cheetah_core::r0_avx512_gfni::gf256_mac_rmw_2src_8out(
         dsts, num_dst, a0, b0, a1, b1, coeffs0, coeffs1, row0_is_ones, len);
 }
+
+CHEETAH_NOINLINE void pu_gf8_mac_rmw_4src_8out(uint8_t* const dsts[8],
+                                               uint32_t num_dst,
+                                               const uint8_t* const a[4],
+                                               const uint8_t* const b[4],
+                                               uint32_t num_src,
+                                               const uint8_t* row_major_coeffs,
+                                               uint32_t coeff_stride,
+                                               bool row0_is_ones,
+                                               size_t len) noexcept {
+    cheetah_core::r0_avx512_gfni::gf256_mac_rmw_4src_8out(
+        dsts, num_dst, a, b, num_src, row_major_coeffs, coeff_stride, row0_is_ones, len);
+}
 #endif
 
 CHEETAH_NOINLINE void pu_gf8_mac_rmw_4out(uint32_t isa_tier,
@@ -16017,21 +16241,21 @@ CHEETAH_NOINLINE void pu_gf8_mac_rmw_4out(uint32_t isa_tier,
         return;
     }
 #elif defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
-    if (isa_tier == 5u) {
 # if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
-        if (cheetah_internal::arm64_has_sve2()) {
-            portable::gf8_mac_rmw_4out_sve2(
-                dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
-            return;
-        }
+    if (isa_tier == 9u && cheetah_internal::arm64_has_sve2()) {
+        portable::gf8_mac_rmw_4out_sve2(
+            dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+        return;
+    }
 # endif
 # if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
-        if (cheetah_internal::arm64_has_sha3()) {
-            portable::gf8_mac_rmw_4out_neon_sha3(
-                dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
-            return;
-        }
+    if (isa_tier == 8u && cheetah_internal::arm64_has_sha3()) {
+        portable::gf8_mac_rmw_4out_neon_sha3(
+            dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+        return;
+    }
 # endif
+    if (isa_tier == 5u || isa_tier == 8u || isa_tier == 9u) {
         portable::gf8_mac_rmw_4out_neon_armv80(
             dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
         return;
@@ -16048,9 +16272,11 @@ CHEETAH_NOINLINE void pu_kt_compact64_gf16(
     const shard_ec::PuUpdatePairPtrs* pairs,
     uint32_t num_updates,
     void* const* recovery_data,
+    size_t slice_off,
     size_t slice_bytes,
-    void* ws_scratch) noexcept {
-    kt.pu_compact64_gf16(plan, pairs, num_updates, recovery_data, 0u, slice_bytes, ws_scratch);
+    void* ws_shared,
+    void* ws_worker) noexcept {
+    kt.pu_compact64_gf16(plan, pairs, num_updates, recovery_data, slice_off, slice_bytes, ws_shared, ws_worker);
 }
 
 CHEETAH_NOINLINE void pu_kt_rational32_gf16(
@@ -16058,9 +16284,11 @@ CHEETAH_NOINLINE void pu_kt_rational32_gf16(
     const shard_ec::PuRational32Plan* plan,
     const shard_ec::PuUpdatePairPtrs* pairs,
     void* const* recovery_data,
+    size_t slice_off,
     size_t slice_bytes,
-    void* ws_scratch) noexcept {
-    kt.pu_rational32_gf16(plan, pairs, recovery_data, 0u, slice_bytes, ws_scratch);
+    void* ws_shared,
+    void* ws_worker) noexcept {
+    kt.pu_rational32_gf16(plan, pairs, recovery_data, slice_off, slice_bytes, ws_shared, ws_worker);
 }
 
 }  // namespace cheetah_core::parity_update::detail_pu_leaf

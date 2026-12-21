@@ -326,7 +326,10 @@ CHEETAH_FORCE_INLINE uint8x16_t neon_gf_mul_xor_vec(
 #endif
 
 struct CHEETAH_NEON_OPS_STRUCT_NAME {
-    static constexpr const char* kName = "NEON";
+#ifndef CHEETAH_NEON_OPS_KNAME
+# define CHEETAH_NEON_OPS_KNAME "NEON"
+#endif
+    static constexpr const char* kName = CHEETAH_NEON_OPS_KNAME;
     static constexpr bool kHasSimdDeinterleave = true;
     static constexpr bool kHasSimdFwht65535 = true;
     static constexpr bool kHasSimdEvalLocatorGf8 = true;
@@ -3963,7 +3966,34 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
     CHEETAH_NOINLINE static void fwht_stages_from_16(uint16_t* data, uint32_t n,
                                                      uint32_t start_dist,
                                                      uint16x8_t all_ones) noexcept {
-        for (uint32_t dist = start_dist; dist < n; dist <<= 1u) {
+        uint32_t dist = start_dist;
+        for (; (dist << 2u) <= n; dist <<= 2u) {
+            const uint32_t d1 = dist;
+            const uint32_t d2 = dist << 1u;
+            const uint32_t d3 = d1 + d2;
+            const uint32_t step = dist << 2u;
+            for (uint32_t base = 0u; base < n; base += step) {
+                uint16_t* p0 = data + base;
+                uint16_t* p1 = p0 + d1;
+                uint16_t* p2 = p0 + d2;
+                uint16_t* p3 = p0 + d3;
+                for (uint32_t j = 0u; j < d1; j += 8u) {
+                    uint16x8_t a = vld1q_u16(p0 + j);
+                    uint16x8_t b = vld1q_u16(p1 + j);
+                    uint16x8_t c = vld1q_u16(p2 + j);
+                    uint16x8_t d = vld1q_u16(p3 + j);
+                    neon_fwht_bfly(a, b, all_ones);
+                    neon_fwht_bfly(c, d, all_ones);
+                    neon_fwht_bfly(a, c, all_ones);
+                    neon_fwht_bfly(b, d, all_ones);
+                    vst1q_u16(p0 + j, a);
+                    vst1q_u16(p1 + j, b);
+                    vst1q_u16(p2 + j, c);
+                    vst1q_u16(p3 + j, d);
+                }
+            }
+        }
+        for (; dist < n; dist <<= 1u) {
             const uint32_t step = dist << 1u;
             for (uint32_t base = 0u; base < n; base += step) {
                 uint16_t* pa = data + base;

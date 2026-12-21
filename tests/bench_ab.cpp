@@ -11,6 +11,67 @@
 
 #include "cheetah.h"
 
+#include <vector>
+// --- CHEETAH_2.0 test migration helpers ---
+namespace cheetah_test_v2 {
+inline size_t plan_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_ver_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_cor_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_upd_ws_bytes(const CheetahPlan* p, size_t s, uint32_t u) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline CheetahResult plan_create_s(uint32_t k, uint32_t r, size_t s,
+                                   const CheetahOptions* opts, CheetahPlan** out) noexcept {
+    CheetahOptions o = opts ? *opts : cheetah_options_default();
+    o.hint_shard_bytes = (s <= 0xFFFFFFFFu) ? static_cast<uint32_t>(s) : 0u;
+    if (o.engine == CHEETAH_ENGINE_PHILCH16 && (k + r > 65536u)) {
+        o.engine = CHEETAH_ENGINE_PHILCH32;
+    }
+    return cheetah_plan_create(k, r, &o, out);
+}
+inline CheetahResult plan_decode_s(const CheetahPlan* p, size_t s,
+                                   const void* const* orig_in, const void* const* rec_in,
+                                   void* const* out_orig, void* const* out_rec,
+                                   uint32_t rflags, void* ws, size_t ws_bytes) noexcept {
+    const uint32_t K = cheetah_plan_original_count(p);
+    const uint32_t R = cheetah_plan_recovery_count(p);
+    std::vector<void*> shards(K + R, nullptr);
+    std::vector<uint8_t> erased(K + R, 0u);
+    for (uint32_t i = 0u; i < K; ++i) {
+        if (orig_in[i] != nullptr) shards[i] = const_cast<void*>(orig_in[i]);
+        else { shards[i] = out_orig ? out_orig[i] : nullptr; erased[i] = 1u; }
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (rec_in && rec_in[r] != nullptr) shards[K + r] = const_cast<void*>(rec_in[r]);
+        else {
+            shards[K + r] = ((rflags & CHEETAH_RECOVER_ALL) != 0u && out_rec) ? out_rec[r] : nullptr;
+            erased[K + r] = 1u;
+        }
+    }
+    return cheetah_plan_recover(p, s, shards.data(), erased.data(), rflags, ws, ws_bytes);
+}
+inline CheetahResult plan_decode_data(const CheetahPlan* p, size_t s,
+                                      const void* const* orig_in, const void* const* rec_in,
+                                      void* const* out_orig, void* ws, size_t ws_bytes) noexcept {
+    return plan_decode_s(p, s, orig_in, rec_in, out_orig, nullptr, CHEETAH_RECOVER_DATA_ONLY, ws, ws_bytes);
+}
+}  // namespace cheetah_test_v2
+
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -131,7 +192,8 @@ bool parse_engine(const char* raw, CheetahEngine& out) {
     if (s == "auto") { out = CHEETAH_ENGINE_AUTO; return true; }
     if (s == "direct") { out = CHEETAH_ENGINE_DIRECT; return true; }
     if (s == "gf256_lch" || s == "gf256-lch") { out = CHEETAH_ENGINE_GF256_LCH; return true; }
-    if (s == "tower_lch" || s == "tower-lch") { out = CHEETAH_ENGINE_TOWER_LCH; return true; }
+    if (s == "tower_lch" || s == "tower-lch" || s == "philch16") { out = CHEETAH_ENGINE_PHILCH16; return true; }
+    if (s == "philch32") { out = CHEETAH_ENGINE_PHILCH32; return true; }
     return false;
 }
 
@@ -380,7 +442,7 @@ int run_prepared_decode_bench(const Config& cfg) {
         sc.family = CodecFamily::Regime0_AffineGFNI;
     } else if (cfg.engine == CHEETAH_ENGINE_GF256_LCH) {
         sc.family = CodecFamily::Regime1_LCH_GF256;
-    } else if (cfg.engine == CHEETAH_ENGINE_TOWER_LCH) {
+    } else if (cfg.engine == CHEETAH_ENGINE_PHILCH16 || cfg.engine == CHEETAH_ENGINE_PHILCH32) {
         sc.family = CodecFamily::Regime2B_TowerLCH;
     } else {
         // Match src/cheetah.cpp::resolve_canonical_auto_engine(K, R) exactly.
@@ -1049,10 +1111,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (cheetah_init() != CHEETAH_SUCCESS) {
-        std::fprintf(stderr, "ERROR: cheetah_init() failed\n");
-        return 1;
-    }
 
 #if !defined(CHEETAH_ENABLE_POOL_DIAG)
     if (cfg.pool_trace) {
@@ -1085,7 +1143,7 @@ int main(int argc, char** argv) {
 
     CheetahPlan* plan = nullptr;
     const auto tpc0 = Clock::now();
-    const CheetahResult crc = cheetah_plan_create(cfg.K, cfg.R, cfg.shard_bytes, &opts, &plan);
+    const CheetahResult crc = cheetah_test_v2::plan_create_s(cfg.K, cfg.R, cfg.shard_bytes, &opts, &plan);
     const auto tpc1 = Clock::now();
     const double plan_create_us = std::chrono::duration<double, std::micro>(tpc1 - tpc0).count();
     if (crc != CHEETAH_SUCCESS) {
@@ -1098,9 +1156,9 @@ int main(int argc, char** argv) {
     const size_t S = cfg.shard_bytes;
     const size_t rot = static_cast<size_t>(cfg.rotations);
     const bool need_decode_out = (cfg.op == "decode" || cfg.op == "decode_all" || cfg.op == "correct");
-    const size_t enc_wsb = cheetah_plan_workspace_bytes(plan, S);
-    const size_t ver_wsb = cheetah_plan_verify_workspace_bytes(plan, S);
-    const size_t cor_wsb = cheetah_plan_correct_workspace_bytes(plan, S);
+    const size_t enc_wsb = cheetah_test_v2::plan_ws_bytes(plan, S);
+    const size_t ver_wsb = cheetah_test_v2::plan_ver_ws_bytes(plan, S);
+    const size_t cor_wsb = cheetah_test_v2::plan_cor_ws_bytes(plan, S);
     const size_t ws_high_water = std::max({enc_wsb, ver_wsb, cor_wsb, size_t{64u}});
 
     size_t data_slab_bytes = 0u;
@@ -1257,7 +1315,6 @@ int main(int argc, char** argv) {
 
     std::vector<uint32_t> err_idx(std::max<uint32_t>(1u, R), 0u);
     CheetahErrorReport rep{};
-    rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
     rep.max_locations = R;
     rep.error_indices = err_idx.data();
 
@@ -1280,25 +1337,29 @@ int main(int argc, char** argv) {
             return cheetah_plan_encode(plan, S, c_orig[sl].data(), m_par[sl].data(), ws, enc_wsb);
         }
         if (cfg.op == "decode") {
-            return cheetah_plan_decode(plan, S, dec_orig[sl].data(), dec_par[sl].data(),
-                                       o_orig[sl].data(), ws, enc_wsb);
+            return cheetah_test_v2::plan_decode_data(plan, S, dec_orig[sl].data(), dec_par[sl].data(),
+                                                     o_orig[sl].data(), ws, enc_wsb);
         }
         if (cfg.op == "decode_all") {
-            return cheetah_plan_decode_ex(plan, S, dec_orig[sl].data(), dec_par[sl].data(),
-                                          o_orig[sl].data(), o_par[sl].data(),
-                                          CHEETAH_DECODE_ALL, ws, enc_wsb);
+            return cheetah_test_v2::plan_decode_s(plan, S, dec_orig[sl].data(), dec_par[sl].data(),
+                                                  o_orig[sl].data(), o_par[sl].data(),
+                                                  CHEETAH_RECOVER_ALL, ws, enc_wsb);
         }
         if (cfg.op == "verify") {
-            return cheetah_plan_verify(plan, S, c_orig[sl].data(), c_par[sl].data(),
-                                       ver_wsb > 0u ? ws : nullptr, ver_wsb);
+            uint8_t valid = 0u;
+            const CheetahResult rc = cheetah_plan_verify(plan, S, c_orig[sl].data(), c_par[sl].data(),
+                                                         &valid, ver_wsb > 0u ? ws : nullptr, ver_wsb);
+            return (rc == CHEETAH_SUCCESS && valid == 1u) ? CHEETAH_SUCCESS : (rc != CHEETAH_SUCCESS ? rc : CHEETAH_UNCORRECTABLE);
         }
         if (cfg.op == "correct") {
             uint8_t* d_base = orig_slab + sl * data_slab_bytes;
             for (uint32_t idx : cor_targets) {
                 d_base[static_cast<size_t>(idx) * S + 13u] ^= 0x5Au;
             }
-            return cheetah_plan_correct(plan, S, m_orig[sl].data(), m_par[sl].data(),
-                                        o_orig[sl].data(), o_par[sl].data(),
+            std::vector<void*> all_rw(K + R);
+            for (uint32_t j = 0u; j < K; ++j) all_rw[j] = m_orig[sl][j];
+            for (uint32_t r = 0u; r < R; ++r) all_rw[K + r] = m_par[sl][r];
+            return cheetah_plan_correct(plan, S, all_rw.data(), nullptr,
                                         CHEETAH_CORRECT_DATA_ONLY, &rep, ws, cor_wsb);
         }
         return CHEETAH_INVALID_ARGUMENT;
@@ -1344,14 +1405,16 @@ int main(int argc, char** argv) {
                     }
                 }
             } else if (cfg.op == "encode" && R > 0u) {
+                uint8_t v_ok = 0u;
                 if (cheetah_plan_verify(plan, S, c_orig[sl].data(), c_par[sl].data(),
-                                        ver_wsb > 0u ? ws : nullptr, ver_wsb) != CHEETAH_SUCCESS) {
+                                        &v_ok, ver_wsb > 0u ? ws : nullptr, ver_wsb) != CHEETAH_SUCCESS || v_ok != 1u) {
                     std::fprintf(stderr, "ERROR: post-encode verify failed on slot %zu\n", sl);
                     return 1;
                 }
             } else if (cfg.op == "correct") {
+                uint8_t v_ok = 0u;
                 if (cheetah_plan_verify(plan, S, c_orig[sl].data(), c_par[sl].data(),
-                                        ver_wsb > 0u ? ws : nullptr, ver_wsb) != CHEETAH_SUCCESS) {
+                                        &v_ok, ver_wsb > 0u ? ws : nullptr, ver_wsb) != CHEETAH_SUCCESS || v_ok != 1u) {
                     std::fprintf(stderr, "ERROR: post-correct verify failed on slot %zu\n", sl);
                     return 1;
                 }

@@ -14,13 +14,12 @@ API_VERSION: int
 HAS_SHARD_EC: bool
 MAX_SHARDS: int
 ALIGNMENT: int
-GRANULARITY: int
+SPIN_HOLD_OFF: int
 
 class CheetahError(RuntimeError):
     code: int
 
 class NeedMoreDataError(CheetahError): ...
-class DataCorruptedError(CheetahError): ...
 class UncorrectableError(CheetahError): ...
 class UnsupportedError(CheetahError): ...
 class InvalidArgumentError(CheetahError, ValueError): ...
@@ -54,17 +53,16 @@ class Result(IntEnum):
     WORKSPACE_TOO_SMALL = -6
     UNSUPPORTED = -7
     PLATFORM_UNSUPPORTED = -8
-    NOT_INITIALIZED = -9
-    OUT_OF_MEMORY = -10
-    INTERNAL_ERROR = -11
-    DATA_CORRUPTED = -12
-    UNCORRECTABLE = -13
+    OUT_OF_MEMORY = -9
+    INTERNAL_ERROR = -10
+    UNCORRECTABLE = -11
 
 class Engine(IntEnum):
     AUTO = 0
     DIRECT = 1
     GF256_LCH = 2
-    TOWER_LCH = 3
+    PHILCH16 = 3
+    PHILCH32 = 4
 
 class CpuIsa(IntEnum):
     AUTO = 0
@@ -75,19 +73,33 @@ class CpuIsa(IntEnum):
     NEON = 5
     AVX512_GFNI = 6
     AVX512 = 7
+    NEON_SHA3 = 8
+    SVE2 = 9
 
-class DecodeFlags(IntFlag):
+class NtPolicy(IntEnum):
+    AUTO = 0
+    OFF = 1
+    ALWAYS = 2
+
+class OpMask(IntFlag):
+    ENCODE = 1
+    RECOVER = 2
+    VERIFY = 4
+    LOCATE = 8
+    CORRECT = 16
+    UPDATE = 32
+    ALL = 63
+
+class RecoverFlags(IntFlag):
     DATA_ONLY = 0
     ALL = 1
+    PREVALIDATED = 128
 
 class CorrectFlags(IntFlag):
     DATA_ONLY = 0
     ALL = 1
-    LOCATE_ONLY = 2
-
-class UpdateKind(IntEnum):
-    REPLACE = 0
-    DELTA = 1
+    COLLABORATIVE_IRS = 4
+    PREVALIDATED = 128
 
 @dataclass(frozen=True)
 class ErrorReport:
@@ -99,10 +111,8 @@ class ErrorReport:
 @dataclass(frozen=True)
 class ParityUpdate:
     original_index: int
-    kind: UpdateKind
+    new_data: ReadableBuffer
     old_data: Optional[ReadableBuffer] = None
-    new_data: Optional[ReadableBuffer] = None
-    delta: Optional[ReadableBuffer] = None
     @classmethod
     def replace(
         cls,
@@ -111,37 +121,75 @@ class ParityUpdate:
         new_data: ReadableBuffer,
     ) -> ParityUpdate: ...
     @classmethod
-    def from_delta(cls, original_index: int, delta: ReadableBuffer) -> ParityUpdate: ...
+    def delta(cls, original_index: int, delta: ReadableBuffer) -> ParityUpdate: ...
 
-UpdateSpec = ParityUpdate
+class ThreadPool:
+    def __init__(self, num_threads: int = 0, *, spin_hold_us: int = 0) -> None: ...
+    @property
+    def num_threads(self) -> int: ...
+    @property
+    def closed(self) -> bool: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> ThreadPool: ...
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None: ...
 
-def is_supported() -> bool: ...
+class Scratch:
+    def __init__(self, initial_bytes: int = 0) -> None: ...
+    @classmethod
+    def for_plan(
+        cls,
+        plan: Plan,
+        shard_bytes: int,
+        *,
+        op_mask: Union[OpMask, int] = OpMask.ALL,
+        max_updates: Optional[int] = None,
+    ) -> Scratch: ...
+    def ensure(self, required_bytes: int) -> AlignedBuffer: ...
+    @property
+    def buffer(self) -> AlignedBuffer: ...
+    @property
+    def nbytes(self) -> int: ...
+    def __len__(self) -> int: ...
+    def __buffer__(self, flags: int) -> memoryview: ...
+
+WorkspaceArg = Optional[Union[WritableBuffer, Scratch]]
+
+def alignment() -> int: ...
 def detected_isa() -> CpuIsa: ...
 def supported_isas() -> Tuple[CpuIsa, ...]: ...
 def isa_name(isa: Union[CpuIsa, IntLike]) -> str: ...
 def engine_name(engine: Union[Engine, IntLike]) -> str: ...
 def result_string(code: Union[Result, IntLike]) -> str: ...
+def parse_wire_engine_name(wire_name: str, k: IntLike, r: IntLike) -> Engine: ...
 def alloc_aligned(size: IntLike, *, fill: IntLike = 0) -> AlignedBuffer: ...
 def alloc_shards(count: IntLike, shard_bytes: IntLike, *, fill: IntLike = 0) -> List[AlignedBuffer]: ...
-def split_bytes(data: ReadableBuffer, k: IntLike) -> Tuple[List[bytes], int]: ...
+def split_bytes(
+    data: ReadableBuffer,
+    k: IntLike,
+    *,
+    granularity: IntLike = 1,
+) -> Tuple[List[bytes], int]: ...
 def join_bytes(shards: Sequence[ReadableBuffer], original_length: IntLike) -> bytes: ...
 
-class Codec:
-    """Reusable, thread-safe Cheetah-RS codec plan.
-
-    Readable inputs must remain byte-stable and writable shards / ``workspace``
-    require exclusive access across concurrent GIL-released calls.
-    """
+class Plan:
     def __init__(
         self,
         k: int,
         r: int,
-        shard_bytes: int = 4096,
         *,
         engine: Union[Engine, int, str] = Engine.AUTO,
         cpu_isa: Union[CpuIsa, int, str] = CpuIsa.AUTO,
         num_threads: int = 1,
+        spin_hold_us: int = 0,
+        nt_policy: Union[NtPolicy, int] = NtPolicy.AUTO,
+        hint_shard_bytes: int = 0,
+        pool: Optional[ThreadPool] = None,
     ) -> None: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Plan: ...
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None: ...
+    @property
+    def closed(self) -> bool: ...
     @property
     def k(self) -> int: ...
     @property
@@ -157,102 +205,86 @@ class Codec:
     @property
     def num_threads(self) -> int: ...
     @property
+    def granularity(self) -> int: ...
+    @property
     def shard_granularity(self) -> int: ...
-    def update_workspace_bytes(self, shard_bytes: int, num_updates: int = 1) -> int: ...
-    def workspace_bytes(self, shard_bytes: int) -> int: ...
-    def verify_workspace_bytes(self, shard_bytes: int) -> int: ...
-    def correct_workspace_bytes(self, shard_bytes: int) -> int: ...
-    def alloc_workspace(self, shard_bytes: int, *, for_correct: bool = False) -> AlignedBuffer: ...
+    def scratch_bytes(
+        self,
+        shard_bytes: int,
+        op_mask: Union[OpMask, int] = OpMask.ALL,
+        max_updates: int = 0,
+    ) -> int: ...
+    def alloc_scratch(
+        self,
+        shard_bytes: int,
+        op_mask: Union[OpMask, int] = OpMask.ALL,
+        max_updates: int = 0,
+    ) -> AlignedBuffer: ...
     def encode(
         self,
         data_shards: Sequence[ReadableBuffer],
         *,
-        workspace: Optional[WritableBuffer] = None,
+        workspace: WorkspaceArg = None,
     ) -> List[bytes]: ...
-    def decode(
-        self,
-        data_shards: Sequence[Optional[ReadableBuffer]],
-        parity_shards: Sequence[Optional[ReadableBuffer]],
-        *,
-        workspace: Optional[WritableBuffer] = None,
-    ) -> List[bytes]: ...
-    def decode_all(
-        self,
-        data_shards: Sequence[Optional[ReadableBuffer]],
-        parity_shards: Sequence[Optional[ReadableBuffer]],
-        *,
-        workspace: Optional[WritableBuffer] = None,
-    ) -> Tuple[List[bytes], List[bytes]]: ...
     def verify(
         self,
         data_shards: Sequence[ReadableBuffer],
         parity_shards: Sequence[ReadableBuffer],
         *,
-        workspace: Optional[WritableBuffer] = None,
+        workspace: WorkspaceArg = None,
     ) -> bool: ...
+    def recover(
+        self,
+        shards: Sequence[Optional[ReadableBuffer]],
+        erased: Optional[Sequence[bool]] = None,
+        *,
+        recover_all: bool = False,
+        workspace: WorkspaceArg = None,
+    ) -> List[bytes]: ...
     def locate(
         self,
-        data_shards: Sequence[Optional[ReadableBuffer]],
-        parity_shards: Sequence[Optional[ReadableBuffer]],
+        shards: Sequence[Optional[ReadableBuffer]],
+        erased: Optional[Sequence[bool]] = None,
         *,
         max_locations: Optional[int] = None,
-        workspace: Optional[WritableBuffer] = None,
+        workspace: WorkspaceArg = None,
     ) -> ErrorReport: ...
     def correct(
         self,
-        data_shards: Sequence[Optional[ReadableBuffer]],
-        parity_shards: Sequence[Optional[ReadableBuffer]],
+        shards: Sequence[Optional[ReadableBuffer]],
+        erased: Optional[Sequence[bool]] = None,
         *,
-        correct_parity: bool = False,
+        flags: Union[CorrectFlags, int] = CorrectFlags.DATA_ONLY,
         max_locations: Optional[int] = None,
-        workspace: Optional[WritableBuffer] = None,
-    ) -> Tuple[List[bytes], List[Optional[bytes]], ErrorReport]: ...
+        workspace: WorkspaceArg = None,
+    ) -> Tuple[List[Optional[bytes]], ErrorReport]: ...
     def encode_into(
         self,
         data_shards: Sequence[ReadableBuffer],
         parity_out: Sequence[WritableBuffer],
         *,
-        workspace: Optional[WritableBuffer] = None,
+        workspace: WorkspaceArg = None,
     ) -> None: ...
-    def decode_into(
+    def recover_into(
         self,
-        data_shards: Sequence[Optional[ReadableBuffer]],
-        parity_shards: Sequence[Optional[ReadableBuffer]],
-        recovered_data: Optional[Sequence[Optional[WritableBuffer]]],
+        shards: Sequence[Optional[Union[ReadableBuffer, WritableBuffer]]],
+        erased: Sequence[bool],
         *,
-        recovered_parity: Optional[Sequence[Optional[WritableBuffer]]] = None,
-        decode_all: bool = False,
-        workspace: Optional[WritableBuffer] = None,
+        flags: Union[RecoverFlags, int] = RecoverFlags.DATA_ONLY,
+        shard_bytes: Optional[int] = None,
+        workspace: WorkspaceArg = None,
     ) -> None: ...
     def correct_into(
         self,
-        data_shards: Sequence[Optional[ReadableBuffer]],
-        parity_shards: Sequence[Optional[ReadableBuffer]],
-        recovered_data: Optional[Sequence[Optional[WritableBuffer]]] = None,
-        recovered_parity: Optional[Sequence[Optional[WritableBuffer]]] = None,
+        shards: Sequence[Optional[WritableBuffer]],
+        erased: Optional[Sequence[bool]] = None,
         *,
         flags: Union[CorrectFlags, int] = CorrectFlags.DATA_ONLY,
         max_locations: Optional[int] = None,
-        workspace: Optional[WritableBuffer] = None,
+        shard_bytes: Optional[int] = None,
+        workspace: WorkspaceArg = None,
     ) -> ErrorReport: ...
     def update_parity(
-        self,
-        original_index: int,
-        old_data: ReadableBuffer,
-        new_data: ReadableBuffer,
-        parity_shards: Sequence[WritableBuffer],
-        *,
-        workspace: Optional[WritableBuffer] = None,
-    ) -> None: ...
-    def update_parity_delta(
-        self,
-        original_index: int,
-        delta: ReadableBuffer,
-        parity_shards: Sequence[WritableBuffer],
-        *,
-        workspace: Optional[WritableBuffer] = None,
-    ) -> None: ...
-    def update_parity_batch(
         self,
         updates: Sequence[
             Union[
@@ -263,49 +295,7 @@ class Codec:
         ],
         parity_shards: Sequence[WritableBuffer],
         *,
-        workspace: Optional[WritableBuffer] = None,
+        workspace: WorkspaceArg = None,
     ) -> None: ...
 
-def encode(
-    data_shards: Sequence[ReadableBuffer],
-    r: int,
-    *,
-    engine: Union[Engine, int, str] = Engine.AUTO,
-    cpu_isa: Union[CpuIsa, int, str] = CpuIsa.AUTO,
-    num_threads: int = 1,
-) -> List[bytes]: ...
-def decode(
-    data_shards: Sequence[Optional[ReadableBuffer]],
-    parity_shards: Sequence[Optional[ReadableBuffer]],
-    *,
-    engine: Union[Engine, int, str] = Engine.AUTO,
-    cpu_isa: Union[CpuIsa, int, str] = CpuIsa.AUTO,
-    num_threads: int = 1,
-) -> List[bytes]: ...
-def verify(
-    data_shards: Sequence[ReadableBuffer],
-    parity_shards: Sequence[ReadableBuffer],
-    *,
-    engine: Union[Engine, int, str] = Engine.AUTO,
-    cpu_isa: Union[CpuIsa, int, str] = CpuIsa.AUTO,
-    num_threads: int = 1,
-) -> bool: ...
-def locate(
-    data_shards: Sequence[Optional[ReadableBuffer]],
-    parity_shards: Sequence[Optional[ReadableBuffer]],
-    *,
-    max_locations: Optional[int] = None,
-    engine: Union[Engine, int, str] = Engine.AUTO,
-    cpu_isa: Union[CpuIsa, int, str] = CpuIsa.AUTO,
-    num_threads: int = 1,
-) -> ErrorReport: ...
-def correct(
-    data_shards: Sequence[Optional[ReadableBuffer]],
-    parity_shards: Sequence[Optional[ReadableBuffer]],
-    *,
-    correct_parity: bool = False,
-    max_locations: Optional[int] = None,
-    engine: Union[Engine, int, str] = Engine.AUTO,
-    cpu_isa: Union[CpuIsa, int, str] = CpuIsa.AUTO,
-    num_threads: int = 1,
-) -> Tuple[List[bytes], List[Optional[bytes]], ErrorReport]: ...
+Codec = Plan

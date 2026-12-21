@@ -4,7 +4,7 @@
 
 This document indexes the **mathematical and algorithmic theory** behind **Cheetah-RS** from first principles. Every algebraic object, identity, theorem, and decoding algorithm is derived step by step, independent of CPU instruction sets or cache-blocking heuristics.
 
-> **Companion engineering guide:** For 7-ISA SIMD realization (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `ARM64 NEON`, `Scalar`), planar wire formats, cache-hierarchy tiling, non-temporal store policies, Shard-EC workspace overlays, pure-$`(K, R)`$ canonical wire dispatch, and the complete Code-to-Math source map, see **[code_details.md](code_details.md)**.
+> **Companion engineering guide:** For 9-ISA SIMD realization (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `ARMv9 SVE2`, `ARMv8.2 NEON+SHA3`, `ARMv8.0 NEON`, `Scalar`), planar wire formats, cache-hierarchy tiling, non-temporal store policies, Shard-EC workspace overlays, pure-$`(K, R)`$ canonical wire dispatch, and the complete Code-to-Math source map, see **[code_details.md](code_details.md)**.
 
 > **Machine-checked Lean 4 formalization:** Core algebraic theorems across Parts I–VI — **35 proved theorems** and **12 complete core definitions** with zero solution `sorry`s and no `native_decide` (Lean + Mathlib `v4.35.0-rc2`, multi-kernel verified via Lean, `nanoda`, and `con-ron` under standard axioms `propext`, `Quot.sound`, `Classical.choice`) — live in **[proofs/tower_lch_shard_ec/](proofs/tower_lch_shard_ec/README.md)** ([manifest](proofs/tower_lch_shard_ec/formalization.yaml)). *Scope boundary:* the formalization proves the algebraic theorems (including Schechter–Cauchy repair, LCH deferred shear & Alg 5, Pascal `0x11D`/`0x11B` shift & 7-point Toom-2.5, transposed $`U^\top`$ Cauchy, coupled-projection group-loss rank reduction, narrow-prefix Hankel, multi-lane fallback, and Subfield-GCD root splitting) plus symbolic $`\mathbb{F}_{2^8}`$ non-vacuity witnesses; it does not certify C++ SIMD kernels, Stage-3 dual accumulation, concrete `0x11D` $`b_s`$ group-certificate matrices (Ch. 5b §2), or hardcoded `0x11D` byte tables.
 
@@ -12,7 +12,7 @@ This document indexes the **mathematical and algorithmic theory** behind **Cheet
 
 ## Chapter Guide
 
-Every chapter below is kept compact (`< 22 KiB`) for fast GitHub MathJax rendering and cross-linked to the global notation table and 7-ISA source map:
+Every chapter below is kept compact (`< 22 KiB`) for fast GitHub MathJax rendering and cross-linked to the global notation table and 9-ISA source map:
 
 | Chapter | Sections | Core Theory & Headline Results | Read Time |
 | :--- | :---: | :--- | :---: |

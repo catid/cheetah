@@ -1042,15 +1042,26 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
 
     auto run_row_block = [&](uint32_t r0, uint32_t rcnt) {
         const bool blk_row0 = row0_is_ones && (r0 == 0u);
+        const bool single_jb = (num_src <= kSourceBatch);
+        if (single_jb) {
+            for (uint32_t j = 0; j < num_src; ++j) {
+                for (uint32_t r = 0; r < rcnt; ++r) {
+                    col_buf[j * rcnt + r] =
+                        row_major_mat[static_cast<size_t>(r0 + r) * num_src + j];
+                }
+            }
+        }
         for (size_t c_off = 0; c_off < len; c_off += c_step) {
             const size_t c_len = min_sz(c_step, len - c_off);
             const size_t vec_len = c_len & ~size_t(31u);
             for (uint32_t jb = 0; jb < num_src; jb += kSourceBatch) {
                 const uint32_t jcnt = min_u32(kSourceBatch, num_src - jb);
-                for (uint32_t j = 0; j < jcnt; ++j) {
-                    for (uint32_t r = 0; r < rcnt; ++r) {
-                        col_buf[j * rcnt + r] =
-                            row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
+                if (!single_jb) {
+                    for (uint32_t j = 0; j < jcnt; ++j) {
+                        for (uint32_t r = 0; r < rcnt; ++r) {
+                            col_buf[j * rcnt + r] =
+                                row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
+                        }
                     }
                 }
                 const bool first = (jb == 0u);

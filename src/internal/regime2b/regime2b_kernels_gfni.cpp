@@ -157,12 +157,39 @@ inline void fwht_r32_fused_mod65535(__m256i& v0, __m256i& v1,
 
 inline void fwht_stages_from_32(uint16_t* data, uint32_t n, uint32_t start_dist,
                                 __m256i all_ones, __m256i one) noexcept {
-    for (uint32_t dist = start_dist; dist < n; dist <<= 1) {
-        const uint32_t step = dist << 1;
-        for (uint32_t base = 0; base < n; base += step) {
+    uint32_t dist = start_dist;
+    for (; (dist << 2u) <= n; dist <<= 2u) {
+        const uint32_t d1 = dist;
+        const uint32_t d2 = dist << 1u;
+        const uint32_t d3 = d1 + d2;
+        const uint32_t step = dist << 2u;
+        for (uint32_t base = 0u; base < n; base += step) {
+            uint16_t* p0 = data + base;
+            uint16_t* p1 = p0 + d1;
+            uint16_t* p2 = p0 + d2;
+            uint16_t* p3 = p0 + d3;
+            for (uint32_t j = 0u; j < d1; j += 16u) {
+                __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + j));
+                __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + j));
+                __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p2 + j));
+                __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p3 + j));
+                fwht_bfly_mod65535_vec(a, b, all_ones, one);
+                fwht_bfly_mod65535_vec(c, d, all_ones, one);
+                fwht_bfly_mod65535_vec(a, c, all_ones, one);
+                fwht_bfly_mod65535_vec(b, d, all_ones, one);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + j), a);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + j), b);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + j), c);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + j), d);
+            }
+        }
+    }
+    for (; dist < n; dist <<= 1u) {
+        const uint32_t step = dist << 1u;
+        for (uint32_t base = 0u; base < n; base += step) {
             uint16_t* pa = data + base;
             uint16_t* pb = pa + dist;
-            for (uint32_t j = 0; j < dist; j += 16u) {
+            for (uint32_t j = 0u; j < dist; j += 16u) {
                 __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pa + j));
                 __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pb + j));
                 fwht_bfly_mod65535_vec(a, b, all_ones, one);
@@ -4185,6 +4212,18 @@ CHEETAH_NOINLINE void bary_accum_4_gfni(uint8_t* const* __restrict dsts,
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(d3p + pos + 32), a3.hi);
         }
     }
+}
+
+void bary_accum_8_gfni(uint8_t* const* __restrict dsts,
+                       const uint8_t* const* __restrict srcs,
+                       const TowerTwiddle* const* __restrict tw8,
+                       uint32_t count,
+                       size_t off,
+                       size_t len,
+                       bool first_batch,
+                       bool nt_store) noexcept {
+    bary_accum_4_gfni(dsts, srcs, tw8[0], tw8[1], tw8[2], tw8[3], count, off, len, first_batch, nt_store);
+    bary_accum_4_gfni(dsts + 4, srcs, tw8[4], tw8[5], tw8[6], tw8[7], count, off, len, first_batch, nt_store);
 }
 
 // ============================================================================

@@ -177,7 +177,7 @@
 
 Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, and DRAM-resident Reed-Solomon erasure coding. Across our apples-to-apples benchmark suite, upstream **Leopard 2** outperforms Cheetah in the following regimes (exact verified numbers from `results/vs_actual_leopard.csv`):
 
-1. **Small-codeword `GF(2^8)` regime (`N <= 256`):** Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) outperform Cheetah on encode by `1.03×–1.28×` on select small-`N` sizes (especially 1T encode and cold-DRAM small-stripe storage). Representative single-backend examples:
+1. **Small-codeword `GF(2^8)` regime (`N <= 256`):** Leopard 2's hand-specialized `GF(2^8)` butterfly kernels (`T2/T8/T16/T32`) outperform Cheetah on encode by `1.03×–1.28×` on select small-`N` sizes (especially 1T encode and cold-DRAM small-stripe storage).
 2. **Other isolated `N > 256` cells where Leopard 2 is faster:**
    - `1000+250` (`S=1408 B`, warm, MT): Cheetah `12.71/13.87` vs Leo2-GFNI `32.31/7.22 GB/s`; Leo2-AVX2 `25.29/7.83 GB/s`
 
@@ -185,7 +185,7 @@ Cheetah's primary engineering focus is large-codeword (`N > 256`), multi-core, a
 
 ### Shard-Level Error Detection & Self-Healing (`verify`, `locate`, `correct`)
 
-> Measured on an idle **AMD Ryzen Threadripper 9980X (64C/128T)** (`CLOCK_MONOTONIC_RAW` median of 3–31 runs, GCC 13.3 `-O3`, exact `2e + s <= R` MDS recovery verified on every call, zero wire-format changes). Throughput values report original-payload goodput (`K·S / t_median`, SI decimal GB/s). Parenthesized ratios in **Verify (Clean)** and **Correct (`0e`)** report **operation latency divided by encode latency** (`t_op / t_enc`; `< 1.00×` is faster than encode, `> 1.00×` is slower). Active 490-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv) (note: `TOWER_LCH_GF65536` is the backward-compatible `cheetah_engine_name()` string for `CHEETAH_ENGINE_TOWER_LCH`, covering both `PhiLCH16` at `N <= 65,536` and `PhiLCH32` at `N > 65,536`).
+> Measured on an idle **AMD Ryzen Threadripper 9980X (64C/128T)** (`CLOCK_MONOTONIC_RAW` median of 3–31 runs, GCC 13.3 `-O3`, exact `2e + s <= R` MDS recovery verified on every call, zero wire-format changes). Throughput values report original-payload goodput (`K·S / t_median`, SI decimal GB/s). Parenthesized ratios in **Verify (Clean)** and **Correct (`0e`)** report **operation latency divided by encode latency** (`t_op / t_enc`; `< 1.00×` is faster than encode, `> 1.00×` is slower). Active 490-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv) (note: `TOWER_LCH_GF65536` in historical CSV rows corresponds to `CHEETAH_ENGINE_PHILCH16` at `N <= 65,536` and `CHEETAH_ENGINE_PHILCH32` at `N > 65,536`).
 
 ![Cheetah Shard-EC Performance](charts/cheetah_shard_ec.png)
 

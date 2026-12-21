@@ -95,7 +95,7 @@ inline GF256DecoupledF4Prepared prepare_gf256_decoupled_f4(uint8_t mu0, uint8_t 
 
 inline constexpr uint32_t kOrder8 = 256u;
 inline constexpr uint32_t kModulus8 = 255u;
-inline constexpr uint32_t kMaxBaryE = 12u;
+inline constexpr uint32_t kMaxBaryE = 24u;
 inline constexpr uint32_t kSpilloverCauchyMaxD = 32u;
 inline constexpr uint64_t kSpilloverCauchyMaxEntries = 131072ull;
 
@@ -444,10 +444,7 @@ struct Regime1GF256LCH::Impl {
     size_t hw_l2_bytes = size_t{1024u} * 1024u;
     size_t hw_l3_bytes_per_ccd = size_t{32u} * 1024u * 1024u;
     ParallelStrategy strategy = ParallelStrategy::ShardChunkParallel;
-    bool has_legacy_schedule = false;
-    uint32_t legacy_num_threads = 1;
-    uint32_t legacy_chunk_bytes = 4096;
-    ParallelStrategy legacy_strategy = ParallelStrategy::SingleThread;
+    uint8_t nt_policy = 0u;
     uint8_t unroll = 2;
     size_t pf_bytes = 0;
     std::array<StageRadix, 8> stage_radices{};
@@ -485,6 +482,12 @@ struct Regime1GF256LCH::Impl {
     std::array<uint8_t, 256> mid_enc_inv_ld{};
     // Precomputed HighRate Alg-5 block reveal factors c_T / S_T(subspace_pt[blk * T]).
     std::array<uint8_t, 256> high_blk_factor{};
+    alignas(64) uint8_t lch_col_mat_[32 * 8]{};
+    alignas(64) uint8_t lch_row_mat_[8 * 32]{};
+    bool has_direct_lch_mat_ = false;
+    bool has_col_lch_mat_ = false;
+    bool lch_row0_ones_ = false;
+    bool lch_col0_ones_ = false;
 
     inline uint32_t coord_of_shard(uint32_t s) const noexcept {
         if (M == 0u || profile == Regime1Profile::MidRateFull) return s;
@@ -651,11 +654,7 @@ struct Regime1GF256LCH::Impl {
         chunk_bytes = static_cast<uint32_t>(clamp_tile_bytes(cfg.chunk_bytes));
         num_threads_hint = std::max<uint32_t>(1u, cfg.num_threads);
         strategy = cfg.parallel_strategy;
-        has_legacy_schedule = cfg.has_legacy_schedule;
-        legacy_num_threads = std::max<uint32_t>(1u, cfg.legacy_num_threads);
-        legacy_chunk_bytes = static_cast<uint32_t>(clamp_tile_bytes(cfg.legacy_chunk_bytes));
-        legacy_strategy = (legacy_num_threads <= 1u) ? ParallelStrategy::SingleThread
-                                                     : cfg.legacy_strategy;
+        nt_policy = cfg.nt_policy;
         // Capture hardware topology once at plan creation (ZERO lazy allocs in hot/noexcept paths!).
         {
             const auto topo = discover_topology();
@@ -914,6 +913,52 @@ struct Regime1GF256LCH::Impl {
                 high_blk_factor[blk] = gf256_div(c_t, eval_s(block_dim, subspace_pt[blk * block]));
             }
         }
+
+        // C-16: Precompute exact LCH generator matrix in both row-major and column-major layout
+        // for small K <= 32, 2 <= M <= 8, K * M <= 160 (e.g. AUTO 10+6 -> 60 B!) so encode &
+        // verify_fused evaluate exact LCH parity via 1-pass pretransposed GFNI with 0 slab traffic!
+        if (!has_gl8_conj && K >= 1u && K <= 32u && M >= 2u && M <= 8u && (K * M <= 160u)) {
+            alignas(64) uint8_t basis_data[32][64]{};
+            alignas(64) uint8_t basis_par[8][64]{};
+            const uint8_t* d_ptrs[32];
+            uint8_t* p_ptrs[8];
+            for (uint32_t j = 0u; j < K; ++j) {
+                basis_data[j][j] = 1u;
+                d_ptrs[j] = basis_data[j];
+            }
+            for (uint32_t r = 0u; r < M; ++r) {
+                p_ptrs[r] = basis_par[r];
+            }
+            const size_t init_ws_b = required_workspace_bytes(64u);
+            if (init_ws_b != kWorkspaceOverflow) {
+                const size_t cap64 = std::max<size_t>(size_t{64u}, align64(init_ws_b));
+                std::vector<uint8_t> raw_ws(cap64 + 64u, 0u);
+                uint8_t* aligned_ws = reinterpret_cast<uint8_t*>(
+                    (reinterpret_cast<uintptr_t>(raw_ws.data()) + 63u) & ~uintptr_t{63u});
+                R1SubWorkspaceView tmp_view(aligned_ws, cap64);
+                if (encode_aligned_internal(d_ptrs, p_ptrs, nullptr, 64u, tmp_view.ws, nullptr, 0u,
+                                            /*allow_null_data=*/false, /*allow_nt=*/false) ==
+                    CodecStatus::Ok) {
+                    lch_row0_ones_ = true;
+                    lch_col0_ones_ = true;
+                    for (uint32_t r = 0u; r < M; ++r) {
+                        for (uint32_t j = 0u; j < K; ++j) {
+                            const uint8_t g_rj = basis_par[r][j];
+                            lch_row_mat_[r * K + j] = g_rj;
+                            lch_col_mat_[j * M + r] = g_rj;
+                            if (r == 0u && g_rj != 1u) lch_row0_ones_ = false;
+                            if (j == 0u && g_rj != 1u) lch_col0_ones_ = false;
+                        }
+                    }
+                    has_direct_lch_mat_ = true;
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+                    has_col_lch_mat_ = (M >= 2u && M <= 8u);
+#else
+                    has_col_lch_mat_ = (M >= 2u && M <= 4u) || (M == 8u);
+#endif
+                }
+            }
+        }
     }
 
     // ========================================================================
@@ -948,7 +993,8 @@ struct Regime1GF256LCH::Impl {
     // parity RFOs on e.g. 64+16 @ 64K/256K while preserving L3 residency on spillover codes like
     // 200+50 @ 64K), OR when total stripe reaches active CCD L3 capacity.
     inline bool effective_nt_for(size_t shard_bytes, PinnedThreadPool* pool) const noexcept {
-        if (use_nt_stores) return true;
+        if (nt_policy == 1u) return false;
+        if (use_nt_stores || nt_policy == 2u) return true;
         if (shard_bytes < size_t{65536u} || N == 0u) return false;
         const bool is_mt = (pool != nullptr && pool->num_threads() > 1u &&
                             strategy != ParallelStrategy::SingleThread);
@@ -3050,7 +3096,7 @@ struct Regime1GF256LCH::Impl {
         const size_t bary_meta = align64(static_cast<size_t>(K) * sizeof(uint8_t)) +
                                  align64(static_cast<size_t>(K) * sizeof(uint16_t)) +
                                  align64(static_cast<size_t>(kMaxBaryE) * sizeof(uint8_t)) +
-                                 size_t{1024u};
+                                 size_t{2048u};
         const size_t base_meta = std::max<size_t>({alg_meta, bary_meta, size_t{2048u}});
         return base_meta + size_t{960u};
     }
@@ -3155,12 +3201,7 @@ struct Regime1GF256LCH::Impl {
     }
 
     size_t required_workspace_bytes(size_t shard_bytes) const noexcept {
-        const size_t raw_ws =
-            required_workspace_bytes_for(shard_bytes, strategy, num_threads_hint, chunk_bytes);
-        if (!has_legacy_schedule) return raw_ws;
-        const size_t leg_ws = required_workspace_bytes_for(
-            shard_bytes, legacy_strategy, legacy_num_threads, legacy_chunk_bytes);
-        return std::min(raw_ws, leg_ws);
+        return required_workspace_bytes_for(shard_bytes, strategy, num_threads_hint, chunk_bytes);
     }
 
     size_t fit_tile_to_budget(size_t shard_bytes,
@@ -3628,6 +3669,69 @@ struct Regime1GF256LCH::Impl {
         }
 
         const size_t tail = shard_bytes & size_t{63u};
+        if (has_direct_lch_mat_ && parity_write_mask == nullptr &&
+            !allow_null_data && data_base_off == 0u) [[likely]] {
+            const size_t min_ws = (tail == 0u)
+                                      ? (metadata_scratch_bytes() + slab_bytes_for_tile(64u))
+                                      : min_tail_workspace_bytes();
+            if (min_ws == kWorkspaceOverflow || workspace.capacity_bytes() < min_ws) [[unlikely]] {
+                return CodecStatus::WorkspaceTooSmall;
+            }
+            if (!workspace.data() || !is_aligned64_ptr(workspace.data())) [[unlikely]] {
+                return CodecStatus::UnalignedBuffer;
+            }
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+            namespace r0_kns_lch = cheetah_core::r0_avx512_gfni;
+#else
+            namespace r0_kns_lch = cheetah_core::r0_gfni;
+#endif
+            const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, pool) &&
+                                all_ptrs_aligned64_at(parity_shards, M, 0u, nullptr);
+            const size_t strip1p = (chunk_bytes > 0u && chunk_bytes <= 4096u)
+                                       ? static_cast<size_t>(chunk_bytes)
+                                       : size_t{4096u};
+            auto eval_range = [&](size_t off, size_t len) noexcept {
+                if (has_col_lch_mat_ && !eff_nt) {
+                    for (size_t sub = 0u; sub < len; sub += strip1p) {
+                        const size_t take = std::min(strip1p, len - sub);
+                        r0_kns_lch::gf256_encode_1pass_pretransposed(
+                            parity_shards, M, data_shards, K, lch_col_mat_,
+                            off + sub, take, lch_row0_ones_, lch_col0_ones_);
+                    }
+                } else {
+                    r0_kns_lch::gf256_matmul_dispatch_range(
+                        parity_shards, M, data_shards, K, lch_row_mat_,
+                        off, len, strip1p, lch_row0_ones_, lch_col0_ones_, eff_nt);
+                }
+            };
+            if (!pool || pool->num_threads() <= 1u || strategy == ParallelStrategy::SingleThread) [[likely]] {
+                eval_range(0u, shard_bytes);
+                return CodecStatus::Ok;
+            }
+            const uint64_t total_work = static_cast<uint64_t>(K + M) * static_cast<uint64_t>(shard_bytes);
+            uint64_t max_useful = std::max<uint64_t>(uint64_t{1u}, total_work / (uint64_t{64u} * 1024u));
+            const uint32_t ccd0_team = pool->thread_context(0u).ccd_team_size;
+            if (total_work < (uint64_t{768u} * 1024u) && ccd0_team > 0u &&
+                max_useful > static_cast<uint64_t>(ccd0_team)) {
+                max_useful = static_cast<uint64_t>(ccd0_team);
+            }
+            const uint32_t active_t =
+                static_cast<uint32_t>(std::min<uint64_t>(pool->num_threads(), max_useful));
+            const unsigned unit_shift =
+                (shard_bytes >= size_t{1048576u}) ? 12u : ((shard_bytes >= size_t{65536u}) ? 9u : 6u);
+            const size_t unit_bytes = size_t{1u} << unit_shift;
+            const size_t num_units = (shard_bytes + unit_bytes - size_t{1u}) >> unit_shift;
+            if (active_t <= 1u || num_units <= 1u) {
+                eval_range(0u, shard_bytes);
+                return CodecStatus::Ok;
+            }
+            pool->dispatch_subset_chunks(num_units, active_t, [&](uint32_t, size_t sb, size_t se) {
+                const size_t off = sb << unit_shift;
+                const size_t end = std::min(shard_bytes, se << unit_shift);
+                if (off < end) eval_range(off, end - off);
+            });
+            return CodecStatus::Ok;
+        }
         if (tail == 0u) [[likely]] {
             return encode_aligned_internal(data_shards, parity_shards, parity_write_mask,
                                            shard_bytes, workspace, pool, data_base_off,
@@ -4285,6 +4389,53 @@ struct Regime1GF256LCH::Impl {
             return CodecStatus::UnalignedBuffer;
         }
 
+        if (has_col_lch_mat_) [[likely]] {
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+            namespace r0_kns_lch = cheetah_core::r0_avx512_gfni;
+#else
+            namespace r0_kns_lch = cheetah_core::r0_gfni;
+#endif
+            auto run_v = [&](size_t off, size_t len) noexcept {
+                constexpr size_t kSub = 1024u;
+                alignas(64) uint8_t tmp[8][kSub];
+                uint8_t* tptrs[8];
+                for (uint32_t r = 0u; r < M; ++r) tptrs[r] = tmp[r];
+                const uint8_t* d_sub[32];
+                for (size_t sub = 0u; sub < len; sub += kSub) {
+                    if (mismatch.load(std::memory_order_relaxed) != 0u) return;
+                    const size_t slen = std::min(kSub, len - sub);
+                    const size_t cur = off + sub;
+                    for (uint32_t j = 0u; j < K; ++j) d_sub[j] = data_shards[j] + cur;
+                    r0_kns_lch::gf256_encode_1pass_pretransposed(
+                        tptrs, M, d_sub, K, lch_col_mat_,
+                        0u, slen, lch_row0_ones_, lch_col0_ones_);
+                    uint8_t acc_or = 0u;
+                    for (uint32_t r = 0u; r < M; ++r) {
+                        acc_or |= sec.xor_cmp_or_reduce(tmp[r], parity_shards[r] + cur, slen);
+                    }
+                    if (acc_or != 0u) {
+                        mismatch.store(1u, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            };
+            const size_t num_stripes = shard_bytes / 64u;
+            if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
+                strategy == ParallelStrategy::SingleThread) [[likely]] {
+                r1_invoke_1t_range(run_v, 0u, shard_bytes);
+            } else {
+                r1_pool_dispatch_chunks(
+                    pool, num_stripes, [&](const ThreadContext&, size_t sb, size_t se) {
+                        if (sb < se) run_v(sb * 64u, (se - sb) * 64u);
+                    });
+                if (const size_t v_tail = shard_bytes & size_t{63u}; v_tail > 0u) {
+                    r1_invoke_1t_range(run_v, num_stripes * 64u, v_tail);
+                }
+            }
+            out_match = (mismatch.load(std::memory_order_acquire) == 0u);
+            return CodecStatus::Ok;
+        }
+
         const size_t tail = shard_bytes & size_t{63u};
         if (tail > 0u) {
             const size_t bulk = shard_bytes & ~size_t{63u};
@@ -4922,9 +5073,10 @@ struct Regime1GF256LCH::Impl {
     // Stage-3 #6A: Wider Zero-FWHT Barycentric Streaming (1 <= E_d <= 12)
     // ========================================================================
 
-    inline bool should_use_direct_bary(uint32_t e_d) const noexcept {
+    inline bool should_use_direct_bary(uint32_t e_d, bool precomputed = false) const noexcept {
         if (has_gl8_conj) return false;
-        if (M <= 1u || e_d == 0u || e_d > kMaxBaryE) return false;
+        const uint32_t eff_max_bary = (precomputed && K <= 64u) ? kMaxBaryE : 12u;
+        if (M <= 1u || e_d == 0u || e_d > eff_max_bary) return false;
         const uint32_t num_blocks = std::max<uint32_t>(1u, n_par / block);
         const uint32_t log2_t = std::max<uint32_t>(1u, block_dim);
         return static_cast<uint64_t>(e_d) * static_cast<uint64_t>(K) * 2u <=
@@ -5056,6 +5208,33 @@ struct Regime1GF256LCH::Impl {
         }
     }
 
+    struct Bary84Plan {
+        uint32_t gn[4]{};
+        uint32_t gstride[4]{};
+        uint32_t goff[4]{};
+        uint32_t cbyte_off[4]{};
+        uint32_t num_grps = 0u;
+        uint32_t total_stride = 0u;
+    };
+
+    static inline Bary84Plan make_bary84_plan(uint32_t ed) noexcept {
+        Bary84Plan p{};
+        uint32_t pos = 0u;
+        while (pos < ed && p.num_grps < 4u) {
+            const uint32_t rem = ed - pos;
+            const uint32_t n = (rem >= 8u) ? 8u : ((rem >= 4u) ? 4u : rem);
+            const uint32_t st = (n == 8u) ? 8u : 4u;
+            p.gn[p.num_grps] = n;
+            p.gstride[p.num_grps] = st;
+            p.goff[p.num_grps] = pos;
+            p.cbyte_off[p.num_grps] = p.total_stride;
+            p.total_stride += st;
+            pos += n;
+            ++p.num_grps;
+        }
+        return p;
+    }
+
     struct R1BaryOneshotWs {
         uint8_t* surv_log_D;
         uint16_t* surv_slots;
@@ -5065,10 +5244,8 @@ struct Regime1GF256LCH::Impl {
         uint8_t* dsts[kMaxBaryE];
         const uint8_t* surv_ptrs_small[32];
         uint8_t coeffs_small[32u * kMaxBaryE];
+        Bary84Plan bp;
         uint32_t s_pos;
-        uint32_t g0_n;
-        uint32_t g0_stride;
-        uint32_t g1_n;
         uint32_t sb_step;
         size_t eff_strip;
         bool hoisted_small;
@@ -5077,12 +5254,12 @@ struct Regime1GF256LCH::Impl {
 
     CHEETAH_NOINLINE void run_direct_bary_oneshot_range_r1(uint8_t* const* shards,
                                                            const R1BaryOneshotWs& bws,
-                                                           uint32_t e_d,
+                                                           uint32_t /*e_d*/,
                                                            size_t off,
                                                            size_t len) const {
         const uint8_t* b_srcs[16];
-        uint8_t b_g0[16u * 8u];
-        uint8_t b_g1[16u * 4u];
+        uint8_t b_grp[4][16u * 8u];
+        const Bary84Plan& bp = bws.bp;
         for (size_t sub = 0u; sub < len; sub += bws.eff_strip) {
             const size_t slen = std::min(bws.eff_strip, len - sub);
             for (uint32_t sb = 0u; sb < bws.s_pos; sb += bws.sb_step) {
@@ -5090,37 +5267,32 @@ struct Regime1GF256LCH::Impl {
                 const bool first = (sb == 0u);
                 const bool last = (sb + bcnt == bws.s_pos);
                 const uint8_t* const* sp_use = nullptr;
-                const uint8_t* g0_use = nullptr;
-                const uint8_t* g1_use = nullptr;
+                const uint8_t* g_use[4]{};
                 if (bws.hoisted_small) {
                     sp_use = bws.surv_ptrs_small + sb;
-                    g0_use = bws.coeffs_small + static_cast<size_t>(sb) * bws.g0_stride;
-                    if (bws.g1_n > 0u) {
-                        g1_use = bws.coeffs_small +
-                                 static_cast<size_t>(bws.s_pos) * bws.g0_stride +
-                                 static_cast<size_t>(sb) * 4u;
+                    for (uint32_t gi = 0u; gi < bp.num_grps; ++gi) {
+                        g_use[gi] = bws.coeffs_small +
+                                    static_cast<size_t>(bws.s_pos) * bp.cbyte_off[gi] +
+                                    static_cast<size_t>(sb) * bp.gstride[gi];
                     }
                 } else {
                     for (uint32_t u = 0u; u < bcnt; ++u) {
                         const uint32_t slot = bws.surv_slots[sb + u];
                         const uint32_t cs = coord_of_shard(slot);
                         b_srcs[u] = shards[slot];
-                        compute_bary_group_coeffs(cs, bws.surv_log_D[sb + u], bws.c_erased, bws.log_N, 0u,
-                                                  bws.g0_n, b_g0 + static_cast<size_t>(u) * bws.g0_stride);
-                        if (bws.g1_n > 0u) {
-                            compute_bary_group_coeffs(cs, bws.surv_log_D[sb + u], bws.c_erased, bws.log_N,
-                                                      bws.g0_n, e_d, b_g1 + static_cast<size_t>(u) * 4u);
+                        for (uint32_t gi = 0u; gi < bp.num_grps; ++gi) {
+                            compute_bary_group_coeffs(
+                                cs, bws.surv_log_D[sb + u], bws.c_erased, bws.log_N,
+                                bp.goff[gi], bp.goff[gi] + bp.gn[gi],
+                                b_grp[gi] + static_cast<size_t>(u) * bp.gstride[gi]);
                         }
                     }
                     sp_use = b_srcs;
-                    g0_use = b_g0;
-                    g1_use = b_g1;
+                    for (uint32_t gi = 0u; gi < bp.num_grps; ++gi) g_use[gi] = b_grp[gi];
                 }
-                dispatch_bary_group_gf8(bws.dsts, bws.g0_n, sp_use, g0_use, bcnt,
-                                        off + sub, slen, first, last && bws.eff_nt);
-                if (bws.g1_n > 0u) {
-                    dispatch_bary_group_gf8(bws.dsts + bws.g0_n, bws.g1_n, sp_use, g1_use, bcnt,
-                                            off + sub, slen, first, last && bws.eff_nt);
+                for (uint32_t gi = 0u; gi < bp.num_grps; ++gi) {
+                    dispatch_bary_group_gf8(bws.dsts + bp.goff[gi], bp.gn[gi], sp_use, g_use[gi],
+                                            bcnt, off + sub, slen, first, last && bws.eff_nt);
                 }
             }
         }
@@ -5142,7 +5314,7 @@ struct Regime1GF256LCH::Impl {
         cur += align64(static_cast<size_t>(K) * sizeof(uint16_t));
         uint8_t* log_N = cur;
         cur += align64(static_cast<size_t>(kMaxBaryE) * sizeof(uint8_t));
-        static_assert(sizeof(R1BaryOneshotWs) <= size_t{1024u}, "R1BaryOneshotWs fits in bary_meta");
+        static_assert(sizeof(R1BaryOneshotWs) <= size_t{2048u}, "R1BaryOneshotWs fits in bary_meta");
         auto* bws = new (static_cast<void*>(cur)) R1BaryOneshotWs{};
         bws->surv_log_D = surv_log_D;
         bws->surv_slots = surv_slots;
@@ -5187,28 +5359,22 @@ struct Regime1GF256LCH::Impl {
             ++p_added;
         }
 
-        // Hoist survivor pointers and grouped barycentric coefficients ONCE outside all
-        // strip and thread loops (zero per-strip scalar recomputation; <= 5 KiB stack!).
+        const Bary84Plan bp = make_bary84_plan(e_d);
+        bws->bp = bp;
         const uint8_t** surv_ptrs_small = bws->surv_ptrs_small;
         uint8_t* coeffs_small = bws->coeffs_small;
-        const bool use_group8 = (e_d >= 8u);
-        const uint32_t g0_n = use_group8 ? 8u : std::min<uint32_t>(4u, e_d);
-        const uint32_t g0_stride = use_group8 ? 8u : 4u;
-        const uint32_t g1_n = (e_d > g0_n) ? (e_d - g0_n) : 0u;
         const bool hoisted_small = (s_pos <= 32u);
         if (hoisted_small) {
-            uint8_t* coeffs_g0 = coeffs_small;
-            uint8_t* coeffs_g1 =
-                (g1_n > 0u) ? (coeffs_small + static_cast<size_t>(s_pos) * g0_stride) : nullptr;
             for (uint32_t s = 0u; s < s_pos; ++s) {
                 const uint32_t slot = surv_slots[s];
                 const uint32_t cs = coord_of_shard(slot);
                 surv_ptrs_small[s] = shards[slot];
-                compute_bary_group_coeffs(cs, surv_log_D[s], c_erased, log_N, 0u, g0_n,
-                                          coeffs_g0 + static_cast<size_t>(s) * g0_stride);
-                if (g1_n > 0u) {
-                    compute_bary_group_coeffs(cs, surv_log_D[s], c_erased, log_N, g0_n, e_d,
-                                              coeffs_g1 + static_cast<size_t>(s) * 4u);
+                for (uint32_t gi = 0u; gi < bp.num_grps; ++gi) {
+                    uint8_t* cg = coeffs_small +
+                                  static_cast<size_t>(s_pos) * bp.cbyte_off[gi] +
+                                  static_cast<size_t>(s) * bp.gstride[gi];
+                    compute_bary_group_coeffs(cs, surv_log_D[s], c_erased, log_N,
+                                              bp.goff[gi], bp.goff[gi] + bp.gn[gi], cg);
                 }
             }
         }
@@ -5216,9 +5382,6 @@ struct Regime1GF256LCH::Impl {
         const size_t strip_cap = (e_d <= 4u) ? size_t{4096u} : size_t{2048u};
         const size_t strip = std::min(shard_bytes, strip_cap) & ~size_t(63u);
         bws->s_pos = s_pos;
-        bws->g0_n = g0_n;
-        bws->g0_stride = g0_stride;
-        bws->g1_n = g1_n;
         bws->sb_step = (s_pos <= 16u) ? 16u : 8u;
         bws->eff_strip = std::max<size_t>(64u, strip);
         bws->hoisted_small = hoisted_small;
@@ -7728,7 +7891,7 @@ struct Regime1GF256LCH::Impl {
         }
 
         // Wider Zero-FWHT Barycentric precomputed plan (!has_gl8_conj, 1 <= ed <= kMaxBaryE).
-        if (!im->has_gl8_conj && im->should_use_direct_bary(ed)) {
+        if (!im->has_gl8_conj && im->should_use_direct_bary(ed, true)) {
             pay->kind = RepairExecKind::PreparedBary;
             uint32_t c_erased[kMaxBaryE] = {};
             uint32_t c_psurv[kMaxBaryE] = {};
@@ -7739,13 +7902,8 @@ struct Regime1GF256LCH::Impl {
                 c_psurv[m] = im->coord_of_shard(out_plan.desc.selected_survivor_indices[sd + m]);
             }
             im->compute_bary_numerators(c_erased, c_psurv, ed, log_N);
-            const bool use_group8 = (ed >= 8u);
-            const uint32_t g0_n = use_group8 ? 8u : std::min<uint32_t>(4u, ed);
-            const uint32_t g0_stride = use_group8 ? 8u : 4u;
-            const uint32_t g1_n = (ed > g0_n) ? (ed - g0_n) : 0u;
-            const size_t g0_bytes = static_cast<size_t>(im->K) * g0_stride;
-            const size_t total_cbytes =
-                g0_bytes + ((g1_n > 0u) ? static_cast<size_t>(im->K) * 4u : 0u);
+            const auto bp = Impl::make_bary84_plan(ed);
+            const size_t total_cbytes = static_cast<size_t>(im->K) * bp.total_stride;
             pay->bary_group_coeffs.assign(total_cbytes, 0u);
             for (uint32_t s = 0u; s < im->K; ++s) {
                 const uint32_t slot = out_plan.desc.selected_survivor_indices[s];
@@ -7753,13 +7911,12 @@ struct Regime1GF256LCH::Impl {
                 const bool is_par = (slot >= im->K);
                 const uint8_t ld =
                     im->compute_bary_log_D_for_surv(cs, is_par, c_erased, c_psurv, ed);
-                im->compute_bary_group_coeffs(
-                    cs, ld, c_erased, log_N, 0u, g0_n,
-                    pay->bary_group_coeffs.data() + static_cast<size_t>(s) * g0_stride);
-                if (g1_n > 0u) {
+                for (uint32_t gi = 0u; gi < bp.num_grps; ++gi) {
                     im->compute_bary_group_coeffs(
-                        cs, ld, c_erased, log_N, g0_n, ed,
-                        pay->bary_group_coeffs.data() + g0_bytes + static_cast<size_t>(s) * 4u);
+                        cs, ld, c_erased, log_N, bp.goff[gi], bp.goff[gi] + bp.gn[gi],
+                        pay->bary_group_coeffs.data() +
+                            static_cast<size_t>(im->K) * bp.cbyte_off[gi] +
+                            static_cast<size_t>(s) * bp.gstride[gi]);
                 }
             }
             out_plan.desc.strategy = RepairStrategy::ScaledCauchy;
@@ -7993,11 +8150,7 @@ struct Regime1GF256LCH::Impl {
                                                           size_t off,
                                                           size_t len) {
         const auto& surv_idx = plan.desc.selected_survivor_indices;
-        const bool use_group8 = (ed >= 8u);
-        const uint32_t g0_n = use_group8 ? 8u : std::min<uint32_t>(4u, ed);
-        const uint32_t g0_stride = use_group8 ? 8u : 4u;
-        const uint32_t g1_n = (ed > g0_n) ? (ed - g0_n) : 0u;
-        const size_t g0_bytes = static_cast<size_t>(K) * g0_stride;
+        const Bary84Plan bp = make_bary84_plan(ed);
         const uint32_t sb_step = (K <= 16u) ? 16u : 8u;
         uint8_t* dsts[kMaxBaryE] = {};
         for (uint32_t m = 0u; m < ed; ++m) dsts[m] = shards[plan.desc.erased_data_indices[m]];
@@ -8009,14 +8162,12 @@ struct Regime1GF256LCH::Impl {
                 for (uint32_t u = 0u; u < bcnt; ++u) b_srcs[u] = shards[surv_idx[sb + u]];
                 const bool first = (sb == 0u);
                 const bool last = (sb + bcnt == K);
-                dispatch_bary_group_gf8(
-                    dsts, g0_n, b_srcs,
-                    pay.bary_group_coeffs.data() + static_cast<size_t>(sb) * g0_stride,
-                    bcnt, off + sub, slen, first, last && eff_nt);
-                if (g1_n > 0u) {
+                for (uint32_t gi = 0u; gi < bp.num_grps; ++gi) {
                     dispatch_bary_group_gf8(
-                        dsts + g0_n, g1_n, b_srcs,
-                        pay.bary_group_coeffs.data() + g0_bytes + static_cast<size_t>(sb) * 4u,
+                        dsts + bp.goff[gi], bp.gn[gi], b_srcs,
+                        pay.bary_group_coeffs.data() +
+                            static_cast<size_t>(K) * bp.cbyte_off[gi] +
+                            static_cast<size_t>(sb) * bp.gstride[gi],
                         bcnt, off + sub, slen, first, last && eff_nt);
                 }
             }
@@ -8208,6 +8359,20 @@ CodecStatus Regime1GF256LCH::encode(const uint8_t* const* data_shards,
         if (!parity_shards[r]) return CodecStatus::InvalidArguments;
     }
     return impl_->encode_internal(data_shards, parity_shards, nullptr, shard_bytes, workspace, pool);
+}
+
+CodecStatus Regime1GF256LCH::encode_prevalidated(const uint8_t* const* data_u8,
+                                                 const void* const* data_vp,
+                                                 uint8_t* const* par_u8,
+                                                 void* const* par_vp,
+                                                 size_t shard_bytes,
+                                                 CodecWorkspace& workspace,
+                                                 PinnedThreadPool* pool) const {
+    (void)data_vp;
+    (void)par_vp;
+    if (cfg_.M == 0u || shard_bytes == 0u) return CodecStatus::Ok;
+    if (!data_u8 || !par_u8) return CodecStatus::UnsupportedConfig;
+    return impl_->encode_internal(data_u8, par_u8, nullptr, shard_bytes, workspace, pool);
 }
 
 CodecStatus Regime1GF256LCH::decode(uint8_t* const* shards,

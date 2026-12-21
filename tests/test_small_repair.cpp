@@ -16,6 +16,67 @@
 
 #include "cheetah.h"
 
+#include <vector>
+// --- CHEETAH_2.0 test migration helpers ---
+namespace cheetah_test_v2 {
+inline size_t plan_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_ver_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_cor_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_upd_ws_bytes(const CheetahPlan* p, size_t s, uint32_t u) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline CheetahResult plan_create_s(uint32_t k, uint32_t r, size_t s,
+                                   const CheetahOptions* opts, CheetahPlan** out) noexcept {
+    CheetahOptions o = opts ? *opts : cheetah_options_default();
+    o.hint_shard_bytes = (s <= 0xFFFFFFFFu) ? static_cast<uint32_t>(s) : 0u;
+    if (o.engine == CHEETAH_ENGINE_PHILCH16 && (k + r > 65536u)) {
+        o.engine = CHEETAH_ENGINE_PHILCH32;
+    }
+    return ::cheetah_plan_create(k, r, &o, out);
+}
+inline CheetahResult plan_decode_s(const CheetahPlan* p, size_t s,
+                                   const void* const* orig_in, const void* const* rec_in,
+                                   void* const* out_orig, void* const* out_rec,
+                                   uint32_t rflags, void* ws, size_t ws_bytes) noexcept {
+    const uint32_t K = cheetah_plan_original_count(p);
+    const uint32_t R = cheetah_plan_recovery_count(p);
+    std::vector<void*> shards(K + R, nullptr);
+    std::vector<uint8_t> erased(K + R, 0u);
+    for (uint32_t i = 0u; i < K; ++i) {
+        if (orig_in[i] != nullptr) shards[i] = const_cast<void*>(orig_in[i]);
+        else { shards[i] = out_orig ? out_orig[i] : nullptr; erased[i] = 1u; }
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (rec_in && rec_in[r] != nullptr) shards[K + r] = const_cast<void*>(rec_in[r]);
+        else {
+            shards[K + r] = ((rflags & CHEETAH_RECOVER_ALL) != 0u && out_rec) ? out_rec[r] : nullptr;
+            erased[K + r] = 1u;
+        }
+    }
+    return cheetah_plan_recover(p, s, shards.data(), erased.data(), rflags, ws, ws_bytes);
+}
+inline CheetahResult plan_decode_data(const CheetahPlan* p, size_t s,
+                                      const void* const* orig_in, const void* const* rec_in,
+                                      void* const* out_orig, void* ws, size_t ws_bytes) noexcept {
+    return plan_decode_s(p, s, orig_in, rec_in, out_orig, nullptr, CHEETAH_RECOVER_DATA_ONLY, ws, ws_bytes);
+}
+}  // namespace cheetah_test_v2
+
+
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
 #define CHEETAH_TEST_HAS_X86_NATIVE 1
 #include "core/codec_api.hpp"
@@ -1456,18 +1517,18 @@ void test_cycle1_c3d_w1_tower_r8(bool has_avx512, PinnedThreadPool* pool4) {
                 }
 
                 CheetahOptions opts = cheetah_options_default();
-                opts.engine = CHEETAH_ENGINE_TOWER_LCH;
+                opts.engine = CHEETAH_ENGINE_PHILCH16;
                 opts.cpu_isa = CHEETAH_ISA_AVX512_GFNI;
                 opts.num_threads = 1u;
                 CheetahPlan* p1 = nullptr;
-                CHECK(cheetah_plan_create(1536u, 512u, S, &opts, &p1) == CHEETAH_SUCCESS);
-                CHECK(cheetah_plan_workspace_bytes(p1, S) == exp1);
+                CHECK(cheetah_test_v2::plan_create_s(1536u, 512u, S, &opts, &p1) == CHEETAH_SUCCESS);
+                CHECK(cheetah_test_v2::plan_ws_bytes(p1, S) == exp1);
                 cheetah_plan_destroy(p1);
                 if (avail_cpus >= 8) {
                     opts.num_threads = 8u;
                     CheetahPlan* p8 = nullptr;
-                    CHECK(cheetah_plan_create(1536u, 512u, S, &opts, &p8) == CHEETAH_SUCCESS);
-                    CHECK(cheetah_plan_workspace_bytes(p8, S) == exp8);
+                    CHECK(cheetah_test_v2::plan_create_s(1536u, 512u, S, &opts, &p8) == CHEETAH_SUCCESS);
+                    CHECK(cheetah_test_v2::plan_ws_bytes(p8, S) == exp8);
                     cheetah_plan_destroy(p8);
                 }
             }
@@ -1772,7 +1833,7 @@ std::vector<WireVector> load_wire_vectors() {
 CheetahEngine parse_engine(const std::string& s) {
     if (s == "DIRECT") return CHEETAH_ENGINE_DIRECT;
     if (s == "GF256_LCH") return CHEETAH_ENGINE_GF256_LCH;
-    if (s == "TOWER_LCH_GF65536") return CHEETAH_ENGINE_TOWER_LCH;
+    if (s == "TOWER_LCH_GF65536") return CHEETAH_ENGINE_PHILCH16;
     return CHEETAH_ENGINE_AUTO;
 }
 
@@ -1793,7 +1854,7 @@ void test_wire_vectors(bool has_avx2_gfni, bool has_avx512_gfni) {
             opts.num_threads = 1u;
 
             CheetahPlanGuard pg;
-            CHECK(cheetah_plan_create(v.k, v.r, v.shard_bytes, &opts, &pg.plan) == CHEETAH_SUCCESS);
+            CHECK(cheetah_test_v2::plan_create_s(v.k, v.r, v.shard_bytes, &opts, &pg.plan) == CHEETAH_SUCCESS);
             CHECK(pg.plan != nullptr);
 
             const uint32_t N = v.k + v.r;
@@ -1814,7 +1875,7 @@ void test_wire_vectors(bool has_avx2_gfni, bool has_avx512_gfni) {
                 std::memset(ptrs[v.k + r], 0xA5, v.shard_bytes);
             }
 
-            const size_t ws_bytes = cheetah_plan_workspace_bytes(pg.plan, v.shard_bytes);
+            const size_t ws_bytes = cheetah_test_v2::plan_ws_bytes(pg.plan, v.shard_bytes);
             WireBufGuard ws(ws_bytes);
             CHECK(cheetah_plan_encode(pg.plan, v.shard_bytes, data_ptrs.data(), par_ptrs.data(),
                                       ws.ptr, ws_bytes) == CHEETAH_SUCCESS);
@@ -1851,7 +1912,7 @@ void test_wire_vectors(bool has_avx2_gfni, bool has_avx512_gfni) {
                 rec_out[pick] = out_ptrs[i];
                 erased_ids.push_back(pick);
             }
-            CHECK(cheetah_plan_decode(pg.plan, v.shard_bytes, orig_in.data(), rec_in.data(),
+            CHECK(cheetah_test_v2::plan_decode_data(pg.plan, v.shard_bytes, orig_in.data(), rec_in.data(),
                                       rec_out.data(), ws.ptr, ws_bytes) == CHEETAH_SUCCESS);
             for (uint32_t i = 0u; i < e; ++i) {
                 CHECK(std::memcmp(out_ptrs[i], ptrs[erased_ids[i]], v.shard_bytes) == 0);
@@ -2128,7 +2189,6 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    CHECK(cheetah_init() == CHEETAH_SUCCESS);
     const CheetahCpuIsa det = cheetah_detected_isa();
     const bool has_avx512 = (det == CHEETAH_ISA_AVX512_GFNI);
     const bool has_avx2 = has_avx512 || (det == CHEETAH_ISA_AVX2_GFNI);

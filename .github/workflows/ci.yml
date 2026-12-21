@@ -212,29 +212,25 @@ jobs:
           _Static_assert(sizeof(CheetahResult) == 4u, "CheetahResult must remain 32-bit");
           _Static_assert(sizeof(CheetahEngine) == 4u, "CheetahEngine must remain 32-bit");
           _Static_assert(sizeof(CheetahCpuIsa) == 4u, "CheetahCpuIsa must remain 32-bit");
-          _Static_assert(sizeof(CheetahOptions) == 20u, "CheetahOptions layout drift");
+          _Static_assert(sizeof(CheetahNtPolicy) == 4u, "CheetahNtPolicy must remain 32-bit");
+          _Static_assert(sizeof(CheetahOptions) == (sizeof(void*) == 4u ? 28u : 32u), "CheetahOptions layout drift");
           _Static_assert(CHEETAH_ISA_AVX512 == 7, "CHEETAH_ISA_AVX512 enum drift");
+          _Static_assert(CHEETAH_ISA_SVE2 == 9, "CHEETAH_ISA_SVE2 enum drift");
 
           int main(void) {
-              if (cheetah_init() != CHEETAH_SUCCESS) return 1;
               if (strcmp(cheetah_isa_name(CHEETAH_ISA_AVX512), "AVX512") != 0) return 2;
-              if (strcmp(cheetah_engine_name(CHEETAH_ENGINE_TOWER_LCH), "TOWER_LCH_GF65536") != 0) return 3;
+              if (strcmp(cheetah_engine_name(CHEETAH_ENGINE_PHILCH16), "PHILCH16") != 0) return 3;
+              if (strcmp(cheetah_engine_name(CHEETAH_ENGINE_PHILCH32), "PHILCH32") != 0) return 4;
 
-              CheetahOptions def_opts = cheetah_options_default();
-              if (def_opts.struct_size != (uint32_t)sizeof(CheetahOptions)) return 4;
-
-              CheetahOptions opts;
-              memset(&opts, 0xA5, sizeof(opts));
-              opts.struct_size = (uint32_t)sizeof(opts);
-              opts.engine = CHEETAH_ENGINE_AUTO;
+              CheetahOptions opts = cheetah_options_default();
               opts.num_threads = 2u;
-              opts.flags = 0u;
-              opts.cpu_isa = CHEETAH_ISA_AUTO;
+              opts.hint_shard_bytes = 64u;
 
               CheetahPlan* plan = NULL;
-              if (cheetah_plan_create(8u, 4u, 64u, &opts, &plan) != CHEETAH_SUCCESS) return 5;
-              size_t wsb = cheetah_plan_workspace_bytes(plan, 64u);
-              void* ws = cheetah_alloc_aligned(wsb);
+              if (cheetah_plan_create(8u, 4u, &opts, &plan) != CHEETAH_SUCCESS) return 5;
+              size_t wsb = 0u;
+              if (cheetah_plan_scratch_bytes(plan, 64u, CHEETAH_OP_ENCODE | CHEETAH_OP_VERIFY, 0u, &wsb) != CHEETAH_SUCCESS) return 5;
+              void* ws = wsb ? cheetah_alloc_aligned(wsb) : NULL;
               uint8_t* orig_slab = (uint8_t*)cheetah_alloc_aligned(8u * 64u);
               uint8_t* par_slab = (uint8_t*)cheetah_alloc_aligned(4u * 64u);
               const void* orig[8];
@@ -248,8 +244,9 @@ jobs:
                   par[r] = par_slab + r * 64u;
                   par_c[r] = par[r];
               }
-              if (cheetah_plan_encode(plan, 64u, orig, par, ws, wsb) != CHEETAH_SUCCESS) return 5;
-              if (cheetah_plan_verify(plan, 64u, orig, par_c, ws, wsb) != CHEETAH_SUCCESS) return 6;
+              if (cheetah_plan_encode(plan, 64u, orig, par, ws, wsb) != CHEETAH_SUCCESS) return 6;
+              uint8_t valid = 0u;
+              if (cheetah_plan_verify(plan, 64u, orig, par_c, &valid, ws, wsb) != CHEETAH_SUCCESS || !valid) return 7;
               cheetah_free_aligned(par_slab);
               cheetah_free_aligned(orig_slab);
               cheetah_free_aligned(ws);
@@ -263,9 +260,8 @@ jobs:
           #include "cheetah.hpp"
           #include <cstdio>
           int main() {
-              if (cheetah::init() != CHEETAH_SUCCESS) return 1;
-              cheetah::Codec codec(8, 4, 64);
-              std::printf("C++20 consumer OK: ISA=%s\n", cheetah::isa_name(codec.isa()));
+              cheetah::Plan plan(8, 4);
+              std::printf("C++20 consumer OK: ISA=%s\n", cheetah::isa_name(plan.isa()));
               return 0;
           }
           EOF

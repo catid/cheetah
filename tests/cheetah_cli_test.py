@@ -46,7 +46,7 @@ def main():
 
     # 1. --version, --help, info (--json)
     r = run([exe, "--version"])
-    assert r.returncode == 0 and r.stdout.startswith("cheetah 2.2.0 "), r.stdout + r.stderr
+    assert r.returncode == 0 and r.stdout.startswith("cheetah 3.0.0 "), r.stdout + r.stderr
 
     r = run([exe, "--help"])
     assert r.returncode == 0 and "selftest" in r.stdout
@@ -54,7 +54,7 @@ def main():
     r = run([exe, "info", "--json"])
     assert r.returncode == 0, r.stderr
     info = json.loads(r.stdout)
-    assert info["version"] == "2.2.0" and info["api_version"] == 2 and info["has_shard_ec"] is True
+    assert info["version"] == "3.0.0" and info["api_version"] == 2 and info["has_shard_ec"] is True
     assert "SCALAR" in info["supported_isas"]
 
     r = run([exe, "info", "-k", "10", "-r", "4", "-s", "4096", "--json"])
@@ -111,13 +111,20 @@ def main():
 
     r = run([exe, "bench", "-k", "10", "-r", "4", "-s", "4096", "--iters", "2", "--warmup", "0", "--csv"])
     assert r.returncode == 0 and "median_ms" in r.stdout
+    for c4_args in (
+        ["bench", "-k", "10", "-r", "4", "-s", "923", "--iters", "2", "--warmup", "0"],
+        ["bench", "-k", "260", "-r", "20", "-s", "66", "--iters", "2", "--warmup", "0"],
+    ):
+        rc4 = run([exe] + c4_args)
+        assert rc4.returncode == 0, rc4.stderr
 
     # Strict validation: reject out-of-radius -e, invalid --erasures, invalid ints, tiny --max-mem-mb
     for bad in [
         ["bench", "-k", "0", "-r", "1"],
         ["bench", "-k", "-1", "-r", "1"],
         ["bench", "-k", "10abc", "-r", "1"],
-        ["bench", "-k", "10", "-r", "4", "-s", "63"],
+        ["bench", "-k", "260", "-r", "20", "-s", "63"],
+        ["bench", "-k", "70000", "-r", "4", "-s", "66"],
         ["bench", "-k", "10", "-r", "4", "-s", "0"],
         ["bench", "-k", "10", "-r", "4", "-e", "3"],  # 2*3 = 6 > 4
         ["bench", "-k", "10", "-r", "4", "--mode", "decode", "--erasures", "0"],

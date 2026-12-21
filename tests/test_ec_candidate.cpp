@@ -55,6 +55,57 @@ namespace {
 using namespace cheetah_core;
 using namespace cheetah_core::shard_ec;
 
+// Local test flag & adapter mapping 10-arg whitebox test harness calls to CHEETAH_2.0 execute_plan_correct
+constexpr uint32_t CHEETAH_CORRECT_LOCATE_ONLY = 0x80000000u;
+
+inline CheetahResult execute_plan_correct(const cheetah_core::IErasureCodec* codec,
+                                          uint32_t K,
+                                          uint32_t R,
+                                          CheetahEngine resolved_engine,
+                                          CheetahCpuIsa resolved_isa,
+                                          size_t buffer_bytes,
+                                          void* const* original_data,
+                                          void* const* recovery_data,
+                                          void* const* recovered_original,
+                                          void* const* recovered_recovery,
+                                          uint32_t correct_flags,
+                                          CheetahErrorReport* out_report,
+                                          void* workspace,
+                                          size_t workspace_bytes,
+                                          cheetah_core::PinnedThreadPool* pool) noexcept {
+    const bool locate_only = (correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u;
+    const uint32_t clean_flags = correct_flags & ~CHEETAH_CORRECT_LOCATE_ONLY;
+    const uint32_t N = K + R;
+    std::vector<void*> shards(N, nullptr);
+    std::vector<uint8_t> erased(N, 0u);
+    bool any_erased = false;
+    for (uint32_t i = 0u; i < K; ++i) {
+        if (original_data && original_data[i] != nullptr) {
+            shards[i] = original_data[i];
+        } else {
+            erased[i] = 1u;
+            any_erased = true;
+            shards[i] = (!locate_only && recovered_original) ? recovered_original[i] : nullptr;
+        }
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (recovery_data && recovery_data[r] != nullptr) {
+            shards[K + r] = recovery_data[r];
+        } else {
+            erased[K + r] = 1u;
+            any_erased = true;
+            shards[K + r] = (!locate_only && ((clean_flags & CHEETAH_CORRECT_ALL) != 0u) && recovered_recovery)
+                                ? recovered_recovery[r]
+                                : nullptr;
+        }
+    }
+    return cheetah_core::shard_ec::execute_plan_correct(
+        codec, K, R, resolved_engine, resolved_isa, buffer_bytes,
+        shards.data(), any_erased ? erased.data() : nullptr,
+        locate_only, clean_flags, out_report, workspace, workspace_bytes, pool);
+}
+
+
 std::atomic<uint64_t> g_checks{0};
 
 #define CHECK(cond)                                                                          \
@@ -390,7 +441,6 @@ CorrectCaseResult run_correct_case(const IErasureCodec* codec,
 
     CorrectCaseResult out{};
     out.reported_indices.assign(std::max<uint32_t>(1u, max_report_locs), 0xDEADBEEFu);
-    out.report.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
     out.report.num_errors = 999u;
     out.report.num_erasures = 999u;
     out.report.flags_out = 999u;
@@ -416,7 +466,6 @@ CorrectCaseResult run_correct_case(const IErasureCodec* codec,
                          expected_errs.empty() ? 999999u : expected_errs[0]);
         }
         CHECK(out.rc == CHEETAH_SUCCESS);
-        CHECK(out.report.struct_size == static_cast<uint32_t>(sizeof(CheetahErrorReport)));
         CHECK(out.report.max_locations == max_report_locs);
         CHECK(out.report.error_indices == orig_err_idx_ptr);
         CHECK(out.report.num_erasures == static_cast<uint32_t>(erased_slots.size()));
@@ -471,7 +520,6 @@ CorrectCaseResult run_correct_case(const IErasureCodec* codec,
         }
     } else {
         CHECK(out.rc == expected_fail_rc);
-        CHECK(out.report.struct_size == static_cast<uint32_t>(sizeof(CheetahErrorReport)));
         CHECK(out.report.max_locations == max_report_locs);
         CHECK(out.report.error_indices == orig_err_idx_ptr);
         if (expected_fail_rc == CHEETAH_UNCORRECTABLE || expected_fail_rc == CHEETAH_NEED_MORE_DATA) {
@@ -794,7 +842,6 @@ void test_t53_algo06_direct_gf8_exhaustive(CheetahCpuIsa isa, PinnedThreadPool* 
             cheetah::AlignedBuffer ws_buf(ws_req);
             uint32_t locs[4] = {0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu};
             CheetahErrorReport rep{};
-            rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
             rep.max_locations = 4u;
             rep.error_indices = locs;
             const CheetahResult rc = execute_plan_correct(
@@ -1300,7 +1347,6 @@ void test_t51_bug17_mode2_atomicity(CheetahCpuIsa isa, PinnedThreadPool* pool) {
             cheetah::AlignedBuffer ws_buf(ws_req);
             uint32_t locs[4] = {0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu};
             CheetahErrorReport rep{};
-            rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
             rep.num_errors = 999u;
             rep.num_erasures = 999u;
             rep.flags_out = 999u;
@@ -1311,7 +1357,6 @@ void test_t51_bug17_mode2_atomicity(CheetahCpuIsa isa, PinnedThreadPool* pool) {
                 op.data(), pp.data(), nullptr, nullptr,
                 CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req, pool);
             CHECK(rc == CHEETAH_INVALID_ARGUMENT);
-            CHECK(rep.struct_size == static_cast<uint32_t>(sizeof(CheetahErrorReport)));
             CHECK(rep.num_errors == 999u);
             CHECK(rep.num_erasures == 999u);
             CHECK(rep.flags_out == 999u);
@@ -1545,7 +1590,6 @@ struct FastSlotTester {
         const uint32_t cap = static_cast<uint32_t>(locs.size());
         std::fill(locs.begin(), locs.begin() + std::min<uint32_t>(cap, e + 4u), 0xDEADBEEFu);
         CheetahErrorReport rep{};
-        rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
         rep.max_locations = cap;
         rep.error_indices = locs.data();
 
@@ -1641,7 +1685,6 @@ struct FastSlotTester {
             std::memcpy(err_snaps.data() + idx * S, ptr, S);
         }
         CheetahErrorReport rep{};
-        rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
         rep.max_locations = static_cast<uint32_t>(locs.size());
         rep.error_indices = locs.data();
         const CheetahResult rc = execute_plan_correct(
@@ -1650,7 +1693,7 @@ struct FastSlotTester {
             erased_slots.empty() ? nullptr : ro.data(),
             erased_slots.empty() ? nullptr : rp.data(),
             CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req, pool);
-        CHECK(rc == CHEETAH_UNCORRECTABLE || rc == CHEETAH_DATA_CORRUPTED);
+        CHECK(rc == CHEETAH_UNCORRECTABLE || rc == CHEETAH_UNCORRECTABLE);
         // Zero partial writes on corrupted surviving shards, untouched healthy shards, and erasure targets!
         for (size_t idx = 0u; idx < err_slots.size(); ++idx) {
             const uint32_t sl = err_slots[idx];
@@ -2326,7 +2369,6 @@ void run_r2_3b_benchmarks(uint64_t seed, uint32_t reps, const char* filter) {
                         [&]() {
                             std::fill(locs.begin(), locs.begin() + std::min<size_t>(locs.size(), e + 2u), 0xDEADBEEFu);
                             last_rep = CheetahErrorReport{};
-                            last_rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
                             last_rep.max_locations = static_cast<uint32_t>(locs.size());
                             last_rep.error_indices = locs.data();
                         },
@@ -2349,7 +2391,6 @@ void run_r2_3b_benchmarks(uint64_t seed, uint32_t reps, const char* filter) {
                         [&]() {
                             std::fill(locs.begin(), locs.begin() + std::min<size_t>(locs.size(), e + 2u), 0xDEADBEEFu);
                             last_rep = CheetahErrorReport{};
-                            last_rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
                             last_rep.max_locations = static_cast<uint32_t>(locs.size());
                             last_rep.error_indices = locs.data();
                         },
@@ -2431,7 +2472,6 @@ void run_r2_3b_benchmarks(uint64_t seed, uint32_t reps, const char* filter) {
                     corrupt_once();
                     std::fill(locs.begin(), locs.begin() + std::min<size_t>(locs.size(), e + 2u), 0xDEADBEEFu);
                     CheetahErrorReport rep{};
-                    rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
                     rep.max_locations = static_cast<uint32_t>(locs.size());
                     rep.error_indices = locs.data();
                     CHECK(execute_plan_correct(codec.get(), K, R, CHEETAH_ENGINE_AUTO, isa, S,
@@ -2450,7 +2490,6 @@ void run_r2_3b_benchmarks(uint64_t seed, uint32_t reps, const char* filter) {
                     corrupt_once();
                     std::fill(locs.begin(), locs.begin() + std::min<size_t>(locs.size(), e + 2u), 0xDEADBEEFu);
                     CheetahErrorReport rep{};
-                    rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
                     rep.max_locations = static_cast<uint32_t>(locs.size());
                     rep.error_indices = locs.data();
                     const auto t0 = std::chrono::steady_clock::now();
@@ -2670,7 +2709,6 @@ void test_nw3_multirow_adversarial(CheetahCpuIsa isa, PinnedThreadPool* pool) {
                 cheetah::AlignedBuffer ws_buf(ws_req);
                 std::vector<uint32_t> locs(8u, 0xDEADBEEFu);
                 CheetahErrorReport rep{};
-                rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
                 rep.max_locations = 8u;
                 rep.error_indices = locs.data();
                 CHECK(execute_plan_correct(codec.get(), K, R, CHEETAH_ENGINE_AUTO, isa, S,
@@ -2862,7 +2900,6 @@ void test_nw3_multirow_adversarial(CheetahCpuIsa isa, PinnedThreadPool* pool) {
         cheetah::AlignedBuffer ws_buf(ws_req);
         std::vector<uint32_t> locs(8u, 0xDEADBEEFu);
         CheetahErrorReport rep{};
-        rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
         rep.max_locations = 8u;
         rep.error_indices = locs.data();
         CHECK(execute_plan_correct(c16_8.get(), 16u, 8u, CHEETAH_ENGINE_AUTO, isa, S,
@@ -3174,7 +3211,6 @@ double bench_correct_gbs(const IErasureCodec* codec,
 
     std::vector<uint32_t> locs(std::max<size_t>(4u, err_slots.size()));
     CheetahErrorReport rep{};
-    rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
     rep.max_locations = static_cast<uint32_t>(locs.size());
     rep.error_indices = locs.data();
 
@@ -3529,7 +3565,6 @@ void test_wave1_c4a_scale_xor_cmp_and_106590_1e(CheetahCpuIsa isa, PinnedThreadP
             for (uint32_t v = 1u; v <= 255u; ++v) target[v - 1u] ^= static_cast<uint8_t>(v);
             uint32_t locs[8] = {};
             CheetahErrorReport rep{};
-            rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
             rep.max_locations = 8u;
             rep.error_indices = locs;
             CHECK(execute_plan_correct(
@@ -3907,7 +3942,6 @@ void test_wave4_ch_t1_residual_hazards(CheetahCpuIsa isa, PinnedThreadPool* pool
         cheetah::AlignedBuffer ws_buf(ws_req);
         std::vector<uint32_t> locs(R + 4u, 0xDEADBEEFu);
         CheetahErrorReport rep{};
-        rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
         rep.error_indices = locs.data();
         rep.max_locations = R + 4u;
 
@@ -4792,7 +4826,6 @@ int main(int argc, char** argv) {
                     const uint32_t loc_cap = static_cast<uint32_t>(std::max<size_t>(32u, corrs.size() + 8u));
                     std::vector<uint32_t> locs(loc_cap, 0xDEADBEEFu);
                     CheetahErrorReport rep{};
-                    rep.struct_size = static_cast<uint32_t>(sizeof(CheetahErrorReport));
                     rep.max_locations = loc_cap;
                     rep.error_indices = locs.data();
                     const CheetahResult rc = execute_plan_correct(
@@ -4801,7 +4834,6 @@ int main(int argc, char** argv) {
                         CHEETAH_CORRECT_ALL, &rep, ws_buf.data(), ws_req,
                         (cur_isa == CHEETAH_ISA_SCALAR) ? nullptr : &pool);
                     CHECK(rc == CHEETAH_SUCCESS);
-                    CHECK(rep.struct_size == sizeof(CheetahErrorReport));
                     CHECK(rep.max_locations == loc_cap);
                     CHECK(rep.error_indices == locs.data());
                     CHECK(std::memcmp(orig_w.data(), orig_truth.data(), static_cast<size_t>(K) * S) == 0);
@@ -4870,6 +4902,73 @@ int main(int argc, char** argv) {
                                 {{14u, 0u, 128u, 1001u}, {88u, tile2 + 64u, 128u, 1002u}}, 0xC160u);
             }
         }
+    }
+
+
+    // C-18: Collaborative Interleaved-RS (CHEETAH_CORRECT_COLLABORATIVE_IRS) beyond-half-distance
+    // e <= R - s - 1 verification across 10+6 (e=5), 64+16 (e=15), and 256+64 (e=56).
+    {
+        struct IrsCase { uint32_t K, R, E; size_t S; };
+        const IrsCase irs_cases[] = {
+            {10u, 6u, 5u, 256u},
+            {64u, 16u, 15u, 512u},
+            {256u, 64u, 56u, 1024u},
+        };
+        for (const auto& ic : irs_cases) {
+            CheetahPlan* iplan = nullptr;
+            CheetahOptions iopts = cheetah_options_default();
+            iopts.cpu_isa = isa;
+            CHECK(cheetah_plan_create(ic.K, ic.R, &iopts, &iplan) == CHEETAH_SUCCESS);
+            size_t iws_b = 0u;
+            CHECK(cheetah_plan_scratch_bytes(iplan, ic.S, CHEETAH_OP_ALL, 0u, &iws_b) == CHEETAH_SUCCESS);
+            cheetah::AlignedBuffer iws(iws_b);
+            const uint32_t N = ic.K + ic.R;
+            cheetah::AlignedBuffer truth(static_cast<size_t>(N) * ic.S);
+            cheetah::AlignedBuffer work(static_cast<size_t>(N) * ic.S);
+            std::vector<const void*> oc(ic.K);
+            std::vector<void*> pm(ic.R), srw(N);
+            uint64_t s64 = 0xC18BEEFULL ^ (static_cast<uint64_t>(ic.K) << 16u) ^ ic.E;
+            for (uint32_t i = 0u; i < ic.K; ++i) {
+                uint8_t* p = truth.data() + static_cast<size_t>(i) * ic.S;
+                for (size_t b = 0u; b < ic.S; ++b) {
+                    s64 = s64 * 6364136223846793005ULL + 1442695040888963407ULL;
+                    p[b] = static_cast<uint8_t>(s64 >> 56u);
+                }
+                oc[i] = p;
+            }
+            for (uint32_t r = 0u; r < ic.R; ++r) {
+                pm[r] = truth.data() + static_cast<size_t>(ic.K + r) * ic.S;
+            }
+            CHECK(cheetah_plan_encode(iplan, ic.S, oc.data(), pm.data(), iws.data(), iws_b) == CHEETAH_SUCCESS);
+            std::memcpy(work.data(), truth.data(), static_cast<size_t>(N) * ic.S);
+            for (uint32_t i = 0u; i < N; ++i) srw[i] = work.data() + static_cast<size_t>(i) * ic.S;
+
+            auto bad = pick_distinct_slots(N, ic.E, s64);
+            std::sort(bad.begin(), bad.end());
+            for (uint32_t sl : bad) {
+                uint8_t* p = work.data() + static_cast<size_t>(sl) * ic.S;
+                for (size_t b = 0u; b < ic.S; ++b) {
+                    s64 = s64 * 6364136223846793005ULL + 1442695040888963407ULL;
+                    p[b] ^= static_cast<uint8_t>((s64 >> 56u) | 1u);
+                }
+            }
+            std::vector<uint32_t> locs(ic.R, 0u);
+            CheetahErrorReport rep{};
+            rep.error_indices = locs.data();
+            rep.max_locations = ic.R;
+            // Without COLLABORATIVE_IRS: bounded-distance 2e > R fails atomically with UNCORRECTABLE!
+            CHECK(cheetah_plan_correct(iplan, ic.S, srw.data(), nullptr,
+                                       CHEETAH_CORRECT_ALL, &rep, iws.data(), iws_b) == CHEETAH_UNCORRECTABLE);
+            // With COLLABORATIVE_IRS: recovers all e <= R - 1 corrupted shards byte-for-byte!
+            CHECK(cheetah_plan_correct(iplan, ic.S, srw.data(), nullptr,
+                                       CHEETAH_CORRECT_ALL | CHEETAH_CORRECT_COLLABORATIVE_IRS,
+                                       &rep, iws.data(), iws_b) == CHEETAH_SUCCESS);
+            CHECK(rep.num_errors == ic.E);
+            for (uint32_t t = 0u; t < ic.E; ++t) CHECK(locs[t] == bad[t]);
+            CHECK(std::memcmp(work.data(), truth.data(), static_cast<size_t>(N) * ic.S) == 0);
+            cheetah_plan_destroy(iplan);
+        }
+        std::printf("  [PASS] C-18 Collaborative IRS (10+6 e=5, 64+16 e=15, 256+64 e=56)\n");
     }
 
     std::printf("ALL TRACK-5 EC CANDIDATE TESTS PASSED (%llu checks, isa=%u)\n",

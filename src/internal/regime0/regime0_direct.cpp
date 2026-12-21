@@ -36,8 +36,11 @@ inline constexpr R0DirectByteCmpSec kR0DirectByteCmpSec{};
 inline bool r0_should_use_nt(uint32_t N,
                              size_t shard_bytes,
                              size_t hw_l3_per_ccd,
-                             PinnedThreadPool* pool) noexcept {
-    if (shard_bytes < size_t{65536u} || N == 0u) return false;
+                             PinnedThreadPool* pool,
+                             uint8_t nt_policy = 0u) noexcept {
+    if (nt_policy == 1u || N == 0u) return false;
+    if (nt_policy == 2u) return shard_bytes >= size_t{64u};
+    if (shard_bytes < size_t{65536u}) return false;
     const bool is_mt = (pool != nullptr && pool->num_threads() > 1u);
     if (!is_mt) {
         return (shard_bytes >= size_t{262144u}) ||
@@ -1657,7 +1660,7 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
     }
 
     const bool use_nt =
-        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool);
+        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy);
     if (pool == nullptr || pool->num_threads() <= 1u) [[likely]] {
         if (has_col_parity_mat_ && !use_nt && shard_bytes <= size_t{4096u}) [[likely]] {
             gf256_encode_1pass_pretransposed(
@@ -1672,6 +1675,13 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
     }
     run_matmul_2d_parallel(cfg_.K, cfg_.M, shard_bytes, pool,
                            [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                               if (has_col_parity_mat_ && !use_nt && r0 == 0u && rcnt == cfg_.M &&
+                                   len <= size_t{4096u}) {
+                                   gf256_encode_1pass_pretransposed(
+                                       parity_shards, cfg_.M, data_shards, cfg_.K, col_parity_mat_,
+                                       off, len, row0_ones_, col0_ones_);
+                                   return;
+                               }
                                gf256_matmul_dispatch_range(
                                    parity_shards + r0, rcnt, data_shards, cfg_.K,
                                    parity_mat_.data() + static_cast<size_t>(r0) * cfg_.K, off, len,
@@ -1722,7 +1732,7 @@ CodecStatus Regime0DirectGF256::encode_prevalidated(const uint8_t* const* data_u
         return CodecStatus::Ok;
     }
     const bool use_nt =
-        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool);
+        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy);
     if (pool == nullptr || pool->num_threads() <= 1u) [[likely]] {
         if (has_col_parity_mat_ && !use_nt && shard_bytes <= size_t{4096u}) [[likely]] {
             gf256_encode_1pass_pretransposed(
@@ -1737,6 +1747,13 @@ CodecStatus Regime0DirectGF256::encode_prevalidated(const uint8_t* const* data_u
     }
     run_matmul_2d_parallel(cfg_.K, cfg_.M, shard_bytes, pool,
                            [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {
+                               if (has_col_parity_mat_ && !use_nt && r0 == 0u && rcnt == cfg_.M &&
+                                   len <= size_t{4096u}) {
+                                   gf256_encode_1pass_pretransposed(
+                                       par_u8, cfg_.M, data_u8, cfg_.K, col_parity_mat_,
+                                       off, len, row0_ones_, col0_ones_);
+                                   return;
+                               }
                                gf256_matmul_dispatch_range(
                                    par_u8 + r0, rcnt, data_u8, cfg_.K,
                                    parity_mat_.data() + static_cast<size_t>(r0) * cfg_.K, off, len,
@@ -1991,7 +2008,7 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
 
     bool parity_regenerated = false;
     const bool use_nt =
-        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool);
+        r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy);
 
     if (ed > 0) {
         if (sp < ed) {
@@ -4003,7 +4020,7 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
         }
         case DirectDataExecKind::MergedMatrix: {
             const bool use_nt =
-                r0_should_use_nt(N, shard_bytes, self->hw_l3_bytes_per_ccd_, pool);
+                r0_should_use_nt(N, shard_bytes, self->hw_l3_bytes_per_ccd_, pool, self->cfg_.nt_policy);
             if (K <= 64u && ed <= 32u) {
                 run_matmul_2d_parallel(K, ed, shard_bytes, pool,
                                        [&](uint32_t r0, uint32_t rcnt, size_t off, size_t len) {

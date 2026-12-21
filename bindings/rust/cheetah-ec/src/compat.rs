@@ -1,8 +1,4 @@
 //! Drop-in compatibility adapter (`ShredCoder`) for Solana Agave / `reed-solomon-erasure` callers.
-//!
-//! Supports arbitrary 1-byte aligned shard slices (including Solana Agave `923 B`, `987 B`,
-//! and `1,228 B` shreds), systematic encoding, full/data-only reconstruction, verification,
-//! and incremental `O(R * S)` data shred parity updates.
 
 use std::cell::RefCell;
 
@@ -26,20 +22,17 @@ fn with_tls_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
 }
 
 /// Drop-in Reed-Solomon shred coder (`Send + Sync`, zero hot-path allocations via thread-local
-/// `Scratch` or caller-supplied `*_with_scratch` methods).
+/// [`Scratch`] or caller-supplied `*_with_scratch` methods).
 #[derive(Debug)]
 pub struct ShredCoder {
     plan: Plan,
 }
 
 impl ShredCoder {
-    /// Construct a new `ShredCoder` for `data_shards` (`K`) and `parity_shards` (`R`) using
-    /// Cheetah's canonical `AUTO` engine and fastest detected host ISA.
     pub fn new(data_shards: usize, parity_shards: usize) -> Result<Self, Error> {
         Self::with_options(data_shards, parity_shards, &Options::default())
     }
 
-    /// Construct a `ShredCoder` with explicit [`Options`].
     pub fn with_options(
         data_shards: usize,
         parity_shards: usize,
@@ -76,13 +69,10 @@ impl ShredCoder {
         &self.plan
     }
 
-    /// Systematic encode in `reed-solomon-erasure` layout:
-    /// `shards[0..K]` are read as data shards; `shards[K..K+R]` are overwritten with parity shards.
     pub fn encode<T: AsMut<[u8]>>(&self, shards: &mut [T]) -> Result<(), Error> {
         with_tls_scratch(|s| self.encode_with_scratch(shards, s))
     }
 
-    /// Zero-allocation [`Self::encode`] using a caller-owned [`Scratch`].
     pub fn encode_with_scratch<T: AsMut<[u8]>>(
         &self,
         shards: &mut [T],
@@ -97,7 +87,6 @@ impl ShredCoder {
         self.plan.encode_mut_inputs(data_mut, parity_mut, scratch)
     }
 
-    /// Encode from separate read-only `data` slices into writable `parity` slices.
     pub fn encode_sep<D: AsRef<[u8]>, P: AsMut<[u8]>>(
         &self,
         data: &[D],
@@ -106,7 +95,6 @@ impl ShredCoder {
         with_tls_scratch(|s| self.plan.encode(data, parity, s))
     }
 
-    /// Zero-allocation [`Self::encode_sep`] using a caller-owned [`Scratch`].
     pub fn encode_sep_with_scratch<D: AsRef<[u8]>, P: AsMut<[u8]>>(
         &self,
         data: &[D],
@@ -116,12 +104,10 @@ impl ShredCoder {
         self.plan.encode(data, parity, scratch)
     }
 
-    /// Verify parity integrity across `shards[0..K+R]`.
     pub fn verify<T: AsRef<[u8]>>(&self, shards: &[T]) -> Result<bool, Error> {
         with_tls_scratch(|s| self.verify_with_scratch(shards, s))
     }
 
-    /// Zero-allocation [`Self::verify`] using a caller-owned [`Scratch`].
     pub fn verify_with_scratch<T: AsRef<[u8]>>(
         &self,
         shards: &[T],
@@ -136,17 +122,14 @@ impl ShredCoder {
         self.plan.verify(data, parity, scratch)
     }
 
-    /// Reconstruct all missing data and parity shards in `reed-solomon-erasure` `Option<Vec<u8>>` layout.
     pub fn reconstruct(&self, shards: &mut [Option<Vec<u8>>]) -> Result<(), Error> {
         with_tls_scratch(|s| self.reconstruct_with_scratch(shards, true, s))
     }
 
-    /// Reconstruct missing data shards only (`shards[0..K]`) in `Option<Vec<u8>>` layout.
     pub fn reconstruct_data(&self, shards: &mut [Option<Vec<u8>>]) -> Result<(), Error> {
         with_tls_scratch(|s| self.reconstruct_with_scratch(shards, false, s))
     }
 
-    /// Reconstruct missing shards in `Option<Vec<u8>>` layout using a caller-owned [`Scratch`].
     pub fn reconstruct_with_scratch(
         &self,
         shards: &mut [Option<Vec<u8>>],
@@ -155,7 +138,8 @@ impl ShredCoder {
     ) -> Result<(), Error> {
         let k = self.data_shard_count();
         let r = self.parity_shard_count();
-        if shards.len() != k + r {
+        let n = k + r;
+        if shards.len() != n {
             return Err(Error::InvalidCounts);
         }
 
@@ -164,6 +148,7 @@ impl ShredCoder {
         for slot in shards.iter() {
             match slot {
                 Some(buf) => {
+                    self.plan.validate_shard_len(buf.len())?;
                     if let Some(prev) = shard_len {
                         if buf.len() != prev {
                             return Err(Error::InvalidSize);
@@ -178,88 +163,61 @@ impl ShredCoder {
         if missing_total > r {
             return Err(Error::NeedMoreData);
         }
-        let s = match shard_len {
-            Some(0) | None => return Err(Error::InvalidSize),
-            Some(n) => n,
-        };
-        self.plan.validate_shard_len(s)?;
+        let s = shard_len.ok_or(Error::NeedMoreData)?;
         if missing_total == 0 {
             return Ok(());
         }
 
-        let (data_slots, parity_slots) = shards.split_at(k);
-        let data_in: Vec<Option<&[u8]>> = data_slots.iter().map(|o| o.as_deref()).collect();
-        let parity_in: Vec<Option<&[u8]>> = parity_slots.iter().map(|o| o.as_deref()).collect();
-
-        let mut out_data: Vec<Option<Vec<u8>>> = (0..k)
-            .map(|i| {
-                if data_in[i].is_none() {
-                    Some(vec![0u8; s])
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut out_parity: Vec<Option<Vec<u8>>> = (0..r)
-            .map(|j| {
-                if recover_parity && parity_in[j].is_none() {
-                    Some(vec![0u8; s])
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        if recover_parity {
-            self.plan
-                .decode_all(&data_in, &parity_in, &mut out_data, &mut out_parity, scratch)?;
-        } else {
-            self.plan
-                .decode(&data_in, &parity_in, &mut out_data, scratch)?;
-        }
-
-        for (i, recovered) in out_data.into_iter().enumerate() {
-            if let Some(buf) = recovered {
-                shards[i] = Some(buf);
-            }
-        }
-        if recover_parity {
-            for (j, recovered) in out_parity.into_iter().enumerate() {
-                if let Some(buf) = recovered {
-                    shards[k + j] = Some(buf);
+        let mut erased = vec![false; n];
+        for i in 0..n {
+            if shards[i].is_none() {
+                erased[i] = true;
+                if i < k || recover_parity {
+                    shards[i] = Some(vec![0u8; s]);
                 }
             }
         }
-        Ok(())
+        let mut slice_views: Vec<&mut [u8]> = shards
+            .iter_mut()
+            .map(|opt| match opt.as_mut() {
+                Some(v) => v.as_mut_slice(),
+                None => &mut [][..],
+            })
+            .collect();
+        let res = self
+            .plan
+            .recover(&mut slice_views, &erased, recover_parity, scratch);
+        if res.is_err() {
+            for i in 0..n {
+                if erased[i] {
+                    shards[i] = None;
+                }
+            }
+        }
+        res
     }
 
-    /// Zero-allocation in-place reconstruction directly into caller-provided `shards[0..K+R]`
-    /// buffers, where `present[i] == false` marks erased shards to be written in place.
-    pub fn reconstruct_in_place<T: AsMut<[u8]>>(
+    /// Zero-allocation in-place reconstruction over `shards[0..K+R]` with `erased[i] == true`
+    /// marking erased slots (`CHEETAH_2.0` uniform `erased` convention, `C-31`).
+    pub fn recover_in_place<T: AsMut<[u8]>>(
         &self,
         shards: &mut [T],
-        present: &[bool],
+        erased: &[bool],
         recover_parity: bool,
     ) -> Result<(), Error> {
-        with_tls_scratch(|s| {
-            self.plan
-                .reconstruct_in_place(shards, present, recover_parity, s)
-        })
+        with_tls_scratch(|s| self.plan.recover(shards, erased, recover_parity, s))
     }
 
-    /// Zero-allocation [`Self::reconstruct_in_place`] using a caller-owned [`Scratch`].
-    pub fn reconstruct_in_place_with_scratch<T: AsMut<[u8]>>(
+    pub fn recover_in_place_with_scratch<T: AsMut<[u8]>>(
         &self,
         shards: &mut [T],
-        present: &[bool],
+        erased: &[bool],
         recover_parity: bool,
         scratch: &mut Scratch,
     ) -> Result<(), Error> {
-        self.plan
-            .reconstruct_in_place(shards, present, recover_parity, scratch)
+        self.plan.recover(shards, erased, recover_parity, scratch)
     }
 
-    /// Incremental `O(R * S)` parity update when data shred `index` changes from `old_shred` to `new_shred`.
     pub fn update_data_shred<P: AsMut<[u8]>>(
         &self,
         index: usize,
@@ -272,7 +230,6 @@ impl ShredCoder {
         })
     }
 
-    /// Zero-allocation [`Self::update_data_shred`] using a caller-owned [`Scratch`].
     pub fn update_data_shred_with_scratch<P: AsMut<[u8]>>(
         &self,
         index: usize,
@@ -282,11 +239,10 @@ impl ShredCoder {
         scratch: &mut Scratch,
     ) -> Result<(), Error> {
         let idx = u32::try_from(index).map_err(|_| Error::InvalidArgument)?;
-        self.plan
-            .update_parity(idx, old_shred, new_shred, parity, scratch)
+        let upd = [ParityUpdate::replace(idx, old_shred, new_shred)];
+        self.plan.update_parity(&upd, parity, scratch)
     }
 
-    /// Incremental `O(R * S)` parity update using a precomputed XOR `delta` for data shred `index`.
     pub fn update_data_shred_delta<P: AsMut<[u8]>>(
         &self,
         index: usize,
@@ -294,15 +250,15 @@ impl ShredCoder {
         parity: &mut [P],
     ) -> Result<(), Error> {
         let idx = u32::try_from(index).map_err(|_| Error::InvalidArgument)?;
-        with_tls_scratch(|s| self.plan.update_parity_delta(idx, delta, parity, s))
+        let upd = [ParityUpdate::delta(idx, delta)];
+        with_tls_scratch(|s| self.plan.update_parity(&upd, parity, s))
     }
 
-    /// Fused multi-shred parity update batch (strictly ascending `original_index` order).
-    pub fn update_data_shreds_batch<P: AsMut<[u8]>>(
+    pub fn update_data_shreds<P: AsMut<[u8]>>(
         &self,
         updates: &[ParityUpdate<'_>],
         parity: &mut [P],
     ) -> Result<(), Error> {
-        with_tls_scratch(|s| self.plan.update_parity_batch(updates, parity, s))
+        with_tls_scratch(|s| self.plan.update_parity(updates, parity, s))
     }
 }

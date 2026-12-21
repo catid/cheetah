@@ -116,9 +116,8 @@ uint32_t next_pow2_u32(uint32_t v) noexcept {
 std::vector<CheetahCpuIsa> g_supported_isas;
 
 bool init_codec_fuzzer() noexcept {
-    FUZZ_CHECK(cheetah_init() == CHEETAH_SUCCESS);
     // Order with SCALAR first so index 0 is always the canonical scalar reference.
-    constexpr std::array<CheetahCpuIsa, 7> kCandidateIsas = {
+    constexpr std::array<CheetahCpuIsa, 9> kCandidateIsas = {
         CHEETAH_ISA_SCALAR,
         CHEETAH_ISA_SSSE3,
         CHEETAH_ISA_AVX2,
@@ -126,12 +125,15 @@ bool init_codec_fuzzer() noexcept {
         CHEETAH_ISA_AVX2_GFNI,
         CHEETAH_ISA_AVX512_GFNI,
         CHEETAH_ISA_NEON,
+        CHEETAH_ISA_NEON_SHA3,
+        CHEETAH_ISA_SVE2,
     };
     for (CheetahCpuIsa isa : kCandidateIsas) {
         CheetahOptions opts = cheetah_options_default();
         opts.cpu_isa = isa;
+        opts.hint_shard_bytes = 64u;
         PlanGuard pg;
-        const CheetahResult rc = cheetah_plan_create(4u, 2u, 64u, &opts, &pg.ptr);
+        const CheetahResult rc = cheetah_plan_create(4u, 2u, &opts, &pg.ptr);
         if (rc == CHEETAH_SUCCESS) {
             FUZZ_CHECK(pg.ptr != nullptr);
             FUZZ_CHECK(cheetah_plan_isa(pg.ptr) == isa);
@@ -218,18 +220,18 @@ CodecCase pick_case(FuzzedDataProvider& fdp) noexcept {
         }
         c.S = kCriticalSizes[fdp.ConsumeIntegralInRange<size_t>(0u, 6u)];  // up to 1024B
     } else if (roll < 98u) {
-        // Bucket 4: GF16 Tower-LCH HighRate & LowRate (small N forced + N in [257..400])
-        c.engine = fdp.ConsumeBool() ? CHEETAH_ENGINE_TOWER_LCH : CHEETAH_ENGINE_AUTO;
+        // Bucket 4: GF16 PhiLCH16 HighRate & LowRate (small N forced + N in [257..400])
+        c.engine = fdp.ConsumeBool() ? CHEETAH_ENGINE_PHILCH16 : CHEETAH_ENGINE_AUTO;
         const uint8_t sub = fdp.ConsumeIntegralInRange<uint8_t>(0u, 2u);
         if (sub == 0u) {
-            // Small N forced TOWER_LCH HighRate
-            c.engine = CHEETAH_ENGINE_TOWER_LCH;
+            // Small N forced PHILCH16 HighRate
+            c.engine = CHEETAH_ENGINE_PHILCH16;
             c.R = fdp.ConsumeIntegralInRange<uint32_t>(1u, 24u);
             c.K = fdp.ConsumeIntegralInRange<uint32_t>(c.R, 64u);
             c.S = kCriticalSizes[fdp.ConsumeIntegralInRange<size_t>(0u, kCriticalSizes.size() - 1u)];
         } else if (sub == 1u) {
-            // Small N forced TOWER_LCH LowRate
-            c.engine = CHEETAH_ENGINE_TOWER_LCH;
+            // Small N forced PHILCH16 LowRate
+            c.engine = CHEETAH_ENGINE_PHILCH16;
             c.K = fdp.ConsumeIntegralInRange<uint32_t>(1u, 20u);
             c.R = fdp.ConsumeIntegralInRange<uint32_t>(c.K + 1u, 64u);
             c.S = kCriticalSizes[fdp.ConsumeIntegralInRange<size_t>(0u, kCriticalSizes.size() - 1u)];
@@ -248,8 +250,8 @@ CodecCase pick_case(FuzzedDataProvider& fdp) noexcept {
     } else {
         // Bucket 5 (2%): Large-Domain GF16 Spillover (N = 65536) & GF32 PhiLCH32 (N > 65536)
         c.large_slab = true;
-        c.engine = fdp.ConsumeBool() ? CHEETAH_ENGINE_TOWER_LCH : CHEETAH_ENGINE_AUTO;
         if (fdp.ConsumeBool()) {
+            c.engine = fdp.ConsumeBool() ? CHEETAH_ENGINE_PHILCH16 : CHEETAH_ENGINE_AUTO;
             // GF16 Spillover (N = 65536): HighRate or LowRate
             constexpr std::array<uint32_t, 6> kSpill = {3u, 5u, 6u, 9u, 12u, 17u};
             const uint32_t small_side = kSpill[fdp.ConsumeIntegralInRange<size_t>(0u, kSpill.size() - 1u)];
@@ -263,6 +265,7 @@ CodecCase pick_case(FuzzedDataProvider& fdp) noexcept {
             constexpr std::array<size_t, 3> kLargeS = {64u, 128u, 192u};
             c.S = kLargeS[fdp.ConsumeIntegralInRange<size_t>(0u, kLargeS.size() - 1u)];
         } else {
+            c.engine = fdp.ConsumeBool() ? CHEETAH_ENGINE_PHILCH32 : CHEETAH_ENGINE_AUTO;
             // GF32 PhiLCH32 (N > 65536): HighRate & LowRate, stressing 64B [16B x 4] tails
             // (S = 64, 192, 320) as well as 128B, 512B, and 1024B paths!
             constexpr std::array<uint32_t, 8> kGf32Small = {1u, 2u, 3u, 4u, 5u, 6u, 8u, 12u};
@@ -518,9 +521,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         opts.engine = tc.engine;
         opts.cpu_isa = cfg.isa;
         opts.num_threads = cfg.threads;
+        opts.hint_shard_bytes = (S <= 0xFFFFFFFFu) ? static_cast<uint32_t>(S) : 0u;
 
         PlanGuard pg;
-        const CheetahResult crc = cheetah_plan_create(K, R, S, &opts, &pg.ptr);
+        const CheetahResult crc = cheetah_plan_create(K, R, &opts, &pg.ptr);
         FUZZ_CHECK(crc == CHEETAH_SUCCESS && pg.ptr != nullptr);
         const CheetahPlan* plan = pg.ptr;
         FUZZ_CHECK(cheetah_plan_isa(plan) == cfg.isa);
@@ -533,9 +537,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             FUZZ_CHECK(eng == resolved_engine);
         }
 
-        const size_t enc_ws = cheetah_plan_workspace_bytes(plan, S);
-        const size_t ver_ws = cheetah_plan_verify_workspace_bytes(plan, S);
-        const size_t need_ws = std::max(enc_ws, ver_ws);
+        size_t enc_ws = 0u, ver_ws = 0u, rec_ws = 0u;
+        FUZZ_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_ENCODE, 0u, &enc_ws) == CHEETAH_SUCCESS);
+        FUZZ_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_VERIFY, 0u, &ver_ws) ==
+                   ((R == 0u) ? CHEETAH_UNSUPPORTED : CHEETAH_SUCCESS));
+        FUZZ_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_RECOVER, 0u, &rec_ws) == CHEETAH_SUCCESS);
+        const size_t need_ws = std::max({enc_ws, ver_ws, rec_ws});
         if (need_ws > ws.bytes) {
             ws = AlignedBuf(need_ws);
         }
@@ -565,11 +572,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
         // 2. Verify intact stripe across every ISA
         if (R > 0u) {
+            uint8_t valid = 0u;
             FUZZ_CHECK(cheetah_plan_verify(plan, S, orig_ptrs.data(), dst_rec_c,
-                                           ws.ptr, ver_ws) == CHEETAH_SUCCESS);
+                                           &valid, ws.ptr, ver_ws) == CHEETAH_SUCCESS);
+            FUZZ_CHECK(valid == 1u);
         }
 
-        // 3. Poison recovery destination buffers & decode
+        // 3. Poison recovery destination buffers & recover
         for (AlignedBuf& b : out_orig_bufs) {
             std::memset(b.ptr, 0x6B, S);
         }
@@ -577,17 +586,28 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             std::memset(b.ptr, 0xB6, S);
         }
 
-        std::vector<const void*> dec_rec(R, nullptr);
+        std::vector<void*> rec_shards(K + R, nullptr);
+        std::vector<uint8_t> rec_erased(K + R, 0u);
+        for (uint32_t i = 0u; i < K; ++i) {
+            if (!erased_orig[i]) {
+                rec_shards[i] = const_cast<void*>(orig_ptrs[i]);
+            } else {
+                rec_shards[i] = out_orig_ptrs[i];
+                rec_erased[i] = 1u;
+            }
+        }
         for (uint32_t r = 0u; r < R; ++r) {
-            if (!erased_rec[r]) dec_rec[r] = dst_rec_c[r];
+            if (!erased_rec[r]) {
+                rec_shards[K + r] = const_cast<void*>(dst_rec_c[r]);
+            } else {
+                rec_shards[K + r] = decode_all ? out_rec_ptrs[r] : nullptr;
+                rec_erased[K + r] = 1u;
+            }
         }
 
-        const uint32_t dflags = decode_all ? CHEETAH_DECODE_ALL : CHEETAH_DECODE_DATA_ONLY;
-        FUZZ_CHECK(cheetah_plan_decode_ex(plan, S, dec_orig.data(),
-                                          R > 0u ? dec_rec.data() : nullptr,
-                                          out_orig_ptrs.data(),
-                                          (decode_all && R > 0u) ? out_rec_ptrs.data() : nullptr,
-                                          dflags, ws.ptr, enc_ws) == CHEETAH_SUCCESS);
+        const uint32_t rflags = decode_all ? CHEETAH_RECOVER_ALL : CHEETAH_RECOVER_DATA_ONLY;
+        FUZZ_CHECK(cheetah_plan_recover(plan, S, rec_shards.data(), rec_erased.data(),
+                                        rflags, ws.ptr, rec_ws) == CHEETAH_SUCCESS);
 
         // 4. Assert BIT-FOR-BIT exact decoded recovery across ALL host ISAs!
         for (uint32_t idx : erased_orig_indices) {

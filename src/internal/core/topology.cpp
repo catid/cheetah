@@ -1880,10 +1880,19 @@ void SpinBarrier::reset() noexcept {
 // PinnedThreadPool Implementation
 // ============================================================================
 
+static inline uint64_t resolve_spin_hold_ns(uint32_t spin_hold_us) noexcept {
+    if (spin_hold_us == 0u) return spin_hold_window_ns();
+    if (spin_hold_us == 0xFFFFFFFFu) return 0ULL;
+    const uint64_t capped = (spin_hold_us > 1000000u) ? 1000000ULL : static_cast<uint64_t>(spin_hold_us);
+    return capped * 1000ULL;
+}
+
 PinnedThreadPool::PinnedThreadPool(int num_threads,
                                    PinningPolicy policy,
                                    const HardwareTopology* topo,
-                                   bool pin_caller_thread) {
+                                   bool pin_caller_thread,
+                                   uint32_t spin_hold_us)
+    : spin_hold_ns_(resolve_spin_hold_ns(spin_hold_us)) {
     HardwareTopology discovered;
     const HardwareTopology& t = topo ? *topo : (discovered = discover_topology());
     const auto cpus = t.select_cpus(num_threads, policy);
@@ -1892,7 +1901,9 @@ PinnedThreadPool::PinnedThreadPool(int num_threads,
 
 PinnedThreadPool::PinnedThreadPool(const std::vector<int>& explicit_cpus,
                                    const HardwareTopology* topo,
-                                   bool pin_caller_thread) {
+                                   bool pin_caller_thread,
+                                   uint32_t spin_hold_us)
+    : spin_hold_ns_(resolve_spin_hold_ns(spin_hold_us)) {
     HardwareTopology discovered;
     const HardwareTopology& t = topo ? *topo : (discovered = discover_topology());
     if (explicit_cpus.empty()) {
@@ -2379,7 +2390,7 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
                                    int initial_caller_cpu,
                                    std::atomic<uint32_t>& ready,
                                    const std::vector<int>& ccd_mask) {
-    const uint64_t spin_window = spin_hold_window_ns();
+    const uint64_t spin_window = spin_hold_ns_;
     constexpr int kSpinCheckChunk = 128;
     const ThreadContext& ctx = contexts_[tid];
     WorkerSlot& slot = worker_slots_[tid];

@@ -95,6 +95,7 @@ public:
     }
     CodecFamily family() const noexcept override { return CodecFamily::Regime0_AffineGFNI; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
+    void set_nt_policy(uint8_t policy) noexcept override { cfg_.nt_policy = policy; }
     size_t min_shard_alignment() const noexcept override { return 1u; }
     size_t shard_size_granularity() const noexcept override { return 1u; }
     bool preflight_wire_info(size_t& out_pkt) const noexcept override {
@@ -183,6 +184,7 @@ public:
     }
     CodecFamily family() const noexcept override { return CodecFamily::Regime0_AffineGFNI; }
     const ScheduleConfig& config() const noexcept override { return cfg_; }
+    void set_nt_policy(uint8_t policy) noexcept override { cfg_.nt_policy = policy; }
     size_t min_shard_alignment() const noexcept override { return 1u; }
     size_t shard_size_granularity() const noexcept override { return 2u; }
     bool preflight_wire_info(size_t& out_pkt) const noexcept override {

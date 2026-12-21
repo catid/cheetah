@@ -214,8 +214,7 @@ void verify_parity_bytes(const uint8_t* actual,
 std::vector<CheetahCpuIsa> g_supported_isas;
 
 bool init_shard_ec_fuzzer() noexcept {
-    FUZZ_CHECK(cheetah_init() == CHEETAH_SUCCESS);
-    constexpr std::array<CheetahCpuIsa, 7> kCandidateIsas = {
+    constexpr std::array<CheetahCpuIsa, 9> kCandidateIsas = {
         CHEETAH_ISA_SCALAR,
         CHEETAH_ISA_SSSE3,
         CHEETAH_ISA_AVX2,
@@ -223,12 +222,15 @@ bool init_shard_ec_fuzzer() noexcept {
         CHEETAH_ISA_AVX2_GFNI,
         CHEETAH_ISA_AVX512_GFNI,
         CHEETAH_ISA_NEON,
+        CHEETAH_ISA_NEON_SHA3,
+        CHEETAH_ISA_SVE2,
     };
     for (CheetahCpuIsa isa : kCandidateIsas) {
         CheetahOptions opts = cheetah_options_default();
         opts.cpu_isa = isa;
+        opts.hint_shard_bytes = 64u;
         PlanGuard pg;
-        const CheetahResult rc = cheetah_plan_create(4u, 2u, 64u, &opts, &pg.ptr);
+        const CheetahResult rc = cheetah_plan_create(4u, 2u, &opts, &pg.ptr);
         if (rc == CHEETAH_SUCCESS) {
             FUZZ_CHECK(pg.ptr != nullptr);
             FUZZ_CHECK(cheetah_plan_isa(pg.ptr) == isa);
@@ -247,19 +249,23 @@ bool init_shard_ec_fuzzer() noexcept {
     {
         CheetahOptions opts = cheetah_options_default();
         opts.engine = CHEETAH_ENGINE_DIRECT;
+        opts.hint_shard_bytes = 64u;
         PlanGuard pg;
-        FUZZ_CHECK(cheetah_plan_create(2u, 1u, 64u, &opts, &pg.ptr) == CHEETAH_SUCCESS);
-        const size_t enc_ws = cheetah_plan_workspace_bytes(pg.ptr, 64u);
-        const size_t ver_ws = cheetah_plan_verify_workspace_bytes(pg.ptr, 64u);
-        const size_t cor_ws = cheetah_plan_correct_workspace_bytes(pg.ptr, 64u);
+        FUZZ_CHECK(cheetah_plan_create(2u, 1u, &opts, &pg.ptr) == CHEETAH_SUCCESS);
+        size_t enc_ws = 0u, ver_ws = 0u, cor_ws = 0u;
+        FUZZ_CHECK(cheetah_plan_scratch_bytes(pg.ptr, 64u, CHEETAH_OP_ENCODE, 0u, &enc_ws) == CHEETAH_SUCCESS);
+        FUZZ_CHECK(cheetah_plan_scratch_bytes(pg.ptr, 64u, CHEETAH_OP_VERIFY, 0u, &ver_ws) == CHEETAH_SUCCESS);
+        FUZZ_CHECK(cheetah_plan_scratch_bytes(pg.ptr, 64u, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &cor_ws) ==
+                   CHEETAH_SUCCESS);
         AlignedBuf ws(std::max<size_t>({enc_ws, ver_ws, cor_ws}));
         AlignedBuf d0(64u), d1(64u), p0(64u);
         fill_orig_slice(d0.ptr, 0x1234ULL, 0u, 0u, 64u);
         fill_orig_slice(d1.ptr, 0x1234ULL, 1u, 0u, 64u);
         const void* oc[2] = {d0.ptr, d1.ptr};
-        void* om[2] = {d0.ptr, d1.ptr};
         void* rm[1] = {p0.ptr};
         const void* rc_arr[1] = {p0.ptr};
+        const void* shards_ro[3] = {d0.ptr, d1.ptr, p0.ptr};
+        void* shards_rw[3] = {d0.ptr, d1.ptr, p0.ptr};
         FUZZ_CHECK(cheetah_plan_encode(pg.ptr, 64u, oc, rm, ws.ptr, enc_ws) == CHEETAH_SUCCESS);
 
         // e=1 -> guaranteed UNCORRECTABLE + zero partial writes
@@ -270,14 +276,14 @@ bool init_shard_ec_fuzzer() noexcept {
         std::memcpy(snap_p0, p0.ptr, 64u);
         uint32_t idx_buf[2] = {0xBEEFCAFEu, 0xBEEFCAFEu};
         CheetahErrorReport rep{};
-        rep.struct_size = sizeof(CheetahErrorReport);
         rep.max_locations = 2u;
         rep.error_indices = idx_buf;
-        FUZZ_CHECK(cheetah_plan_verify(pg.ptr, 64u, oc, rc_arr, ws.ptr, ver_ws) ==
-                   CHEETAH_DATA_CORRUPTED);
-        FUZZ_CHECK(cheetah_plan_locate(pg.ptr, 64u, oc, rc_arr, &rep, ws.ptr, cor_ws) ==
+        uint8_t valid = 1u;
+        FUZZ_CHECK(cheetah_plan_verify(pg.ptr, 64u, oc, rc_arr, &valid, ws.ptr, ver_ws) ==
+                   CHEETAH_SUCCESS && valid == 0u);
+        FUZZ_CHECK(cheetah_plan_locate(pg.ptr, 64u, shards_ro, nullptr, &rep, ws.ptr, cor_ws) ==
                    CHEETAH_UNCORRECTABLE);
-        FUZZ_CHECK(cheetah_plan_correct(pg.ptr, 64u, om, rm, nullptr, nullptr,
+        FUZZ_CHECK(cheetah_plan_correct(pg.ptr, 64u, shards_rw, nullptr,
                                         CHEETAH_CORRECT_ALL, &rep, ws.ptr, cor_ws) ==
                    CHEETAH_UNCORRECTABLE);
         FUZZ_CHECK(rep.num_errors == 0u && rep.num_erasures == 0u && rep.flags_out == 0u);
@@ -288,11 +294,13 @@ bool init_shard_ec_fuzzer() noexcept {
 
         // e=2 cancelling XOR deltas on slots 0 & 1 -> valid codeword (SUCCESS, num_errors == 0)
         d1.ptr[0] ^= 0x01u;
-        FUZZ_CHECK(cheetah_plan_verify(pg.ptr, 64u, oc, rc_arr, ws.ptr, ver_ws) == CHEETAH_SUCCESS);
-        FUZZ_CHECK(cheetah_plan_locate(pg.ptr, 64u, oc, rc_arr, &rep, ws.ptr, cor_ws) ==
+        valid = 0u;
+        FUZZ_CHECK(cheetah_plan_verify(pg.ptr, 64u, oc, rc_arr, &valid, ws.ptr, ver_ws) == CHEETAH_SUCCESS &&
+                   valid == 1u);
+        FUZZ_CHECK(cheetah_plan_locate(pg.ptr, 64u, shards_ro, nullptr, &rep, ws.ptr, cor_ws) ==
                    CHEETAH_SUCCESS);
         FUZZ_CHECK(rep.num_errors == 0u && rep.num_erasures == 0u);
-        FUZZ_CHECK(cheetah_plan_correct(pg.ptr, 64u, om, rm, nullptr, nullptr,
+        FUZZ_CHECK(cheetah_plan_correct(pg.ptr, 64u, shards_rw, nullptr,
                                         CHEETAH_CORRECT_ALL, &rep, ws.ptr, cor_ws) ==
                    CHEETAH_SUCCESS);
         FUZZ_CHECK(rep.num_errors == 0u && rep.num_erasures == 0u);
@@ -358,7 +366,7 @@ ECCase pick_ec_case(FuzzedDataProvider& fdp) noexcept {
         c.S = kSmallS[fdp.ConsumeIntegralInRange<size_t>(0u, 5u)];
     } else if (roll < 90u) {
         // Bucket 3: GF16 Tower-LCH (HighRate & LowRate, small N and N > 256)
-        c.engine = CHEETAH_ENGINE_TOWER_LCH;
+        c.engine = CHEETAH_ENGINE_PHILCH16;
         const uint8_t sub = fdp.ConsumeIntegralInRange<uint8_t>(0u, 2u);
         if (sub == 0u) {
             c.R = fdp.ConsumeIntegralInRange<uint32_t>(1u, 16u);
@@ -389,21 +397,21 @@ ECCase pick_ec_case(FuzzedDataProvider& fdp) noexcept {
             // R = 64 Mode-1 2..3-tile stripe: b_slice_min = 65,536 B
             c.K = fdp.ConsumeIntegralInRange<uint32_t>(4u, 24u);
             c.R = 64u;
-            c.engine = fdp.ConsumeBool() ? CHEETAH_ENGINE_GF256_LCH : CHEETAH_ENGINE_TOWER_LCH;
+            c.engine = fdp.ConsumeBool() ? CHEETAH_ENGINE_GF256_LCH : CHEETAH_ENGINE_PHILCH16;
             c.tile_boundary = 65536u;
             c.S = (fdp.ConsumeBool() ? 1u : 2u) * c.tile_boundary + 64u;
         } else if (sub == 2u) {
             // R = 256 Mode-1 2..3-tile stripe: b_slice_min = 16,384 B
             c.K = fdp.ConsumeIntegralInRange<uint32_t>(4u, 16u);
             c.R = 256u;
-            c.engine = CHEETAH_ENGINE_TOWER_LCH;
+            c.engine = CHEETAH_ENGINE_PHILCH16;
             c.tile_boundary = 16384u;
             c.S = (fdp.ConsumeBool() ? 1u : 2u) * c.tile_boundary + 64u;
         } else {
             // R = 1024 Mode-1 2..3-tile stripe: b_slice_min = 4,096 B
             c.K = fdp.ConsumeIntegralInRange<uint32_t>(2u, 8u);
             c.R = 1024u;
-            c.engine = CHEETAH_ENGINE_TOWER_LCH;
+            c.engine = CHEETAH_ENGINE_PHILCH16;
             c.tile_boundary = 4096u;
             c.S = (fdp.ConsumeBool() ? 1u : 2u) * c.tile_boundary + 64u;
         }
@@ -415,7 +423,7 @@ ECCase pick_ec_case(FuzzedDataProvider& fdp) noexcept {
             constexpr std::array<uint32_t, 6> kR32 = {1u, 2u, 3u, 4u, 5u, 6u};
             c.R = kR32[fdp.ConsumeIntegralInRange<size_t>(0u, kR32.size() - 1u)];
             c.K = 65537u - c.R + fdp.ConsumeIntegralInRange<uint32_t>(0u, 3u);
-            c.engine = CHEETAH_ENGINE_TOWER_LCH;
+            c.engine = CHEETAH_ENGINE_PHILCH32;
             constexpr std::array<size_t, 4> kS32 = {64u, 128u, 192u, 320u};
             c.S = kS32[fdp.ConsumeIntegralInRange<size_t>(0u, kS32.size() - 1u)];
         } else {
@@ -440,14 +448,14 @@ ECCase pick_ec_case(FuzzedDataProvider& fdp) noexcept {
                 // R = 16 Mode-2 2- or 3-tile: b_tile_cap = 4,194,304 B (3 tiles exercises replay!)
                 c.K = 4u;
                 c.R = 16u;
-                c.engine = fdp.ConsumeBool() ? CHEETAH_ENGINE_GF256_LCH : CHEETAH_ENGINE_TOWER_LCH;
+                c.engine = fdp.ConsumeBool() ? CHEETAH_ENGINE_GF256_LCH : CHEETAH_ENGINE_PHILCH16;
                 c.tile_boundary = 4194304u;
                 c.S = (fdp.ConsumeBool() ? 1u : 2u) * c.tile_boundary + 64u;
             } else {
                 // R = 64 Mode-2 2- or 3-tile: b_tile_cap = 1,048,576 B
                 c.K = 6u;
                 c.R = 64u;
-                c.engine = fdp.ConsumeBool() ? CHEETAH_ENGINE_GF256_LCH : CHEETAH_ENGINE_TOWER_LCH;
+                c.engine = fdp.ConsumeBool() ? CHEETAH_ENGINE_GF256_LCH : CHEETAH_ENGINE_PHILCH16;
                 c.tile_boundary = 1048576u;
                 c.S = (fdp.ConsumeBool() ? 1u : 2u) * c.tile_boundary + 64u;
             }
@@ -499,14 +507,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                            ? fdp.ConsumeIntegralInRange<uint32_t>(2u, 4u)
                            : 1u;
 
+    opts.hint_shard_bytes = (S <= 0xFFFFFFFFu) ? static_cast<uint32_t>(S) : 0u;
     PlanGuard pg;
-    FUZZ_CHECK(cheetah_plan_create(K, R, S, &opts, &pg.ptr) == CHEETAH_SUCCESS);
+    FUZZ_CHECK(cheetah_plan_create(K, R, &opts, &pg.ptr) == CHEETAH_SUCCESS);
     const CheetahPlan* plan = pg.ptr;
 
-    const size_t enc_ws = cheetah_plan_workspace_bytes(plan, S);
-    const size_t ver_ws = cheetah_plan_verify_workspace_bytes(plan, S);
-    const size_t cor_ws = cheetah_plan_correct_workspace_bytes(plan, S);
-    FUZZ_CHECK(enc_ws > 0u && cor_ws > 0u);
+    size_t enc_ws = 0u, ver_ws = 0u, cor_ws = 0u;
+    FUZZ_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_ENCODE, 0u, &enc_ws) == CHEETAH_SUCCESS);
+    FUZZ_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_VERIFY, 0u, &ver_ws) == CHEETAH_SUCCESS);
+    FUZZ_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &cor_ws) ==
+               CHEETAH_SUCCESS);
+    FUZZ_CHECK(cor_ws > 0u);
     AlignedBuf ws(std::max<size_t>({enc_ws, ver_ws, cor_ws}));
 
     // Allocate original & parity shards (individual buffers for small N for ASan redzones;
@@ -764,11 +775,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         apply_op_to_slice(dst, 0u, S, op);
     }
 
-    // Build pointer arrays & poisoned recovery destination buffers for erased shards.
-    std::vector<void*> in_orig_m(K, nullptr);
+    // Build unified shards[N] pointer arrays & poisoned recovery destination buffers for erased shards.
     std::vector<const void*> in_orig_c(K, nullptr);
-    std::vector<void*> in_rec_m(R, nullptr);
     std::vector<const void*> in_rec_c(R, nullptr);
+    std::vector<const void*> shards_ro(N, nullptr);
+    std::vector<void*> shards_rw(N, nullptr);
     std::vector<AlignedBuf> out_orig_bufs;
     std::vector<AlignedBuf> out_rec_bufs;
     std::vector<void*> out_orig_ptrs(K, nullptr);
@@ -776,22 +787,26 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     for (uint32_t i = 0u; i < K; ++i) {
         if (!is_erased[i]) {
-            in_orig_m[i] = orig_ptrs[i];
             in_orig_c[i] = orig_ptrs[i];
+            shards_ro[i] = orig_ptrs[i];
+            shards_rw[i] = orig_ptrs[i];
         } else {
             out_orig_bufs.emplace_back(S);
             std::memset(out_orig_bufs.back().ptr, 0xA5, S);
             out_orig_ptrs[i] = out_orig_bufs.back().ptr;
+            shards_rw[i] = out_orig_ptrs[i];
         }
     }
     for (uint32_t r = 0u; r < R; ++r) {
         if (!is_erased[K + r]) {
-            in_rec_m[r] = rec_ptrs[r];
             in_rec_c[r] = rec_ptrs[r];
+            shards_ro[K + r] = rec_ptrs[r];
+            shards_rw[K + r] = rec_ptrs[r];
         } else {
             out_rec_bufs.emplace_back(S);
             std::memset(out_rec_bufs.back().ptr, 0x5A, S);
             out_rec_ptrs[r] = out_rec_bufs.back().ptr;
+            shards_rw[K + r] = out_rec_ptrs[r];
         }
     }
 
@@ -816,15 +831,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     // 1. Verify intact stripe status via cheetah_plan_verify() when s == 0.
     if (s_total == 0u) {
+        uint8_t valid = 2u;
         const CheetahResult vrc =
-            cheetah_plan_verify(plan, S, in_orig_c.data(), in_rec_c.data(), ws.ptr, ver_ws);
+            cheetah_plan_verify(plan, S, in_orig_c.data(), in_rec_c.data(), &valid, ws.ptr, ver_ws);
+        FUZZ_CHECK(vrc == CHEETAH_SUCCESS && (valid == 0u || valid == 1u));
         if (corrupted_slots.empty()) {
-            FUZZ_CHECK(vrc == CHEETAH_SUCCESS);
+            FUZZ_CHECK(valid == 1u);
         } else if (corrupted_slots.size() <= R) {
             // MDS property: 1 <= e <= R non-zero shard errors ALWAYS produce a non-zero syndrome!
-            FUZZ_CHECK(vrc == CHEETAH_DATA_CORRUPTED);
-        } else {
-            FUZZ_CHECK(vrc == CHEETAH_DATA_CORRUPTED || vrc == CHEETAH_SUCCESS);
+            FUZZ_CHECK(valid == 0u);
         }
     }
 
@@ -832,12 +847,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const uint32_t max_loc = std::min<uint32_t>(N, 32u);
     std::vector<uint32_t> loc_idx(max_loc, 0xBEEFCAFEu);
     CheetahErrorReport loc_rep{};
-    loc_rep.struct_size = sizeof(CheetahErrorReport);
     loc_rep.max_locations = max_loc;
     loc_rep.error_indices = max_loc > 0u ? loc_idx.data() : nullptr;
 
+    const uint8_t* erased_arg = (s_total == 0u && fdp.ConsumeBool()) ? nullptr : is_erased.data();
     const CheetahResult lrc = cheetah_plan_locate(
-        plan, S, in_orig_c.data(), in_rec_c.data(), &loc_rep, ws.ptr, cor_ws);
+        plan, S, shards_ro.data(), erased_arg, &loc_rep, ws.ptr, cor_ws);
     // locate() is strictly read-only: ZERO bytes may be mutated on ANY caller buffer!
     assert_zero_partial_writes();
 
@@ -847,17 +862,19 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         CheetahOptions sopts = cheetah_options_default();
         sopts.engine = tc.engine;
         sopts.cpu_isa = CHEETAH_ISA_SCALAR;
+        sopts.hint_shard_bytes = opts.hint_shard_bytes;
         PlanGuard spg;
-        FUZZ_CHECK(cheetah_plan_create(K, R, S, &sopts, &spg.ptr) == CHEETAH_SUCCESS);
-        const size_t s_cor_ws = cheetah_plan_correct_workspace_bytes(spg.ptr, S);
+        FUZZ_CHECK(cheetah_plan_create(K, R, &sopts, &spg.ptr) == CHEETAH_SUCCESS);
+        size_t s_cor_ws = 0u;
+        FUZZ_CHECK(cheetah_plan_scratch_bytes(spg.ptr, S, CHEETAH_OP_LOCATE, 0u, &s_cor_ws) ==
+                   CHEETAH_SUCCESS);
         AlignedBuf sws(s_cor_ws);
         std::vector<uint32_t> sloc_idx(max_loc, 0xBEEFCAFEu);
         CheetahErrorReport sloc_rep{};
-        sloc_rep.struct_size = sizeof(CheetahErrorReport);
         sloc_rep.max_locations = max_loc;
         sloc_rep.error_indices = max_loc > 0u ? sloc_idx.data() : nullptr;
         const CheetahResult slrc = cheetah_plan_locate(
-            spg.ptr, S, in_orig_c.data(), in_rec_c.data(), &sloc_rep, sws.ptr, s_cor_ws);
+            spg.ptr, S, shards_ro.data(), erased_arg, &sloc_rep, sws.ptr, s_cor_ws);
         FUZZ_CHECK(slrc == lrc);
         FUZZ_CHECK(sloc_rep.num_errors == loc_rep.num_errors);
         FUZZ_CHECK(sloc_rep.num_erasures == loc_rep.num_erasures);
@@ -870,11 +887,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         }
     }
 
-    // Exact MDS uncorrectability theorem: on surviving N - s coordinates, d'_min = R - s + 1
-    // and e_max = floor((R - s) / 2). When (R - s) is odd and 2*e + s == R + 1, we have
-    // e + e_max = R - s < d'_min, so no codeword can lie within distance <= e_max of the
-    // corrupted word (includes R == 1, s == 0, e == 1 while cleanly permitting R == 1, e >= 2
-    // cancelling XOR codewords!).
     const bool guaranteed_uncorrectable_mds =
         (s_total <= R) && (((R - s_total) & 1u) != 0u) &&
         (2u * static_cast<uint32_t>(corrupted_slots.size()) + s_total == R + 1u);
@@ -906,18 +918,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         }
     }
 
-    // 3. Test cheetah_plan_correct() (DATA_ONLY, ALL, or LOCATE_ONLY | ALL)
-    const uint32_t flag_pick = fdp.ConsumeIntegralInRange<uint32_t>(0u, 3u);
-    const uint32_t correct_flags = flag_pick;  // 0=DATA_ONLY, 1=ALL, 2=LOCATE_ONLY, 3=ALL|LOCATE_ONLY
+    // 3. Test cheetah_plan_correct() (DATA_ONLY or ALL)
+    const uint32_t correct_flags = fdp.ConsumeBool() ? CHEETAH_CORRECT_ALL : CHEETAH_CORRECT_DATA_ONLY;
     std::vector<uint32_t> cor_idx(max_loc, 0xCAFEBABEu);
     CheetahErrorReport cor_rep{};
-    cor_rep.struct_size = sizeof(CheetahErrorReport);
     cor_rep.max_locations = max_loc;
     cor_rep.error_indices = max_loc > 0u ? cor_idx.data() : nullptr;
 
     const CheetahResult crc = cheetah_plan_correct(
-        plan, S, in_orig_m.data(), in_rec_m.data(),
-        out_orig_ptrs.data(), out_rec_ptrs.data(),
+        plan, S, shards_rw.data(), erased_arg,
         correct_flags, &cor_rep, ws.ptr, cor_ws);
 
     // Consistency between locate() and correct() on the exact same input stripe!
@@ -953,12 +962,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         }
     }
 
-    if ((correct_flags & CHEETAH_CORRECT_LOCATE_ONLY) != 0u) {
-        // LOCATE_ONLY (flags 2 or 3): ZERO caller buffers mutated!
-        assert_zero_partial_writes();
-        return 0;
-    }
-
     if (guaranteed_correctable) {
         // (a) 100% EXACT BIT RECOVERY VERIFICATION!
         FUZZ_CHECK(cor_rep.num_errors == static_cast<uint32_t>(corrupted_slots.size()));
@@ -990,13 +993,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         for (uint32_t r = 0u; r < R; ++r) {
             final_r[r] = is_erased[K + r] ? out_rec_ptrs[r] : rec_ptrs[r];
         }
-        FUZZ_CHECK(cheetah_plan_verify(plan, S, final_o.data(), final_r.data(), ws.ptr, ver_ws) ==
-                   CHEETAH_SUCCESS);
+        uint8_t valid = 0u;
+        FUZZ_CHECK(cheetah_plan_verify(plan, S, final_o.data(), final_r.data(), &valid, ws.ptr, ver_ws) ==
+                   CHEETAH_SUCCESS && valid == 1u);
     }
 
-    // Strict CHEETAH_CORRECT_DATA_ONLY contract (unconditional across BOTH guaranteed_correctable
-    // and over-radius miscorrection): surviving parities MUST remain strictly read-only, and
-    // erased parity output buffers MUST remain completely untouched!
+    // Strict CHEETAH_CORRECT_DATA_ONLY contract: surviving parities MUST remain strictly read-only,
+    // and erased parity output buffers MUST remain completely untouched!
     if ((correct_flags & CHEETAH_CORRECT_ALL) == 0u) {
         for (uint32_t r = 0u; r < R; ++r) {
             if (!is_erased[K + r]) {

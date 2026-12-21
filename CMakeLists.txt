@@ -1,11 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 
-# Versioning axes (F11):
-#   - Product release tags: v1.0, v1.1, v1.1.1, ...
-#   - Shared-library SONAME / CMake VERSION: 2.2.0 (SOVERSION 2 => libcheetah.so.2, ABI-compatible across v1.x)
-#   - Additive ELF symbol-version nodes (cmake/cheetah.map): CHEETAH_1.0 (33 exports) + CHEETAH_1.1 (5 exports) = 38 exports
+# Versioning axes:
+#   - Shared-library SONAME / CMake VERSION: 3.0.0 (SOVERSION 3 => libcheetah.so.3, clean-slate CHEETAH_2.0 ABI)
+#   - ELF symbol-version node (cmake/cheetah.map): CHEETAH_2.0 (27 exports)
 project(cheetah
-    VERSION 2.2.0
+    VERSION 3.0.0
     DESCRIPTION "Cheetah-RS: High-Throughput Reed-Solomon Erasure Coding (Direct GFNI + Subfield-Collapsed Tower-LCH)"
     LANGUAGES C CXX
 )
@@ -1193,22 +1192,17 @@ endif()
 # Exact Public C ABI Symbol Allowlist (38 CHEETAH_EXPORT functions: 33 CHEETAH_1.0 + 5 CHEETAH_1.1)
 # ----------------------------------------------------------------------------
 set(_cheetah_exported_symbols
-    cheetah_init
-    cheetah_is_supported
     cheetah_detected_isa
     cheetah_options_default
     cheetah_result_string
     cheetah_engine_name
     cheetah_isa_name
     cheetah_alignment
-    cheetah_granularity
     cheetah_alloc_aligned
     cheetah_free_aligned
-    cheetah_encode_work_count
-    cheetah_decode_work_count
-    cheetah_workspace_bytes
-    cheetah_encode
-    cheetah_decode
+    cheetah_thread_pool_create
+    cheetah_thread_pool_destroy
+    cheetah_thread_pool_num_threads
     cheetah_plan_create
     cheetah_plan_destroy
     cheetah_plan_engine
@@ -1217,21 +1211,14 @@ set(_cheetah_exported_symbols
     cheetah_plan_original_count
     cheetah_plan_recovery_count
     cheetah_plan_num_threads
-    cheetah_plan_workspace_bytes
+    cheetah_plan_granularity
+    cheetah_plan_scratch_bytes
     cheetah_plan_encode
-    cheetah_plan_decode
-    cheetah_plan_decode_ex
-    cheetah_plan_verify_workspace_bytes
+    cheetah_plan_recover
     cheetah_plan_verify
-    cheetah_plan_correct_workspace_bytes
     cheetah_plan_locate
     cheetah_plan_correct
-    # CHEETAH_1.1 additive exports (5)
-    cheetah_plan_granularity
-    cheetah_plan_update_workspace_bytes
     cheetah_plan_update_parity
-    cheetah_plan_update_parity_delta
-    cheetah_plan_update_parity_batch
 )
 
 # Configure-time parity check against include/cheetah.h (BUG-28).

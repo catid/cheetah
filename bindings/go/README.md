@@ -1,24 +1,10 @@
-# Cheetah-RS Go Bindings (`bindings/go`)
+# Go Bindings for Cheetah-RS (`CHEETAH_2.0`)
 
-Self-contained, zero-dependency Go (`cgo`) bindings for Cheetah:
+Safe, zero-dependency cgo bindings (`v3.0.0`, `27`-symbol `CHEETAH_2.0` ABI) for Cheetah-RS MDS Reed-Solomon erasure coding, shard-level error correction (`Shard-EC`), and incremental `O(R * S)` parity updates.
 
-- **`github.com/catid/cheetah/bindings/go/cheetah`**:
-  - Zero-copy `runtime.Pinner` slice API (`EncodeBytes`, `DecodeBytes`, `VerifyBytes`, `LocateErrorsBytes`, `CorrectInPlaceBytes`, `UpdateParityBytes`, `UpdateParityDeltaBytes`, `UpdateParityBatchBytes`) supporting arbitrary 1-byte alignment and odd shard sizes (`S % plan.Granularity() == 0`).
-  - Preserves 64-byte aligned `*AlignedBuf` API (`Encode`, `Decode`, `DecodeAll`, `Verify`, `Locate`, `Correct`).
-  - Strictly clean under `-race` and `GOEXPERIMENT=cgocheck2`.
-- **`cmd/demo`** (and root `go run .`): Unified 5-stage demo (Solana Agave `32+32` unaligned `923/987/1228 B`, single & batch incremental `update_parity`, `16+6` `Shard-EC`, and Tower `GF(2^16)` / `GF(2^32)`).
+## Highlights
 
-## Build & Test
-
-```bash
-# 1. Build libcheetah from repository root:
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target cheetah -j
-
-# 2. Run tests, race detector, cgocheck2, and demo inside bindings/go/:
-cd bindings/go
-go vet ./...
-go test -v -race ./...
-GOEXPERIMENT=cgocheck2 go test -count=1 ./...
-go run ./cmd/demo
-```
+- **Reusable `cheetah.Scratch` (`0 allocs/op`)**: Pre-allocates C workspace and pointer/mask staging slabs once per worker goroutine.
+- **Shared `cheetah.ThreadPool`**: Share one topology-aware worker pool across many immutable, lock-free `*cheetah.Plan` instances.
+- **Unified `(shards, erased []bool)` API**: Across `Recover` / `RecoverBytes`, `Locate` / `LocateBytes`, and `Correct` / `CorrectBytes`, plus `(bool, error)` `Verify` / `VerifyBytes` and auto-sorting / duplicate-coalescing `UpdateParity` / `UpdateParityBytes`.
+- **100% `GOEXPERIMENT=cgocheck2` & `-race` clean**.

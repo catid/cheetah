@@ -181,6 +181,8 @@ CheetahCpuIsa resolve_isa_from_caps(CheetahCpuIsa requested, uint32_t caps) noex
     if (caps & kCapAvx2Gfni)   return CHEETAH_ISA_AVX2_GFNI;
     if (caps & kCapAvx512)     return CHEETAH_ISA_AVX512;
     if (caps & kCapAvx2)       return CHEETAH_ISA_AVX2;
+    if (caps & kCapArm64Sve2)  return CHEETAH_ISA_SVE2;
+    if (caps & kCapArm64Sha3)  return CHEETAH_ISA_NEON_SHA3;
     if (caps & kCapNeon)       return CHEETAH_ISA_NEON;
     if (caps & kCapSsse3)      return CHEETAH_ISA_SSSE3;
     return CHEETAH_ISA_SCALAR;
@@ -403,6 +405,8 @@ bool isa_is_available(CheetahCpuIsa isa) noexcept {
         case static_cast<IsaInt>(CHEETAH_ISA_NEON):        return (caps & kCapNeon) != 0u;
         case static_cast<IsaInt>(CHEETAH_ISA_AVX512_GFNI): return (caps & kCapAvx512Gfni) != 0u;
         case static_cast<IsaInt>(CHEETAH_ISA_AVX512):      return (caps & kCapAvx512) != 0u;
+        case static_cast<IsaInt>(CHEETAH_ISA_NEON_SHA3):   return (caps & kCapArm64Sha3) != 0u;
+        case static_cast<IsaInt>(CHEETAH_ISA_SVE2):        return (caps & kCapArm64Sve2) != 0u;
         default:                                           return false;
     }
 }
@@ -427,31 +431,19 @@ bool arm64_has_sve2() noexcept {
 
 extern "C" {
 
-CHEETAH_EXPORT int cheetah_is_supported(void) {
-    (void)cheetah_internal::cached_host_caps();
-    return 1;
-}
-
 CHEETAH_EXPORT CheetahCpuIsa cheetah_detected_isa(void) {
     return cheetah_internal::resolve_isa(CHEETAH_ISA_AUTO);
 }
 
-CHEETAH_EXPORT CheetahResult cheetah_init(void) {
-    if (cheetah_internal::g_init_state.load(std::memory_order_acquire) == 1) {
-        return CHEETAH_SUCCESS;
-    }
-    (void)cheetah_internal::cached_host_caps();
-    cheetah_internal::g_init_state.store(1, std::memory_order_release);
-    return CHEETAH_SUCCESS;
-}
-
 CHEETAH_EXPORT CheetahOptions cheetah_options_default(void) {
     CheetahOptions opts;
-    opts.struct_size = static_cast<uint32_t>(sizeof(CheetahOptions));
     opts.engine = CHEETAH_ENGINE_AUTO;
-    opts.num_threads = 1u;
-    opts.flags = 0u;
     opts.cpu_isa = CHEETAH_ISA_AUTO;
+    opts.num_threads = 1u;
+    opts.spin_hold_us = 0u;
+    opts.nt_policy = CHEETAH_NT_AUTO;
+    opts.hint_shard_bytes = 0u;
+    opts.pool = nullptr;
     return opts;
 }
 
@@ -469,10 +461,8 @@ CHEETAH_EXPORT const char* cheetah_result_string(CheetahResult result) {
         case static_cast<ResInt>(CHEETAH_WORKSPACE_TOO_SMALL):  return "CHEETAH_WORKSPACE_TOO_SMALL";
         case static_cast<ResInt>(CHEETAH_UNSUPPORTED):          return "CHEETAH_UNSUPPORTED";
         case static_cast<ResInt>(CHEETAH_PLATFORM_UNSUPPORTED): return "CHEETAH_PLATFORM_UNSUPPORTED";
-        case static_cast<ResInt>(CHEETAH_NOT_INITIALIZED):      return "CHEETAH_NOT_INITIALIZED";
         case static_cast<ResInt>(CHEETAH_OUT_OF_MEMORY):        return "CHEETAH_OUT_OF_MEMORY";
         case static_cast<ResInt>(CHEETAH_INTERNAL_ERROR):       return "CHEETAH_INTERNAL_ERROR";
-        case static_cast<ResInt>(CHEETAH_DATA_CORRUPTED):       return "CHEETAH_DATA_CORRUPTED";
         case static_cast<ResInt>(CHEETAH_UNCORRECTABLE):        return "CHEETAH_UNCORRECTABLE";
         default:                                                return "CHEETAH_UNKNOWN_RESULT";
     }
@@ -486,7 +476,8 @@ CHEETAH_EXPORT const char* cheetah_engine_name(CheetahEngine engine) {
         case static_cast<EngInt>(CHEETAH_ENGINE_AUTO):      return "AUTO";
         case static_cast<EngInt>(CHEETAH_ENGINE_DIRECT):    return "DIRECT";
         case static_cast<EngInt>(CHEETAH_ENGINE_GF256_LCH): return "GF256_LCH";
-        case static_cast<EngInt>(CHEETAH_ENGINE_TOWER_LCH): return "TOWER_LCH_GF65536";
+        case static_cast<EngInt>(CHEETAH_ENGINE_PHILCH16):  return "PHILCH16";
+        case static_cast<EngInt>(CHEETAH_ENGINE_PHILCH32):  return "PHILCH32";
         default:                                            return "UNKNOWN_ENGINE";
     }
 }
@@ -496,24 +487,22 @@ CHEETAH_EXPORT const char* cheetah_isa_name(CheetahCpuIsa isa) {
     IsaInt raw = 0;
     std::memcpy(&raw, &isa, sizeof(raw));
     switch (raw) {
-        case static_cast<IsaInt>(CHEETAH_ISA_AUTO):      return "AUTO";
-        case static_cast<IsaInt>(CHEETAH_ISA_SCALAR):    return "SCALAR";
-        case static_cast<IsaInt>(CHEETAH_ISA_SSSE3):     return "SSSE3";
-        case static_cast<IsaInt>(CHEETAH_ISA_AVX2):      return "AVX2";
+        case static_cast<IsaInt>(CHEETAH_ISA_AUTO):        return "AUTO";
+        case static_cast<IsaInt>(CHEETAH_ISA_SCALAR):      return "SCALAR";
+        case static_cast<IsaInt>(CHEETAH_ISA_SSSE3):       return "SSSE3";
+        case static_cast<IsaInt>(CHEETAH_ISA_AVX2):        return "AVX2";
         case static_cast<IsaInt>(CHEETAH_ISA_AVX2_GFNI):   return "AVX2_GFNI";
         case static_cast<IsaInt>(CHEETAH_ISA_NEON):        return "NEON";
         case static_cast<IsaInt>(CHEETAH_ISA_AVX512_GFNI): return "AVX512_GFNI";
         case static_cast<IsaInt>(CHEETAH_ISA_AVX512):      return "AVX512";
+        case static_cast<IsaInt>(CHEETAH_ISA_NEON_SHA3):   return "NEON_SHA3";
+        case static_cast<IsaInt>(CHEETAH_ISA_SVE2):        return "SVE2";
         default:                                           return "UNKNOWN_ISA";
     }
 }
 
 CHEETAH_EXPORT size_t cheetah_alignment(void) {
     return CHEETAH_ALIGNMENT;
-}
-
-CHEETAH_EXPORT size_t cheetah_granularity(void) {
-    return CHEETAH_GRANULARITY;
 }
 
 CHEETAH_EXPORT void* cheetah_alloc_aligned(size_t bytes) {

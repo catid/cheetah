@@ -1,6 +1,6 @@
 # <img src="docs/logo.svg" alt="Cheetah logo" width="64" height="64" align="absmiddle">&nbsp; Cheetah — High-Speed Reed–Solomon Erasure Coding & Self-Healing
 
-**Cheetah is a zero-allocation C99/C++20 Reed–Solomon erasure-coding and error-correction library (with Rust, Go, and Python bindings) that reconstructs the original data bit-for-bit from any `K` surviving shards of a `(K + R)`-shard stripe.** It scales from classic `10+6` storage stripes (`535.3 GB/s` across 8 cores, `1.34×–2.93×` faster than 512-bit Intel ISA-L across 1-core warm encode and 6-loss decode) up to `16,777,216`-shard data-availability blocks, unpadded shard lengths (`1`-, `2`-, or `4`-byte field granularity), `0 B`-workspace delta parity updates, and built-in silent-corruption repair.
+**Cheetah is a zero-allocation C99/C++20 Reed–Solomon erasure-coding and error-correction library (with Rust, Go, and Python bindings) that reconstructs the original data bit-for-bit from any `K` surviving shards of a `(K + R)`-shard stripe.** It scales from classic `10+6` storage stripes (`535.3 GB/s` across 8 cores on `DIRECT`, `1.34×–2.93×` faster than 512-bit Intel ISA-L across 1-core warm encode and 6-loss decode, with `AUTO` evaluating its canonical `10×6` LCH matrix through the same 1-pass GFNI kernel) up to `16,777,216`-shard data-availability blocks, unpadded shard lengths (`1`-, `2`-, or `4`-byte field granularity), `0 B`-workspace delta parity updates, and built-in silent-corruption repair.
 
 ![Cheetah Reed-Solomon animation: 5+3 stripe suffers an erased shard D2 and silent bit-rot on D5, then single-pass verify and parity P1-P3 rebuild and heal both](docs/charts/cheetah_rs_demo.gif)
 
@@ -8,7 +8,7 @@
 
 **Dual-regime Reed–Solomon architecture.** Low-redundancy stripes (`K + R <= 256`, plus direct stripes up to `65,536` shards) run through single-pass L1/L2 cache-striped `SIMD` Cauchy matrix kernels or pruned byte-field LCH transforms. Massive blocks up to `16,777,216` (`2^24`) shards switch automatically to an **additive Tower FFT** (Lin–Chung–Han over a Cantor basis), cutting scaling from quadratic `O(K * R)` to `O(N log N)` and collapsing the upper `8` to `16` stages into byte and 16-bit finite-field arithmetic over `GF(2^8)` (`0x11D`).
 
-**Delta parity updates & unpadded shard lengths.** Modifying `1`–`4` shards (`R <= 64`) updates parity from `old XOR new` deltas with **`0 B` workspace**, while specialized Cantor `GF(2^16)` schedules handle `32` or `61` replacements on stripes with `8,192` data shards (`8,192+1,024` at `64 KiB` and `8,192+64` at `1,408 B`) in caller workspace. Byte-field stripes (`K + R <= 256`) accept any positive byte length down to `1 B` (such as `923 B` and `987 B` packets), while larger `GF(2^16)` and `GF(2^32)` stripes require only `2`- or `4`-byte length alignment (such as `1,228 B`), avoiding 64-byte wire padding.
+**Delta parity updates & unpadded shard lengths.** Modifying `1`–`4` shards (`R <= 64`) updates parity from `old XOR new` deltas with **`0 B` workspace** (with unsorted or duplicate shard indices auto-sorted and wave-coalesced), while multi-threaded Cantor `GF(2^16)` coset and rational schedules accelerate wide-stripe batch updates (`1 <= U <= 64` per 64-coset and `1 <= U <= 32` rational chunks) in caller workspace. Byte-field stripes (`K + R <= 256`) accept any positive byte length down to `1 B` (such as `923 B` and `987 B` packets), while larger `GF(2^16)` and `GF(2^32)` stripes require only `2`- or `4`-byte length alignment (such as `1,228 B`), avoiding 64-byte wire padding.
 
 **Built-in silent-corruption repair.** Over the same MDS parity (`0` extra wire bytes), `verify` scrubs stripes, `locate` finds corrupted indices read-only, and atomic `correct` heals `e` unknown corrupted shards plus `s` erasures within bounded-distance radius (`2e + s <= R`), leaving caller shard and recovery buffers untouched whenever correction reports failure. See **[math.md](math.md)**, **[math_details.md](math_details.md)** ([`docs/math/`](docs/math/01-reed-solomon-and-towers.md)), **[code_details.md](code_details.md)**, and **[proofs/](proofs/tower_lch_shard_ec/README.md)** (`35` Lean 4 theorems).
 
@@ -60,51 +60,52 @@ Encode an odd-byte `16+6` stripe (`923 B`), update parity in place (`0 B` worksp
 #include <string.h>
 
 int main(void) {
-  enum { K = 16, R = 6, S = 923, STRIDE = 960 }; /* 923 B shards in 960 B, 64-byte-aligned slots */
-  uint8_t *slab = (uint8_t *)cheetah_alloc_aligned((size_t)(K + R + 2) * STRIDE);
+  enum { K = 16, R = 6, N = K + R, S = 923 }; /* unpadded 923 B shards (1-byte shard alignment) */
+  uint8_t *slab = (uint8_t *)cheetah_alloc_aligned((size_t)(N + 2) * S);
   const void *c_orig[K], *c_rec[R];
-  void *m_orig[K], *m_rec[R], *r_orig[K], *r_rec[R], *ws = NULL, *cor_ws = NULL;
+  void *shards[N], *m_rec[R], *ws = NULL;
+  uint8_t erased[N], valid = 0u;
   CheetahPlan *plan = NULL;
   uint32_t bad[R];
-  CheetahErrorReport rep = { (uint32_t)sizeof(rep), R, bad, 0u, 0u, 0u };
-  size_t ws_b = 0u, ver_b = 0u, cor_b = 0u, b;
+  CheetahErrorReport rep = { bad, R, 0u, 0u, 0u };
+  size_t ws_b = 0u, b;
   int rc = 1, i;
 
-  memset(r_orig, 0, sizeof(r_orig)); memset(r_rec, 0, sizeof(r_rec));
-  if (!slab || cheetah_init() != CHEETAH_SUCCESS ||
-      cheetah_plan_create(K, R, S, NULL, &plan) != CHEETAH_SUCCESS) goto done;
-  ws_b = cheetah_plan_workspace_bytes(plan, S);
-  if ((ver_b = cheetah_plan_verify_workspace_bytes(plan, S)) > ws_b) ws_b = ver_b;
-  cor_b = cheetah_plan_correct_workspace_bytes(plan, S);
-  if ((ws_b && !(ws = cheetah_alloc_aligned(ws_b))) ||
-      (cor_b && !(cor_ws = cheetah_alloc_aligned(cor_b)))) goto done;
+  memset(erased, 0, sizeof(erased));
+  if (!slab || cheetah_plan_create(K, R, NULL, &plan) != CHEETAH_SUCCESS ||
+      cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_ALL, 1u, &ws_b) != CHEETAH_SUCCESS ||
+      (ws_b && !(ws = cheetah_alloc_aligned(ws_b)))) goto done;
   for (i = 0; i < K; ++i) {
-    uint8_t *p = slab + (size_t)i * STRIDE;
+    uint8_t *p = slab + (size_t)i * S;
     for (b = 0u; b < S; ++b) p[b] = (uint8_t)(i * 37u + b);
-    c_orig[i] = m_orig[i] = p;
+    c_orig[i] = shards[i] = p;
   }
-  for (i = 0; i < R; ++i) c_rec[i] = m_rec[i] = slab + (size_t)(K + i) * STRIDE;
+  for (i = 0; i < R; ++i) c_rec[i] = m_rec[i] = shards[K + i] = slab + (size_t)(K + i) * S;
 
   if (cheetah_plan_encode(plan, S, c_orig, m_rec, ws, ws_b) != CHEETAH_SUCCESS) goto done;
-  memcpy(slab + (size_t)(K + R) * STRIDE, c_orig[3], S);
-  ((uint8_t *)m_orig[3])[0] ^= 0x5Au; /* 0 B-workspace delta parity update */
-  if (cheetah_plan_update_parity(plan, S, 3u, slab + (size_t)(K + R) * STRIDE,
-                                 c_orig[3], m_rec, NULL, 0u) != CHEETAH_SUCCESS ||
-      cheetah_plan_verify(plan, S, c_orig, c_rec, ws, ws_b) != CHEETAH_SUCCESS) goto done;
+  memcpy(slab + (size_t)N * S, c_orig[3], S);
+  ((uint8_t *)shards[3])[0] ^= 0x5Au; /* 0 B-workspace incremental parity update */
+  {
+    CheetahParityUpdate upd = { slab + (size_t)N * S, c_orig[3], 3u };
+    if (cheetah_plan_update_parity(plan, S, &upd, 1u, m_rec, NULL, 0u) != CHEETAH_SUCCESS ||
+        cheetah_plan_verify(plan, S, c_orig, c_rec, &valid, ws, ws_b) != CHEETAH_SUCCESS ||
+        !valid) goto done;
+  }
 
-  m_orig[1] = NULL; r_orig[1] = slab + (size_t)(K + R + 1) * STRIDE; /* s = 1 */
-  ((uint8_t *)m_orig[5])[42] ^= 0xA5u;                               /* e = 1 */
-  if (cheetah_plan_correct(plan, S, m_orig, m_rec, r_orig, r_rec,
-                           CHEETAH_CORRECT_ALL, &rep, cor_ws, cor_b) == CHEETAH_SUCCESS &&
-      rep.num_errors == 1u && bad[0] == 5u && memcmp(r_orig[1], c_orig[1], S) == 0 &&
-      cheetah_plan_verify(plan, S, c_orig, c_rec, ws, ws_b) == CHEETAH_SUCCESS) {
-    printf("Healed %d+%d x %d B stripe (corrupted shard %u) via %s\n",
-           K, R, S, bad[0], cheetah_isa_name(cheetah_plan_isa(plan)));
-    rc = 0;
+  erased[1] = 1u; shards[1] = slab + (size_t)(N + 1) * S; /* s = 1 erased destination */
+  ((uint8_t *)shards[5])[42] ^= 0xA5u;                    /* e = 1 silent corruption  */
+  if (cheetah_plan_correct(plan, S, shards, erased, CHEETAH_CORRECT_ALL, &rep, ws, ws_b) == CHEETAH_SUCCESS &&
+      rep.num_errors == 1u && bad[0] == 5u && memcmp(shards[1], c_orig[1], S) == 0) {
+    c_orig[1] = shards[1]; /* verify healed stripe including reconstructed slot 1 */
+    if (cheetah_plan_verify(plan, S, c_orig, c_rec, &valid, ws, ws_b) == CHEETAH_SUCCESS && valid) {
+      printf("Healed %d+%d x %d B stripe (corrupted shard %u) via %s\n",
+             K, R, S, bad[0], cheetah_isa_name(cheetah_plan_isa(plan)));
+      rc = 0;
+    }
   }
 done:
   cheetah_plan_destroy(plan);
-  cheetah_free_aligned(cor_ws); cheetah_free_aligned(ws); cheetah_free_aligned(slab);
+  cheetah_free_aligned(ws); cheetah_free_aligned(slab);
   return rc;
 }
 ```

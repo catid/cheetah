@@ -42,6 +42,8 @@ struct UpdateWorkspaceView {
     uint32_t*  coeff_panel = nullptr;
     uint8_t*   delta_tile_slab = nullptr;
     uint8_t*   coset_scratch = nullptr;
+    uint8_t*   sorted_updates_a = nullptr;
+    uint8_t*   sorted_updates_b = nullptr;
 };
 
 // Single-source-of-truth sizing (`ws_base == nullptr`) and carving (`ws_base != nullptr`).
@@ -114,6 +116,14 @@ inline bool build_update_workspace_layout(uint32_t K,
     }
     out.delta_tile_slab = lay.alloc_bytes(total_slab);
     out.coset_scratch = lay.alloc_bytes(kUpdateCosetScratchBytes);
+    if (num_updates > 64u) {
+        size_t upd_sort_bytes = 0u;
+        if (!checked_mul_sz(static_cast<size_t>(num_updates), size_t{24u}, upd_sort_bytes)) {
+            return false;
+        }
+        out.sorted_updates_a = lay.alloc_bytes(upd_sort_bytes);
+        out.sorted_updates_b = lay.alloc_bytes(upd_sort_bytes);
+    }
 
     if (lay.overflow) {
         return false;

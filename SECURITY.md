@@ -33,19 +33,18 @@ Please include:
   throughput). On
   `cheetah_plan_correct`, Cheetah actively validates writable buffer disjointness
   and preflights Mode-2 replay before crossing the commit boundary so error paths
-  never partially overwrite caller shard or `recovered_*` destination buffers
+  never partially overwrite caller shard buffers
   (under the disjointness contract; `workspace` is scratch and `out_report` is
   left untouched on preflight errors while recording failure diagnostics on
-  `CHEETAH_NEED_MORE_DATA` / `CHEETAH_UNCORRECTABLE`). The Python package
-  additionally enforces alignment staging and `O(M log M)` write-overlap
-  validation automatically, and the Rust and Go bindings encapsulate checked
-  slice boundaries.
+  `CHEETAH_NEED_MORE_DATA` / `CHEETAH_UNCORRECTABLE`). The Python, Rust, and Go
+  bindings pin PEP 3118 / Rust slice / `runtime.Pinner` buffers directly and
+  delegate write-overlap validation to C `cheetah_plan_*`.
 - **Fixed-width C public types:** Public enums use explicit 32-bit
   `int32_t`/`uint32_t` representations across C99 (fixed-width typedefs) and
   C11/C++20 (paired with compile-time `CHEETAH_STATIC_ASSERT` layout checks,
   `-fshort-enums` safe), preventing cross-compiler struct-size mismatches.
-- **Zero-`SIGILL` 7-ISA isolation & build hardening:** Non-baseline SIMD
-  instructions (`SSSE3`, `AVX2`, `AVX-512`, `AVX2+GFNI`, `AVX-512+GFNI`, `NEON`)
+- **Zero-`SIGILL` 9-ISA isolation & build hardening:** Non-baseline SIMD
+  instructions (`SSSE3`, `AVX2`, `AVX-512`, `AVX2+GFNI`, `AVX-512+GFNI`, `NEON`, `NEON_SHA3`, `SVE2`)
   are strictly isolated inside pure-POD leaf translation units gated behind
   runtime CPUID/XCR0/HWCAP checks (uniformly requiring `AVX512F+DQ+BW+VL` and
   OS ZMM state saving for both AVX-512 backends). CMake builds pin baseline TUs
@@ -57,6 +56,6 @@ Please include:
   under `fuzz/` (`CHEETAH_BUILD_FUZZERS=ON`, `fuzz_smoke` target, covering the C
   API, codecs, and Shard-EC; default `CHEETAH_FUZZER_SANITIZERS=address,undefined`
   with Linux LSan `detect_leaks=1` or a separate `thread` build) and Go native
-  fuzz targets (`examples/go/cheetah/cheetah_test.go`) are provided to exercise
+  fuzz targets (`bindings/go/cheetah/cheetah_test.go`) are provided to exercise
   malformed inputs, boundary shapes, alignment/overlap rejection, and sanitizer
   invariants on demand.

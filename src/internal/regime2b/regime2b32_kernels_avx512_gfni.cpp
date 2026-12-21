@@ -6774,6 +6774,8 @@ static CHEETAH_NOINLINE void avx512_sub16_eval_strip256(
         const __m512i v1 = _mm512_loadu_si512(sp + 64u);
         const __m512i v2 = _mm512_loadu_si512(sp + 128u);
         const __m512i v3 = _mm512_loadu_si512(sp + 192u);
+        _mm_prefetch(reinterpret_cast<const char*>(sp + 512u), _MM_HINT_T1);
+        _mm_prefetch(reinterpret_cast<const char*>(sp + 640u), _MM_HINT_T1);
         const __m512i e00 = _mm512_shuffle_i64x2(v0, v1, 0x44);
         const __m512i e10 = _mm512_shuffle_i64x2(v0, v1, 0xEE);
         const __m512i e01 = _mm512_shuffle_i64x2(v2, v3, 0x44);

@@ -58,7 +58,7 @@ CheetahResult check_nonmono_stack(uint32_t rc,
         }
         for (uint32_t u = 0u; u < nu; ++u) {
             const CheetahParityUpdate& d = up[u];
-            if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE)) {
+            if ((d.old_data != nullptr)) {
                 const uintptr_t x0 = reinterpret_cast<uintptr_t>(d.old_data);
                 const uintptr_t x1 = reinterpret_cast<uintptr_t>(d.new_data);
                 if ((bbox_overlaps(c_min, c_max + bb, ByteSpan{x0, bb}) &&
@@ -68,7 +68,7 @@ CheetahResult check_nonmono_stack(uint32_t rc,
                     return CHEETAH_INVALID_ARGUMENT;
                 }
             } else {
-                const uintptr_t xd = reinterpret_cast<uintptr_t>(d.delta);
+                const uintptr_t xd = reinterpret_cast<uintptr_t>(d.new_data);
                 if (bbox_overlaps(c_min, c_max + bb, ByteSpan{xd, bb}) &&
                     sorted_overlaps_point(rec_addrs_small, cnt, bb, xd)) {
                     return CHEETAH_INVALID_ARGUMENT;
@@ -92,8 +92,8 @@ inline constexpr uint64_t sat_mul_u64(uint64_t a, uint64_t b) noexcept {
 inline uint32_t update_thread_cap(uint64_t work_bytes,
                                   PinnedThreadPool* pool,
                                   size_t num_tiles) noexcept {
-    constexpr uint64_t kMinParallelBytes = 262144ULL;
-    constexpr uint64_t kBytesPerThread = 65536ULL;
+    constexpr uint64_t kMinParallelBytes = 98304ULL;
+    constexpr uint64_t kBytesPerThread = 24576ULL;
     if (pool == nullptr || pool->num_threads() <= 1u ||
         work_bytes < kMinParallelBytes || num_tiles <= 1u) {
         return 1u;
@@ -198,25 +198,15 @@ CHEETAH_NOINLINE CheetahResult validate_and_carve_update_batch(
     }
     const ByteSpan upd_arr = make_span(updates, upd_arr_bytes);
 
+    if (num_updates > K) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
     for (uint32_t u = 0u; u < num_updates; ++u) {
         const CheetahParityUpdate& d = updates[u];
-        if (d.struct_size != sizeof(CheetahParityUpdate) || d.flags != 0u || d.reserved != 0u) {
+        if (d.original_index >= K || !d.new_data || !span_valid(d.new_data, buffer_bytes)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        if (d.original_index >= K || (u > 0u && d.original_index <= updates[u - 1u].original_index)) {
-            return CHEETAH_INVALID_ARGUMENT;
-        }
-        if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE)) {
-            if (!d.old_data || !d.new_data || d.delta != nullptr ||
-                !span_valid(d.old_data, buffer_bytes) || !span_valid(d.new_data, buffer_bytes)) {
-                return CHEETAH_INVALID_ARGUMENT;
-            }
-        } else if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_DELTA)) {
-            if (!d.delta || d.old_data != nullptr || d.new_data != nullptr ||
-                !span_valid(d.delta, buffer_bytes)) {
-                return CHEETAH_INVALID_ARGUMENT;
-            }
-        } else {
+        if (d.old_data != nullptr && !span_valid(d.old_data, buffer_bytes)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
     }
@@ -234,13 +224,13 @@ CHEETAH_NOINLINE CheetahResult validate_and_carve_update_batch(
             }
             for (uint32_t u = 0u; u < num_updates; ++u) {
                 const CheetahParityUpdate& d = updates[u];
-                if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE)) {
+                if ((d.old_data != nullptr)) {
                     if (spans_overlap(ws0, make_span(d.old_data, buffer_bytes)) ||
                         spans_overlap(ws0, make_span(d.new_data, buffer_bytes))) {
                         return CHEETAH_INVALID_ARGUMENT;
                     }
                 } else {
-                    if (spans_overlap(ws0, make_span(d.delta, buffer_bytes))) {
+                    if (spans_overlap(ws0, make_span(d.new_data, buffer_bytes))) {
                         return CHEETAH_INVALID_ARGUMENT;
                     }
                 }
@@ -307,13 +297,13 @@ CHEETAH_NOINLINE CheetahResult validate_and_carve_update_batch(
     auto check_inputs_against_sorted = [&](auto&& overlaps_fn) noexcept -> bool {
         for (uint32_t u = 0u; u < num_updates; ++u) {
             const CheetahParityUpdate& d = updates[u];
-            if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE)) {
+            if ((d.old_data != nullptr)) {
                 if (overlaps_fn(reinterpret_cast<uintptr_t>(d.old_data)) ||
                     overlaps_fn(reinterpret_cast<uintptr_t>(d.new_data))) {
                     return true;
                 }
             } else {
-                if (overlaps_fn(reinterpret_cast<uintptr_t>(d.delta))) {
+                if (overlaps_fn(reinterpret_cast<uintptr_t>(d.new_data))) {
                     return true;
                 }
             }
@@ -374,14 +364,14 @@ CHEETAH_NOINLINE CheetahResult validate_and_carve_update_batch(
         if (ws_rc == CHEETAH_SUCCESS) {
             for (uint32_t u = 0u; u < num_updates; ++u) {
                 const CheetahParityUpdate& d = updates[u];
-                if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE)) {
+                if ((d.old_data != nullptr)) {
                     if (spans_overlap(ws_span, make_span(d.old_data, buffer_bytes)) ||
                         spans_overlap(ws_span, make_span(d.new_data, buffer_bytes))) {
                         ws_rc = CHEETAH_INVALID_ARGUMENT;
                         break;
                     }
                 } else {
-                    if (spans_overlap(ws_span, make_span(d.delta, buffer_bytes))) {
+                    if (spans_overlap(ws_span, make_span(d.new_data, buffer_bytes))) {
                         ws_rc = CHEETAH_INVALID_ARGUMENT;
                         break;
                     }
@@ -476,19 +466,31 @@ CHEETAH_NOINLINE void execute_raid5_updates(const shard_ec::ShardECKernelTable& 
         for (size_t off = off_lo; off < off_hi; off += kUpdateTileBytes) {
             const size_t take = std::min<size_t>(kUpdateTileBytes, off_hi - off);
             uint8_t* dst = rec0 + off;
+            const uint8_t* pending = nullptr;
             for (uint32_t u = 0u; u < num_updates; ++u) {
                 const CheetahParityUpdate& d = updates[u];
-                if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE)) {
+                if ((d.old_data != nullptr)) {
                     if (d.old_data == d.new_data) continue;
-                    detail_pu_leaf::pu_kt_mem_xor_acc2(
-                        kt, dst,
-                        static_cast<const uint8_t*>(d.old_data) + off,
-                        static_cast<const uint8_t*>(d.new_data) + off,
-                        take);
+                    const uint8_t* p0 = static_cast<const uint8_t*>(d.old_data) + off;
+                    const uint8_t* p1 = static_cast<const uint8_t*>(d.new_data) + off;
+                    if (pending == nullptr) {
+                        detail_pu_leaf::pu_kt_mem_xor_acc2(kt, dst, p0, p1, take);
+                    } else {
+                        detail_pu_leaf::pu_kt_mem_xor_acc2(kt, dst, pending, p0, take);
+                        pending = p1;
+                    }
                 } else {
-                    detail_pu_leaf::pu_kt_mem_xor(
-                        kt, dst, static_cast<const uint8_t*>(d.delta) + off, take);
+                    const uint8_t* pd = static_cast<const uint8_t*>(d.new_data) + off;
+                    if (pending == nullptr) {
+                        pending = pd;
+                    } else {
+                        detail_pu_leaf::pu_kt_mem_xor_acc2(kt, dst, pending, pd, take);
+                        pending = nullptr;
+                    }
                 }
+            }
+            if (pending != nullptr) {
+                detail_pu_leaf::pu_kt_mem_xor(kt, dst, pending, take);
             }
         }
     };
@@ -596,8 +598,8 @@ CHEETAH_NOINLINE bool try_execute_bulk_panel_2to4src_gf8(const PuPanelExecCtx* c
     const uint8_t* b[4] = {};
     for (uint32_t u = 0u; u < c->u_cnt; ++u) {
         const CheetahParityUpdate& d = c->base_updates[c->src_map[u]];
-        const bool rep = (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE));
-        a[u] = static_cast<const uint8_t*>(rep ? d.old_data : d.delta);
+        const bool rep = ((d.old_data != nullptr));
+        a[u] = static_cast<const uint8_t*>(rep ? d.old_data : d.new_data);
         b[u] = rep ? static_cast<const uint8_t*>(d.new_data) : nullptr;
     }
 
@@ -607,44 +609,46 @@ CHEETAH_NOINLINE bool try_execute_bulk_panel_2to4src_gf8(const PuPanelExecCtx* c
             : size_t{32768u};
     for (size_t pos = off_begin; pos < off_end;) {
         const size_t span = std::min<size_t>(max_coalesce, off_end - pos);
+        const uint8_t* a_off[4] = {
+            a[0] + pos,
+            a[1] + pos,
+            (c->u_cnt >= 3u) ? (a[2] + pos) : nullptr,
+            (c->u_cnt >= 4u) ? (a[3] + pos) : nullptr,
+        };
+        const uint8_t* b_off[4] = {
+            b[0] ? (b[0] + pos) : nullptr,
+            b[1] ? (b[1] + pos) : nullptr,
+            (c->u_cnt >= 3u && b[2]) ? (b[2] + pos) : nullptr,
+            (c->u_cnt >= 4u && b[3]) ? (b[3] + pos) : nullptr,
+        };
         for (uint32_t rl = 0u; rl < c->r_cnt; rl += 8u) {
             const uint32_t r_take = std::min<uint32_t>(8u, c->r_cnt - rl);
             const uint32_t r = c->r_lo + rl;
             uint8_t* dsts8[8] = {};
-            uint8_t coeffs0[8] = {};
-            uint8_t coeffs1[8] = {};
-            for (uint32_t k = 0u; k < r_take; ++k) {
-                dsts8[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + pos;
-                const uint32_t* c_row = c->coeff_panel + static_cast<size_t>(rl + k) * c->u_cnt;
-                coeffs0[k] = static_cast<uint8_t>(c_row[0]);
-                coeffs1[k] = static_cast<uint8_t>(c_row[1]);
-            }
             const bool r0_ones = (c->row0_is_ones && c->r_lo == 0u && rl == 0u);
-            detail_pu_leaf::pu_gf8_mac_rmw_2src_8out(
-                dsts8, r_take,
-                a[0] + pos, b[0] ? (b[0] + pos) : nullptr,
-                a[1] + pos, b[1] ? (b[1] + pos) : nullptr,
-                coeffs0, coeffs1, r0_ones, span);
-            if (c->u_cnt == 4u) {
+            if (c->u_cnt == 2u) {
+                uint8_t coeffs0[8] = {};
+                uint8_t coeffs1[8] = {};
                 for (uint32_t k = 0u; k < r_take; ++k) {
-                    const uint32_t* c_row = c->coeff_panel + static_cast<size_t>(rl + k) * c->u_cnt;
-                    coeffs0[k] = static_cast<uint8_t>(c_row[2]);
-                    coeffs1[k] = static_cast<uint8_t>(c_row[3]);
+                    dsts8[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + pos;
+                    const uint32_t* c_row = c->coeff_panel + static_cast<size_t>(rl + k) * 2u;
+                    coeffs0[k] = static_cast<uint8_t>(c_row[0]);
+                    coeffs1[k] = static_cast<uint8_t>(c_row[1]);
                 }
                 detail_pu_leaf::pu_gf8_mac_rmw_2src_8out(
-                    dsts8, r_take,
-                    a[2] + pos, b[2] ? (b[2] + pos) : nullptr,
-                    a[3] + pos, b[3] ? (b[3] + pos) : nullptr,
+                    dsts8, r_take, a_off[0], b_off[0], a_off[1], b_off[1],
                     coeffs0, coeffs1, r0_ones, span);
-            } else if (c->u_cnt == 3u) {
+            } else {
+                uint8_t coeffs_rm[8 * 4] = {};
                 for (uint32_t k = 0u; k < r_take; ++k) {
+                    dsts8[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + pos;
                     const uint32_t* c_row = c->coeff_panel + static_cast<size_t>(rl + k) * c->u_cnt;
-                    coeffs0[k] = static_cast<uint8_t>(c_row[2]);
+                    for (uint32_t s = 0u; s < c->u_cnt; ++s) {
+                        coeffs_rm[k * 4u + s] = static_cast<uint8_t>(c_row[s]);
+                    }
                 }
-                detail_pu_leaf::pu_gf8_mac_rmw_1src_8out(
-                    c->isa_tier, *c->kt, dsts8, r_take,
-                    a[2] + pos, b[2] ? (b[2] + pos) : nullptr,
-                    coeffs0, r0_ones, span);
+                detail_pu_leaf::pu_gf8_mac_rmw_4src_8out(
+                    dsts8, r_take, a_off, b_off, c->u_cnt, coeffs_rm, 4u, r0_ones, span);
             }
         }
         pos += span;
@@ -677,12 +681,12 @@ CHEETAH_NOINLINE bool try_execute_bulk_panel_1src_gf8(const PuPanelExecCtx* c,
     const bool mt_large_multirow =
         (worker_bytes < c->bulk_bytes) && (c->r_cnt > 4u) && (c->bulk_bytes >= size_t{262144u});
     const CheetahParityUpdate& d0 = c->base_updates[c->src_map[0]];
-    const bool is_rep = (d0.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE));
+    const bool is_rep = ((d0.old_data != nullptr));
     if (mt_large_multirow && !is_rep) {
         return false;
     }
 
-    const uint8_t* base_a = static_cast<const uint8_t*>(is_rep ? d0.old_data : d0.delta);
+    const uint8_t* base_a = static_cast<const uint8_t*>(is_rep ? d0.old_data : d0.new_data);
     const uint8_t* base_b = is_rep ? static_cast<const uint8_t*>(d0.new_data) : nullptr;
     if (!is_rep && c->r_cnt > 4u &&
         (static_cast<size_t>(c->r_cnt) + 1u) * worker_bytes > size_t{786432u}) {
@@ -786,7 +790,7 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles_t(const PuPanelExecCtx* c,
         uint32_t n_replace = 0u;
         for (uint32_t u = 0u; u < c->u_cnt; ++u) {
             const CheetahParityUpdate& d = c->base_updates[c->src_map[u]];
-            if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE)) {
+            if ((d.old_data != nullptr)) {
                 ++n_replace;
             }
         }
@@ -813,7 +817,7 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles_t(const PuPanelExecCtx* c,
             for (uint32_t u = ub; u < u_lim; ++u) {
                 const CheetahParityUpdate& d = c->base_updates[c->src_map[u]];
                 const uint8_t* dp = nullptr;
-                if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE)) {
+                if ((d.old_data != nullptr)) {
                     uint8_t* buf = nullptr;
                     if constexpr (HasThreadSlab) {
                         buf = thread_delta_slab + static_cast<size_t>(rep_slot) * kUpdateTileBytes;
@@ -828,7 +832,7 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles_t(const PuPanelExecCtx* c,
                         sub_len);
                     dp = buf;
                 } else {
-                    dp = static_cast<const uint8_t*>(d.delta) + off;
+                    dp = static_cast<const uint8_t*>(d.new_data) + off;
                 }
                 if (c->u_cnt == 1u) {
                     bool head_nz = false;
@@ -955,7 +959,7 @@ CHEETAH_NOINLINE void execute_terminal_tail_panel(const PuPanelExecCtx* c,
 
     for (uint32_t u = 0u; u < c->u_cnt; ++u) {
         const CheetahParityUpdate& d = c->base_updates[c->src_map[u]];
-        if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE)) {
+        if ((d.old_data != nullptr)) {
             const uint8_t* o_tail = static_cast<const uint8_t*>(d.old_data) + L.bulk_bytes;
             const uint8_t* n_tail = static_cast<const uint8_t*>(d.new_data) + L.bulk_bytes;
             stage_tail_in(staged_delta, o_tail, L);
@@ -964,7 +968,7 @@ CHEETAH_NOINLINE void execute_terminal_tail_panel(const PuPanelExecCtx* c,
                 staged_delta[b] ^= out_pkts[0][b];
             }
         } else {
-            const uint8_t* d_tail = static_cast<const uint8_t*>(d.delta) + L.bulk_bytes;
+            const uint8_t* d_tail = static_cast<const uint8_t*>(d.new_data) + L.bulk_bytes;
             stage_tail_in(staged_delta, d_tail, L);
         }
 
@@ -1015,6 +1019,7 @@ struct PuTierRunArgs {
     uint32_t R;
     uint32_t num_updates;
     uint32_t eff_nt;
+    uint32_t cantor_nt;
     uint32_t isa_tier;
 };
 
@@ -1024,7 +1029,7 @@ CHEETAH_NOINLINE void execute_small_tier_updates(const PuTierRunArgs* a) noexcep
     uint32_t u_cnt = 0u;
     for (uint32_t u = 0u; u < a->num_updates; ++u) {
         const CheetahParityUpdate& d = a->updates[u];
-        if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE) && d.old_data == d.new_data) {
+        if ((d.old_data != nullptr) && d.old_data == d.new_data) {
             continue;
         }
         active_src_u[u_cnt] = u;
@@ -1033,52 +1038,57 @@ CHEETAH_NOINLINE void execute_small_tier_updates(const PuTierRunArgs* a) noexcep
     }
     if (u_cnt == 0u) return;
 
-    // 16-row L1D-resident panel buffer (16 * 4 * 4 = 256 B on stack; 1 pass when R <= 16!).
+    // Evaluate all R <= 64 rows once upfront (64 * 4 * 4 = 1,024 B on caller stack, 0 worker stack,
+    // 1 single thread-pool barrier even when 16 < R <= 64!).
+    uint32_t all_coeffs[kUpdateZeroWsMaxR * kUpdateZeroWsMaxU]{};
+    eval_small_panel_rows(*a->desc, active_idx, u_cnt, 0u, a->R,
+                          a->col_cache, a->col_cache_bytes, all_coeffs);
+
+    bool row0_all_ones = true;
+    for (uint32_t u = 0u; u < u_cnt; ++u) {
+        if (all_coeffs[u] != 1u) {
+            row0_all_ones = false;
+            break;
+        }
+    }
+
     constexpr uint32_t kSmallPanelRows = 16u;
-    uint32_t panel_coeffs[kSmallPanelRows * kUpdateZeroWsMaxU]{};
-
-    for (uint32_t r_lo = 0u; r_lo < a->R; r_lo += kSmallPanelRows) {
-        const uint32_t r_cnt = std::min<uint32_t>(kSmallPanelRows, a->R - r_lo);
-        eval_small_panel_rows(*a->desc, active_idx, u_cnt, r_lo, r_cnt,
-                              a->col_cache, a->col_cache_bytes, panel_coeffs);
-
-        bool row0_ones = (r_lo == 0u);
-        if (row0_ones) {
-            for (uint32_t u = 0u; u < u_cnt; ++u) {
-                if (panel_coeffs[u] != 1u) {
-                    row0_ones = false;
-                    break;
-                }
+    auto run_small_tiles = [&](size_t t_lo, size_t t_hi) noexcept {
+        if (t_lo >= t_hi) return;
+        for (uint32_t r_lo = 0u; r_lo < a->R; r_lo += kSmallPanelRows) {
+            const uint32_t r_cnt = std::min<uint32_t>(kSmallPanelRows, a->R - r_lo);
+            const uint32_t* sub_coeffs = all_coeffs + static_cast<size_t>(r_lo) * u_cnt;
+            const PuPanelExecCtx pctx{
+                a->desc, a->kt, a->updates, active_src_u, sub_coeffs, a->recovery_data,
+                a->L->bulk_bytes, u_cnt, r_lo, r_cnt, a->isa_tier,
+                (r_lo == 0u) && row0_all_ones
+            };
+            if (!(u_cnt == 1u && try_execute_bulk_panel_1src_gf8(&pctx, t_lo, t_hi)) &&
+                !(u_cnt >= 2u && try_execute_bulk_panel_2to4src_gf8(&pctx, t_lo, t_hi))) {
+                execute_bulk_panel_tiles_t<false>(&pctx, t_lo, t_hi, nullptr);
             }
         }
+    };
 
-        const PuPanelExecCtx pctx{
-            a->desc, a->kt, a->updates, active_src_u, panel_coeffs, a->recovery_data,
-            a->L->bulk_bytes, u_cnt, r_lo, r_cnt, a->isa_tier, row0_ones
+    if (a->L->bulk_bytes > 0u) {
+        if (a->eff_nt > 1u && a->pool != nullptr && a->num_bulk_tiles > 1u) {
+            a->pool->dispatch_subset(
+                a->eff_nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
+                    const size_t t_lo = mul_div_size_safe(a->num_bulk_tiles, tid, nthr);
+                    const size_t t_hi = mul_div_size_safe(a->num_bulk_tiles, tid + 1u, nthr);
+                    run_small_tiles(t_lo, t_hi);
+                });
+        } else {
+            run_small_tiles(0u, a->num_bulk_tiles);
+        }
+    }
+
+    if (a->L->tail_bytes > 0u) {
+        const PuPanelExecCtx pctx_tail{
+            a->desc, a->kt, a->updates, active_src_u, all_coeffs, a->recovery_data,
+            a->L->bulk_bytes, u_cnt, 0u, a->R, a->isa_tier, row0_all_ones
         };
-
-        if (a->L->bulk_bytes > 0u) {
-            if (a->eff_nt > 1u && a->pool != nullptr && a->num_bulk_tiles > 1u) {
-                a->pool->dispatch_subset(
-                    a->eff_nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
-                        const size_t t_lo = mul_div_size_safe(a->num_bulk_tiles, tid, nthr);
-                        const size_t t_hi = mul_div_size_safe(a->num_bulk_tiles, tid + 1u, nthr);
-                        if (!(u_cnt == 1u && try_execute_bulk_panel_1src_gf8(&pctx, t_lo, t_hi)) &&
-                            !(u_cnt >= 2u && try_execute_bulk_panel_2to4src_gf8(&pctx, t_lo, t_hi))) {
-                            execute_bulk_panel_tiles_t<false>(&pctx, t_lo, t_hi, nullptr);
-                        }
-                    });
-            } else {
-                if (!(u_cnt == 1u && try_execute_bulk_panel_1src_gf8(&pctx, 0u, a->num_bulk_tiles)) &&
-                    !(u_cnt >= 2u && try_execute_bulk_panel_2to4src_gf8(&pctx, 0u, a->num_bulk_tiles))) {
-                    execute_bulk_panel_tiles_t<false>(&pctx, 0u, a->num_bulk_tiles, nullptr);
-                }
-            }
-        }
-
-        if (a->L->tail_bytes > 0u) {
-            execute_terminal_tail_panel(&pctx, *a->L);
-        }
+        execute_terminal_tail_panel(&pctx_tail, *a->L);
     }
 }
 
@@ -1103,22 +1113,25 @@ CHEETAH_NOINLINE void fill_wide_stepper_panel(detail_gen::PuPanelStepperState* s
     st->fill_panel(model, r_lo, r_cnt, col_cache, col_cache_bytes, coeff_panel);
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((cold))
-#endif
-CHEETAH_NOINLINE bool try_wide_cantor_gf16_cold(const PuTierRunArgs* a) noexcept {
+CHEETAH_NOINLINE bool try_wide_cantor_gf16(const PuTierRunArgs* a) noexcept {
     return detail_pu_leaf::pu_try_guarded_cantor_gf16(
         *a->desc, *a->kt, *a->ws_view, a->col_cache, a->col_cache_bytes,
-        a->pool, a->R, a->num_updates, a->updates, a->recovery_data, a->L->bulk_bytes);
+        (a->cantor_nt > 1u) ? a->pool : nullptr, a->cantor_nt,
+        a->R, a->num_updates, a->updates, a->recovery_data, a->L->bulk_bytes);
 }
 
 CHEETAH_NOINLINE void execute_wide_tier_updates(const PuTierRunArgs* a) noexcept {
-    if (((a->R == 1024u && a->num_updates == 32u) ||
-         (a->R == 64u && a->num_updates == 61u)) &&
-        a->isa_tier == static_cast<uint32_t>(CHEETAH_ISA_AVX512_GFNI) &&
-        a->L->tail_bytes == 0u) [[unlikely]] {
-        if (try_wide_cantor_gf16_cold(a)) {
-            return;
+    bool bulk_done_by_cantor = false;
+    if (a->isa_tier == static_cast<uint32_t>(CHEETAH_ISA_AVX512_GFNI) &&
+        a->desc->family == ShardECFamily::PhiLCH16 &&
+        a->L->bulk_bytes >= 64u &&
+        a->R >= 64u &&
+        (a->R & (a->R - 1u)) == 0u) {
+        if (try_wide_cantor_gf16(a)) {
+            if (a->L->tail_bytes == 0u) {
+                return;
+            }
+            bulk_done_by_cantor = true;
         }
     }
     auto* stepper_state =
@@ -1135,7 +1148,7 @@ CHEETAH_NOINLINE void execute_wide_tier_updates(const PuTierRunArgs* a) noexcept
         while (u_scan < a->num_updates && u_cnt < chunk_cap) {
             const uint32_t cur_u = u_scan++;
             const CheetahParityUpdate& d = a->updates[cur_u];
-            if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE) &&
+            if ((d.old_data != nullptr) &&
                 d.old_data == d.new_data) {
                 continue;
             }
@@ -1175,7 +1188,7 @@ CHEETAH_NOINLINE void execute_wide_tier_updates(const PuTierRunArgs* a) noexcept
                 a->recovery_data, a->L->bulk_bytes, u_cnt, r_lo, r_cnt, a->isa_tier, row0_ones
             };
 
-            if (a->L->bulk_bytes > 0u) {
+            if (!bulk_done_by_cantor && a->L->bulk_bytes > 0u) {
                 if (a->eff_nt > 1u && a->pool != nullptr && a->num_bulk_tiles > 1u) {
                     a->pool->dispatch_subset(
                         a->eff_nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
@@ -1209,13 +1222,98 @@ struct PuBatchEntryArgs {
     void* workspace;
     size_t workspace_bytes;
     PinnedThreadPool* pool;
-    std::mutex* pool_mutex;
     uint32_t K;
     uint32_t R;
     uint32_t num_updates;
     CheetahCpuIsa resolved_isa;
     uint8_t granularity;
 };
+
+inline void heapsort_parity_updates(CheetahParityUpdate* arr, uint32_t n) noexcept {
+    if (n <= 1u) return;
+    auto sift_down = [&](uint32_t start, uint32_t end) noexcept {
+        uint32_t root = start;
+        while (true) {
+            const uint32_t child = 2u * root + 1u;
+            if (child >= end) break;
+            uint32_t swap_idx = root;
+            if (arr[swap_idx].original_index < arr[child].original_index) {
+                swap_idx = child;
+            }
+            if (child + 1u < end && arr[swap_idx].original_index < arr[child + 1u].original_index) {
+                swap_idx = child + 1u;
+            }
+            if (swap_idx == root) break;
+            const CheetahParityUpdate tmp = arr[root];
+            arr[root] = arr[swap_idx];
+            arr[swap_idx] = tmp;
+            root = swap_idx;
+        }
+    };
+    for (uint32_t i = n / 2u; i > 0u; --i) {
+        sift_down(i - 1u, n);
+    }
+    for (uint32_t end = n - 1u; end > 0u; --end) {
+        const CheetahParityUpdate tmp = arr[0];
+        arr[0] = arr[end];
+        arr[end] = tmp;
+        sift_down(0u, end);
+    }
+}
+
+CHEETAH_NOINLINE void exec_sorted_unique_wave(const PuBatchEntryArgs* e,
+                                              const ShardECWireDescriptor& desc,
+                                              const shard_ec::ShardECKernelTable& kt,
+                                              const ShardTailLayout& L,
+                                              size_t num_bulk_tiles,
+                                              UpdateWorkspaceView& ws_view,
+                                              const CheetahParityUpdate* wave_updates,
+                                              uint32_t wave_count,
+                                              uint32_t active_wave) noexcept {
+    if (wave_count == 0u || active_wave == 0u) return;
+    const uint64_t total_work =
+        sat_mul_u64(sat_mul_u64(static_cast<uint64_t>(e->R), active_wave), e->buffer_bytes);
+
+    if (e->R == 1u && desc.is_raid5) {
+        const size_t r5_tiles =
+            (e->buffer_bytes / kUpdateTileBytes) +
+            ((e->buffer_bytes % kUpdateTileBytes) != 0u ? 1u : 0u);
+        const uint32_t r5_nt = update_thread_cap(total_work, e->pool, r5_tiles);
+        execute_raid5_updates(kt, e->buffer_bytes, wave_updates, wave_count,
+                              static_cast<uint8_t*>(e->recovery_data[0]),
+                              (r5_nt > 1u) ? e->pool : nullptr, r5_nt);
+        return;
+    }
+
+    const bool use_small_stack_tier =
+        (e->R <= kUpdateZeroWsMaxR && active_wave <= kUpdateZeroWsMaxU);
+    uint32_t nt = update_thread_cap(total_work, e->pool, num_bulk_tiles);
+    if (!use_small_stack_tier) {
+        nt = std::min<uint32_t>(nt, ws_view.slab_threads);
+    }
+    uint32_t cantor_nt = 1u;
+    if (!use_small_stack_tier &&
+        e->resolved_isa == CHEETAH_ISA_AVX512_GFNI &&
+        desc.family == ShardECFamily::PhiLCH16 &&
+        L.bulk_bytes >= 128u &&
+        e->R >= 64u &&
+        (e->R & (e->R - 1u)) == 0u) {
+        cantor_nt = update_thread_cap(total_work, e->pool, L.bulk_bytes >> 6u);
+    }
+    const bool use_pool = (nt > 1u || cantor_nt > 1u);
+
+    const PuTierRunArgs targs{
+        &desc, &kt, &L, e->col_cache, e->col_cache_bytes, wave_updates, e->recovery_data,
+        &ws_view, use_pool ? e->pool : nullptr, num_bulk_tiles, e->R, wave_count,
+        nt, cantor_nt, static_cast<uint32_t>(e->resolved_isa)
+    };
+
+    if (use_small_stack_tier) {
+        execute_small_tier_updates(&targs);
+    } else {
+        execute_wide_tier_updates(&targs);
+    }
+}
 
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((aligned(64)))
@@ -1237,9 +1335,13 @@ CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e
     }
 
     uint32_t active_total = 0u;
+    bool strictly_asc = true;
     for (uint32_t u = 0u; u < e->num_updates; ++u) {
         const CheetahParityUpdate& d = e->updates[u];
-        if (d.kind == static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE) && d.old_data == d.new_data) {
+        if (u > 0u && d.original_index <= e->updates[u - 1u].original_index) {
+            strictly_asc = false;
+        }
+        if ((d.old_data != nullptr) && d.old_data == d.new_data) {
             continue;
         }
         ++active_total;
@@ -1250,25 +1352,6 @@ CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e
 
     const shard_ec::ShardECKernelTable& kt =
         shard_ec::get_shard_ec_kernels(static_cast<uint32_t>(e->resolved_isa));
-
-    const uint64_t total_work =
-        sat_mul_u64(sat_mul_u64(static_cast<uint64_t>(e->R), active_total), e->buffer_bytes);
-
-    if (e->R == 1u && desc.is_raid5) {
-        const size_t r5_tiles =
-            (e->buffer_bytes / kUpdateTileBytes) +
-            ((e->buffer_bytes % kUpdateTileBytes) != 0u ? 1u : 0u);
-        const uint32_t r5_nt = update_thread_cap(total_work, e->pool, r5_tiles);
-        std::unique_lock<std::mutex> lk;
-        if (r5_nt > 1u && e->pool_mutex != nullptr) {
-            lk = std::unique_lock<std::mutex>(*e->pool_mutex);
-        }
-        execute_raid5_updates(kt, e->buffer_bytes, e->updates, e->num_updates,
-                              static_cast<uint8_t*>(e->recovery_data[0]),
-                              (r5_nt > 1u) ? e->pool : nullptr, r5_nt);
-        return CHEETAH_SUCCESS;
-    }
-
     const uint8_t pkt_bytes =
         (desc.packet_bytes >= 64u) ? static_cast<uint8_t>(desc.packet_bytes) : uint8_t{64u};
     ShardTailLayout L =
@@ -1280,31 +1363,54 @@ CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e
     const size_t num_bulk_tiles =
         (L.bulk_bytes / kUpdateTileBytes) + ((L.bulk_bytes % kUpdateTileBytes) != 0u ? 1u : 0u);
 
-    const bool use_small_stack_tier =
-        (e->R <= kUpdateZeroWsMaxR && active_total <= kUpdateZeroWsMaxU);
-    uint32_t nt = update_thread_cap(total_work, e->pool, num_bulk_tiles);
-    if (!use_small_stack_tier) {
-        nt = std::min<uint32_t>(nt, ws_view.slab_threads);
-    }
-    std::unique_lock<std::mutex> lk;
-    if (nt > 1u && e->pool_mutex != nullptr) {
-        lk = std::unique_lock<std::mutex>(*e->pool_mutex);
+    if (strictly_asc) [[likely]] {
+        exec_sorted_unique_wave(
+            e, desc, kt, L, num_bulk_tiles, ws_view, e->updates, e->num_updates, active_total);
+        return CHEETAH_SUCCESS;
     }
 
-    const PuTierRunArgs targs{
-        &desc, &kt, &L, e->col_cache, e->col_cache_bytes, e->updates, e->recovery_data,
-        &ws_view, e->pool, num_bulk_tiles, e->R, e->num_updates, nt,
-        static_cast<uint32_t>(e->resolved_isa)
-    };
+    CheetahParityUpdate stack_a[64];
+    CheetahParityUpdate stack_b[64];
+    CheetahParityUpdate* cur_buf =
+        (e->num_updates <= 64u)
+            ? stack_a
+            : reinterpret_cast<CheetahParityUpdate*>(ws_view.sorted_updates_a);
+    CheetahParityUpdate* nxt_buf =
+        (e->num_updates <= 64u)
+            ? stack_b
+            : reinterpret_cast<CheetahParityUpdate*>(ws_view.sorted_updates_b);
+    if (!cur_buf || !nxt_buf) {
+        return CHEETAH_INTERNAL_ERROR;
+    }
 
-    if (use_small_stack_tier) {
-        execute_small_tier_updates(&targs);
-    } else {
-        execute_wide_tier_updates(&targs);
+    uint32_t rem = 0u;
+    for (uint32_t u = 0u; u < e->num_updates; ++u) {
+        const CheetahParityUpdate& d = e->updates[u];
+        if ((d.old_data != nullptr) && d.old_data == d.new_data) {
+            continue;
+        }
+        cur_buf[rem++] = d;
+    }
+    heapsort_parity_updates(cur_buf, rem);
+
+    while (rem > 0u) {
+        uint32_t w_cnt = 0u;
+        uint32_t dup_cnt = 0u;
+        for (uint32_t i = 0u; i < rem; ++i) {
+            if (w_cnt == 0u || cur_buf[i].original_index > cur_buf[w_cnt - 1u].original_index) {
+                cur_buf[w_cnt++] = cur_buf[i];
+            } else {
+                nxt_buf[dup_cnt++] = cur_buf[i];
+            }
+        }
+        exec_sorted_unique_wave(e, desc, kt, L, num_bulk_tiles, ws_view, cur_buf, w_cnt, w_cnt);
+        CheetahParityUpdate* tmp = cur_buf;
+        cur_buf = nxt_buf;
+        nxt_buf = tmp;
+        rem = dup_cnt;
     }
     return CHEETAH_SUCCESS;
 }
-
 
 }  // namespace
 
@@ -1326,21 +1432,51 @@ uint8_t resolve_plan_granularity(const IErasureCodec* codec,
     const uint64_t N = static_cast<uint64_t>(K) + static_cast<uint64_t>(R);
     if (resolved_engine == CHEETAH_ENGINE_GF256_LCH) return 1u;
     if (resolved_engine == CHEETAH_ENGINE_DIRECT) return (N <= 256u) ? 1u : 2u;
+    if (resolved_engine == CHEETAH_ENGINE_PHILCH32) return 4u;
     return (N <= 65536u) ? 2u : 4u;
 }
 
-size_t layout_update_workspace(const IErasureCodec* /*codec*/,
+bool layout_update_workspace_checked(const IErasureCodec* codec,
+                                     uint32_t K,
+                                     uint32_t R,
+                                     uint8_t granularity,
+                                     size_t buffer_bytes,
+                                     uint32_t num_updates,
+                                     size_t& out_bytes) noexcept {
+    out_bytes = 0u;
+    if (K == 0u || !valid_update_buffer_size(buffer_bytes, granularity) || num_updates > K) {
+        return false;
+    }
+    if (R == 0u || num_updates == 0u) {
+        return true;
+    }
+    if (!codec) {
+        return false;
+    }
+    const ShardECWireDescriptor desc = detail_pu_leaf::pu_codec_describe(codec);
+    if (desc.family == ShardECFamily::Unsupported || desc.is_midrate_full ||
+        desc.has_gl8_conj || !desc.use_standard_cantor) {
+        return false;
+    }
+    UpdateWorkspaceView view{};
+    if (!build_update_workspace_layout(K, R, granularity, buffer_bytes, num_updates,
+                                       nullptr, 0u, view)) {
+        return false;
+    }
+    out_bytes = view.total_bytes;
+    return true;
+}
+
+size_t layout_update_workspace(const IErasureCodec* codec,
                                uint32_t K,
                                uint32_t R,
                                uint8_t granularity,
                                size_t buffer_bytes,
                                uint32_t num_updates) noexcept {
-    UpdateWorkspaceView view{};
-    if (!build_update_workspace_layout(K, R, granularity, buffer_bytes, num_updates,
-                                       nullptr, 0u, view)) {
-        return 0u;
-    }
-    return view.total_bytes;
+    size_t out = 0u;
+    return layout_update_workspace_checked(codec, K, R, granularity, buffer_bytes, num_updates, out)
+               ? out
+               : size_t{0u};
 }
 
 CheetahResult execute_plan_update_parity_batch(const IErasureCodec* codec,
@@ -1358,74 +1494,10 @@ CheetahResult execute_plan_update_parity_batch(const IErasureCodec* codec,
                                                void* const* recovery_data,
                                                void* workspace,
                                                size_t workspace_bytes,
-                                               PinnedThreadPool* pool,
-                                               std::mutex* pool_mutex) noexcept {
+                                               PinnedThreadPool* pool) noexcept {
     const PuBatchEntryArgs e{
         codec, plan_span, col_cache, col_cache_bytes, buffer_bytes, updates, recovery_data,
-        workspace, workspace_bytes, pool, pool_mutex, K, R, num_updates, resolved_isa, granularity
-    };
-    return exec_update_batch_entry(&e);
-}
-
-CheetahResult execute_plan_update_parity(const IErasureCodec* codec,
-                                         overlap::ByteSpan plan_span,
-                                         uint32_t K,
-                                         uint32_t R,
-                                         uint8_t granularity,
-                                         CheetahEngine /*resolved_engine*/,
-                                         CheetahCpuIsa resolved_isa,
-                                         const uint8_t* col_cache,
-                                         size_t col_cache_bytes,
-                                         size_t buffer_bytes,
-                                         uint32_t original_index,
-                                         const void* old_data,
-                                         const void* new_data,
-                                         void* const* recovery_data,
-                                         void* workspace,
-                                         size_t workspace_bytes,
-                                         PinnedThreadPool* pool,
-                                         std::mutex* pool_mutex) noexcept {
-    CheetahParityUpdate u{};
-    u.struct_size = sizeof(CheetahParityUpdate);
-    u.original_index = original_index;
-    u.kind = static_cast<uint32_t>(CHEETAH_UPDATE_REPLACE);
-    u.old_data = old_data;
-    u.new_data = new_data;
-    u.delta = nullptr;
-    const PuBatchEntryArgs e{
-        codec, plan_span, col_cache, col_cache_bytes, buffer_bytes, &u, recovery_data,
-        workspace, workspace_bytes, pool, pool_mutex, K, R, 1u, resolved_isa, granularity
-    };
-    return exec_update_batch_entry(&e);
-}
-
-CheetahResult execute_plan_update_parity_delta(const IErasureCodec* codec,
-                                               overlap::ByteSpan plan_span,
-                                               uint32_t K,
-                                               uint32_t R,
-                                               uint8_t granularity,
-                                               CheetahEngine /*resolved_engine*/,
-                                               CheetahCpuIsa resolved_isa,
-                                               const uint8_t* col_cache,
-                                               size_t col_cache_bytes,
-                                               size_t buffer_bytes,
-                                               uint32_t original_index,
-                                               const void* delta,
-                                               void* const* recovery_data,
-                                               void* workspace,
-                                               size_t workspace_bytes,
-                                               PinnedThreadPool* pool,
-                                               std::mutex* pool_mutex) noexcept {
-    CheetahParityUpdate u{};
-    u.struct_size = sizeof(CheetahParityUpdate);
-    u.original_index = original_index;
-    u.kind = static_cast<uint32_t>(CHEETAH_UPDATE_DELTA);
-    u.old_data = nullptr;
-    u.new_data = nullptr;
-    u.delta = delta;
-    const PuBatchEntryArgs e{
-        codec, plan_span, col_cache, col_cache_bytes, buffer_bytes, &u, recovery_data,
-        workspace, workspace_bytes, pool, pool_mutex, K, R, 1u, resolved_isa, granularity
+        workspace, workspace_bytes, pool, K, R, num_updates, resolved_isa, granularity
     };
     return exec_update_batch_entry(&e);
 }

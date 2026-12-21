@@ -17,6 +17,67 @@
 //   6. 11/11 frozen wire vectors (tests/wire_vectors.json, read-only).
 
 #include "cheetah.h"
+
+#include <vector>
+// --- CHEETAH_2.0 test migration helpers ---
+namespace cheetah_test_v2 {
+inline size_t plan_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_ver_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_cor_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_upd_ws_bytes(const CheetahPlan* p, size_t s, uint32_t u) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline CheetahResult plan_create_s(uint32_t k, uint32_t r, size_t s,
+                                   const CheetahOptions* opts, CheetahPlan** out) noexcept {
+    CheetahOptions o = opts ? *opts : cheetah_options_default();
+    o.hint_shard_bytes = (s <= 0xFFFFFFFFu) ? static_cast<uint32_t>(s) : 0u;
+    if (o.engine == CHEETAH_ENGINE_PHILCH16 && (k + r > 65536u)) {
+        o.engine = CHEETAH_ENGINE_PHILCH32;
+    }
+    return ::cheetah_plan_create(k, r, &o, out);
+}
+inline CheetahResult plan_decode_s(const CheetahPlan* p, size_t s,
+                                   const void* const* orig_in, const void* const* rec_in,
+                                   void* const* out_orig, void* const* out_rec,
+                                   uint32_t rflags, void* ws, size_t ws_bytes) noexcept {
+    const uint32_t K = cheetah_plan_original_count(p);
+    const uint32_t R = cheetah_plan_recovery_count(p);
+    std::vector<void*> shards(K + R, nullptr);
+    std::vector<uint8_t> erased(K + R, 0u);
+    for (uint32_t i = 0u; i < K; ++i) {
+        if (orig_in[i] != nullptr) shards[i] = const_cast<void*>(orig_in[i]);
+        else { shards[i] = out_orig ? out_orig[i] : nullptr; erased[i] = 1u; }
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (rec_in && rec_in[r] != nullptr) shards[K + r] = const_cast<void*>(rec_in[r]);
+        else {
+            shards[K + r] = ((rflags & CHEETAH_RECOVER_ALL) != 0u && out_rec) ? out_rec[r] : nullptr;
+            erased[K + r] = 1u;
+        }
+    }
+    return cheetah_plan_recover(p, s, shards.data(), erased.data(), rflags, ws, ws_bytes);
+}
+inline CheetahResult plan_decode_data(const CheetahPlan* p, size_t s,
+                                      const void* const* orig_in, const void* const* rec_in,
+                                      void* const* out_orig, void* ws, size_t ws_bytes) noexcept {
+    return plan_decode_s(p, s, orig_in, rec_in, out_orig, nullptr, CHEETAH_RECOVER_DATA_ONLY, ws, ws_bytes);
+}
+}  // namespace cheetah_test_v2
+
 #include "core/codec_api.hpp"
 #include "core/gf256.hpp"
 #include "core/gf65536_tower.hpp"
@@ -1517,7 +1578,7 @@ CheetahEngine parse_engine(const std::string& s) {
     if (s == "AUTO") return CHEETAH_ENGINE_AUTO;
     if (s == "DIRECT") return CHEETAH_ENGINE_DIRECT;
     if (s == "GF256_LCH") return CHEETAH_ENGINE_GF256_LCH;
-    if (s == "TOWER_LCH_GF65536") return CHEETAH_ENGINE_TOWER_LCH;
+    if (s == "TOWER_LCH_GF65536") return CHEETAH_ENGINE_PHILCH16;
     std::fprintf(stderr, "UNKNOWN wire_vectors.json engine: %s\n", s.c_str());
     CHECK(false);
     return CHEETAH_ENGINE_AUTO;
@@ -1534,7 +1595,7 @@ void test_wire_vectors(const std::vector<IsaEntry>& isas) {
             opts.num_threads = 1u;
 
             CheetahPlan* plan = nullptr;
-            CHECK(cheetah_plan_create(v.k, v.r, v.shard_bytes, &opts, &plan) == CHEETAH_SUCCESS);
+            CHECK(cheetah_test_v2::plan_create_s(v.k, v.r, v.shard_bytes, &opts, &plan) == CHEETAH_SUCCESS);
             CHECK(plan != nullptr);
             CHECK(cheetah_plan_isa(plan) == isa.c_isa);
 
@@ -1550,7 +1611,7 @@ void test_wire_vectors(const std::vector<IsaEntry>& isas) {
             for (uint32_t i = 0u; i < v.k; ++i) dp[i] = shards.ptrs[i];
             for (uint32_t r = 0u; r < v.r; ++r) pp[r] = shards.ptrs[v.k + r];
 
-            const size_t ws_bytes = cheetah_plan_workspace_bytes(plan, v.shard_bytes);
+            const size_t ws_bytes = cheetah_test_v2::plan_ws_bytes(plan, v.shard_bytes);
             AlignedBuffer ws;
             if (ws_bytes > 0u) ws = allocate_aligned_buffer(ws_bytes, false, false);
             CHECK(cheetah_plan_encode(plan, v.shard_bytes, dp.data(), pp.data(),
@@ -1587,7 +1648,7 @@ void test_wire_vectors(const std::vector<IsaEntry>& isas) {
                 rec_out[pick] = out_bufs.ptrs[i];
                 erased_ids.push_back(pick);
             }
-            CHECK(cheetah_plan_decode(plan, v.shard_bytes, orig_in.data(), rec_in.data(),
+            CHECK(cheetah_test_v2::plan_decode_data(plan, v.shard_bytes, orig_in.data(), rec_in.data(),
                                       rec_out.data(), ws.ptr, ws_bytes) == CHEETAH_SUCCESS);
             for (uint32_t i = 0u; i < e; ++i) {
                 CHECK(std::memcmp(out_bufs.ptrs[i], shards.ptrs[erased_ids[i]], v.shard_bytes) == 0);
@@ -1900,11 +1961,11 @@ void test_next_wave_nw2_nw6_nw7a(const std::vector<IsaEntry>& isas,
             for (uint32_t r = 0u; r < R; ++r) pp[r] = orig.ptrs[K + r];
 
             CheetahOptions opts = cheetah_options_default();
-            opts.engine = CHEETAH_ENGINE_TOWER_LCH;
+            opts.engine = CHEETAH_ENGINE_PHILCH16;
             opts.cpu_isa = forced_isa;
             opts.num_threads = threads;
             CheetahPlan* plan = nullptr;
-            const CheetahResult cr = cheetah_plan_create(K, R, S, &opts, &plan);
+            const CheetahResult cr = cheetah_test_v2::plan_create_s(K, R, S, &opts, &plan);
             if (forced_isa != CHEETAH_ISA_AUTO && cr == CHEETAH_PLATFORM_UNSUPPORTED) {
                 return;
             }
@@ -1912,7 +1973,7 @@ void test_next_wave_nw2_nw6_nw7a(const std::vector<IsaEntry>& isas,
             if (forced_isa != CHEETAH_ISA_AUTO) {
                 CHECK(cheetah_plan_isa(plan) == forced_isa);
             }
-            const size_t wsb = cheetah_plan_workspace_bytes(plan, S);
+            const size_t wsb = cheetah_test_v2::plan_ws_bytes(plan, S);
             AlignedBuffer ws = allocate_aligned_buffer(std::max<size_t>(64u, wsb), false, false);
             CHECK(cheetah_plan_encode(plan, S, dp.data(), pp.data(), ws.ptr, wsb) == CHEETAH_SUCCESS);
 
@@ -1921,8 +1982,8 @@ void test_next_wave_nw2_nw6_nw7a(const std::vector<IsaEntry>& isas,
                 sc_opts.cpu_isa = CHEETAH_ISA_SCALAR;
                 sc_opts.num_threads = 1u;
                 CheetahPlan* sc_plan = nullptr;
-                CHECK(cheetah_plan_create(K, R, S, &sc_opts, &sc_plan) == CHEETAH_SUCCESS);
-                const size_t sc_wsb = cheetah_plan_workspace_bytes(sc_plan, S);
+                CHECK(cheetah_test_v2::plan_create_s(K, R, S, &sc_opts, &sc_plan) == CHEETAH_SUCCESS);
+                const size_t sc_wsb = cheetah_test_v2::plan_ws_bytes(sc_plan, S);
                 AlignedBuffer sc_ws = allocate_aligned_buffer(std::max<size_t>(64u, sc_wsb), false, false);
                 AlignedShards sc_par(R, S);
                 std::vector<void*> sc_pp(R);
@@ -1949,7 +2010,7 @@ void test_next_wave_nw2_nw6_nw7a(const std::vector<IsaEntry>& isas,
                     out_orig[idx] = out_d.ptrs[i];
                     erased_d.push_back(idx);
                 }
-                CHECK(cheetah_plan_decode(plan, S, dec_orig.data(), dec_par.data(),
+                CHECK(cheetah_test_v2::plan_decode_data(plan, S, dec_orig.data(), dec_par.data(),
                                           out_orig.data(), ws.ptr, wsb) == CHEETAH_SUCCESS);
                 for (uint32_t i = 0u; i < e; ++i) {
                     CHECK(std::memcmp(out_d.ptrs[i], orig.ptrs[erased_d[i]], S) == 0);
@@ -1970,9 +2031,9 @@ void test_next_wave_nw2_nw6_nw7a(const std::vector<IsaEntry>& isas,
                             o_par[pset[pi]] = out_p.ptrs[pi];
                         }
                         for (uint32_t i = 0u; i < e; ++i) std::memset(out_d.ptrs[i], 0xEE, S);
-                        CHECK(cheetah_plan_decode_ex(plan, S, dec_orig.data(), d_par.data(),
+                        CHECK(cheetah_test_v2::plan_decode_s(plan, S, dec_orig.data(), d_par.data(),
                                                      out_orig.data(), o_par.data(),
-                                                     CHEETAH_DECODE_ALL, ws.ptr, wsb) == CHEETAH_SUCCESS);
+                                                     CHEETAH_RECOVER_ALL, ws.ptr, wsb) == CHEETAH_SUCCESS);
                         for (uint32_t i = 0u; i < e; ++i) {
                             CHECK(std::memcmp(out_d.ptrs[i], orig.ptrs[erased_d[i]], S) == 0);
                         }
@@ -2014,11 +2075,11 @@ void test_next_wave_nw2_nw6_nw7a(const std::vector<IsaEntry>& isas,
             for (uint32_t i = 0u; i < K16; ++i) dp16[i] = orig16.ptrs[i];
             for (uint32_t r = 0u; r < R16; ++r) pp16[r] = orig16.ptrs[K16 + r];
             CheetahOptions o16 = cheetah_options_default();
-            o16.engine = CHEETAH_ENGINE_TOWER_LCH;
+            o16.engine = CHEETAH_ENGINE_PHILCH16;
             o16.num_threads = 1u;
             CheetahPlan* p16 = nullptr;
-            CHECK(cheetah_plan_create(K16, R16, S16, &o16, &p16) == CHEETAH_SUCCESS);
-            const size_t wsb16 = cheetah_plan_workspace_bytes(p16, S16);
+            CHECK(cheetah_test_v2::plan_create_s(K16, R16, S16, &o16, &p16) == CHEETAH_SUCCESS);
+            const size_t wsb16 = cheetah_test_v2::plan_ws_bytes(p16, S16);
             AlignedBuffer ws16 = allocate_aligned_buffer(std::max<size_t>(64u, wsb16), false, false);
             CHECK(cheetah_plan_encode(p16, S16, dp16.data(), pp16.data(), ws16.ptr, wsb16) == CHEETAH_SUCCESS);
             for (uint32_t ep : {504u, 505u}) {
@@ -2038,9 +2099,9 @@ void test_next_wave_nw2_nw6_nw7a(const std::vector<IsaEntry>& isas,
                     dec_p[p] = nullptr;
                     out_p[p] = op.ptrs[p];
                 }
-                CHECK(cheetah_plan_decode_ex(p16, S16, dec_o.data(), dec_p.data(),
+                CHECK(cheetah_test_v2::plan_decode_s(p16, S16, dec_o.data(), dec_p.data(),
                                              out_o.data(), out_p.data(),
-                                             CHEETAH_DECODE_ALL, ws16.ptr, wsb16) == CHEETAH_SUCCESS);
+                                             CHEETAH_RECOVER_ALL, ws16.ptr, wsb16) == CHEETAH_SUCCESS);
                 for (uint32_t i = 0u; i < ed; ++i) {
                     CHECK(std::memcmp(od.ptrs[i], orig16.ptrs[ed_idx[i]], S16) == 0);
                 }
@@ -2320,7 +2381,8 @@ void test_wave1_c3a_c3b_c3c(const std::vector<IsaEntry>& isas,
             if (std::strcmp(isa.name, "SSSE3") == 0) CHECK(std::strcmp(sec_name, "SSSE3") == 0);
             if (std::strcmp(isa.name, "AVX2") == 0) CHECK(std::strcmp(sec_name, "AVX2") == 0);
             if (std::strcmp(isa.name, "AVX512") == 0) CHECK(std::strcmp(sec_name, "AVX512") == 0);
-            if (std::strcmp(isa.name, "NEON") == 0) CHECK(std::strcmp(sec_name, "NEON") == 0);
+            if (std::strcmp(isa.name, "NEON") == 0 || std::strcmp(isa.name, "NEON_SHA3") == 0 || std::strcmp(isa.name, "SVE2") == 0)
+                CHECK(std::strcmp(sec_name, "NEON") == 0 || std::strcmp(sec_name, "NEON_SHA3") == 0 || std::strcmp(sec_name, "SVE2") == 0);
         }
 #if defined(CHEETAH_HAS_AVX512_PORTABLE) && defined(CHEETAH_HAS_X86_SIMD) && \
     (defined(__x86_64__) || defined(_M_X64))
@@ -2567,7 +2629,7 @@ void test_wave1_c3a_c3b_c3c(const std::vector<IsaEntry>& isas,
             } else if (std::strcmp(isa.name, "SSSE3") == 0 ||
                        std::strcmp(isa.name, "AVX2") == 0 ||
                        std::strcmp(isa.name, "AVX512") == 0 ||
-                       std::strcmp(isa.name, "NEON") == 0) {
+                       std::strcmp(isa.name, "NEON") == 0 || std::strcmp(isa.name, "NEON_SHA3") == 0 || std::strcmp(isa.name, "SVE2") == 0) {
                 CHECK(isa.kt->loc_ops == nullptr);
                 CHECK(isa.kt->deferred_shear_ops != nullptr);
                 CHECK(isa.kt->deferred_shear_ops->tower32_r2_rows_lin != nullptr);
@@ -3061,18 +3123,18 @@ void test_cycle1_c3d_w2_and_non_gfni_shear(const std::vector<IsaEntry>& isas,
         for (const auto& isa : isas) {
             if (isa.c_isa == CHEETAH_ISA_SCALAR) continue;
             CheetahOptions opts = cheetah_options_default();
-            opts.engine = CHEETAH_ENGINE_TOWER_LCH;
+            opts.engine = CHEETAH_ENGINE_PHILCH16;
             opts.cpu_isa = isa.c_isa;
             opts.num_threads = 1u;
             CheetahPlan* p1 = nullptr;
-            CHECK(cheetah_plan_create(K, M, 4096u, &opts, &p1) == CHEETAH_SUCCESS);
-            CHECK(cheetah_plan_workspace_bytes(p1, 4096u) == exp_ws1);
+            CHECK(cheetah_test_v2::plan_create_s(K, M, 4096u, &opts, &p1) == CHEETAH_SUCCESS);
+            CHECK(cheetah_test_v2::plan_ws_bytes(p1, 4096u) == exp_ws1);
             cheetah_plan_destroy(p1);
             if (avail_cpus >= 8) {
                 opts.num_threads = 8u;
                 CheetahPlan* p8 = nullptr;
-                CHECK(cheetah_plan_create(K, M, 4096u, &opts, &p8) == CHEETAH_SUCCESS);
-                CHECK(cheetah_plan_workspace_bytes(p8, 4096u) == exp_ws8);
+                CHECK(cheetah_test_v2::plan_create_s(K, M, 4096u, &opts, &p8) == CHEETAH_SUCCESS);
+                CHECK(cheetah_test_v2::plan_ws_bytes(p8, 4096u) == exp_ws8);
                 cheetah_plan_destroy(p8);
             }
         }
@@ -3543,7 +3605,6 @@ void test_p0_r3_01_stack_lch_le8_1pass_zero_ws(const std::vector<IsaEntry>& isas
 }  // namespace
 
 int main() {
-    CHECK(cheetah_init() == CHEETAH_SUCCESS);
     const auto isas = detect_host_r2b32_isas();
     const auto* best_kt = best_r2b32_kt(isas);
     const HardwareTopology eff_topo = filter_topology_by_affinity(discover_topology());

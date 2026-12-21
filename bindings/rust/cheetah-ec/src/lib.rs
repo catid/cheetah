@@ -1,11 +1,13 @@
-//! Safe, zero-copy Rust bindings for Cheetah-RS MDS Reed-Solomon erasure coding,
+//! Safe, zero-copy Rust bindings for Cheetah-RS (`CHEETAH_2.0`) MDS Reed-Solomon erasure coding,
 //! shard-level error correction (`Shard-EC`), and incremental `O(R * S)` parity updates.
 //!
-//! - Zero third-party dependencies (wraps [`cheetah_sys`] directly).
+//! - Zero third-party runtime dependencies (wraps [`cheetah_sys`] directly).
 //! - Arbitrary 1-byte aligned caller slices (`&[u8]`, `&mut [u8]`, `Vec<u8>`, [`AlignedBuf`])
 //!   and arbitrary shard sizes `S > 0` divisible by [`Plan::granularity`] (`1` for `GF(2^8)`,
 //!   `2` for `GF(2^16)`, `4` for `GF(2^32)`).
-//! - Zero hot-path heap allocations when reusing a caller-owned [`Scratch`].
+//! - Zero hot-path heap allocations when reusing a caller-owned [`Scratch`] (including
+//!   zero-allocation borrowed `&[u32]` [`LocateReport`] and [`Plan::locate_into`]).
+//! - Immutable, lock-free [`Plan`] (`Send + Sync`) with optional shared [`ThreadPool`].
 //! - Drop-in Solana Agave / `reed-solomon-erasure` adapter in [`compat::ShredCoder`].
 
 pub use cheetah_sys as sys;
@@ -15,23 +17,41 @@ pub mod compat;
 use std::ffi::{c_void, CStr};
 use std::fmt;
 use std::marker::PhantomData;
-use std::mem::size_of;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::slice;
-use std::sync::OnceLock;
+use std::sync::Arc;
 
 /// Minimum required alignment in bytes for C workspaces (`64`).
 pub const ALIGNMENT: usize = sys::CHEETAH_ALIGNMENT;
 
-/// Universal all-field SIMD packet granularity in bytes (`64`).
-/// Use [`Plan::granularity`] for a specific plan's field symbol byte quantum (`1`, `2`, or `4`).
-pub const GRANULARITY: usize = sys::CHEETAH_GRANULARITY;
-
 /// Maximum supported total shards `K + R` (`16,777,216`).
 pub const MAX_SHARDS: u32 = sys::CHEETAH_MAX_SHARDS;
 
-/// Error codes mapped 1-to-1 from `CheetahResult`.
+/// Maximum valid `shard_bytes` (`usize::MAX / 4`).
+pub const MAX_SHARD_BYTES: usize = usize::MAX / 4;
+
+/// Sentinel for [`Options::spin_hold_us`] / [`ThreadPool::new`] disabling worker idle spin (`0 us`).
+pub const SPIN_HOLD_OFF: u32 = sys::CHEETAH_SPIN_HOLD_OFF;
+
+// Operation bitmask constants for `Plan::scratch_bytes` / `Scratch::for_plan_ops`.
+pub const OP_ENCODE: u32 = sys::CHEETAH_OP_ENCODE;
+pub const OP_RECOVER: u32 = sys::CHEETAH_OP_RECOVER;
+pub const OP_VERIFY: u32 = sys::CHEETAH_OP_VERIFY;
+pub const OP_LOCATE: u32 = sys::CHEETAH_OP_LOCATE;
+pub const OP_CORRECT: u32 = sys::CHEETAH_OP_CORRECT;
+pub const OP_UPDATE: u32 = sys::CHEETAH_OP_UPDATE;
+pub const OP_ALL: u32 = sys::CHEETAH_OP_ALL;
+
+// Flags for `Plan::recover_with_flags` and `Plan::correct`.
+pub const RECOVER_DATA_ONLY: u32 = sys::CHEETAH_RECOVER_DATA_ONLY;
+pub const RECOVER_ALL: u32 = sys::CHEETAH_RECOVER_ALL;
+pub const CORRECT_DATA_ONLY: u32 = sys::CHEETAH_CORRECT_DATA_ONLY;
+pub const CORRECT_ALL: u32 = sys::CHEETAH_CORRECT_ALL;
+pub const CORRECT_COLLABORATIVE_IRS: u32 = sys::CHEETAH_CORRECT_COLLABORATIVE_IRS;
+pub const FLAG_PREVALIDATED: u32 = sys::CHEETAH_FLAG_PREVALIDATED;
+
+/// Error codes mapped 1-to-1 from `CHEETAH_2.0` `CheetahResult`.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Error {
     NeedMoreData,
@@ -42,10 +62,8 @@ pub enum Error {
     WorkspaceTooSmall,
     Unsupported,
     PlatformUnsupported,
-    NotInitialized,
     OutOfMemory,
     InternalError,
-    DataCorrupted,
     Uncorrectable,
     Unknown(i32),
 }
@@ -62,10 +80,8 @@ impl Error {
             sys::CHEETAH_WORKSPACE_TOO_SMALL => Err(Self::WorkspaceTooSmall),
             sys::CHEETAH_UNSUPPORTED => Err(Self::Unsupported),
             sys::CHEETAH_PLATFORM_UNSUPPORTED => Err(Self::PlatformUnsupported),
-            sys::CHEETAH_NOT_INITIALIZED => Err(Self::NotInitialized),
             sys::CHEETAH_OUT_OF_MEMORY => Err(Self::OutOfMemory),
             sys::CHEETAH_INTERNAL_ERROR => Err(Self::InternalError),
-            sys::CHEETAH_DATA_CORRUPTED => Err(Self::DataCorrupted),
             sys::CHEETAH_UNCORRECTABLE => Err(Self::Uncorrectable),
             other => Err(Self::Unknown(other)),
         }
@@ -81,10 +97,8 @@ impl Error {
             Self::WorkspaceTooSmall => sys::CHEETAH_WORKSPACE_TOO_SMALL,
             Self::Unsupported => sys::CHEETAH_UNSUPPORTED,
             Self::PlatformUnsupported => sys::CHEETAH_PLATFORM_UNSUPPORTED,
-            Self::NotInitialized => sys::CHEETAH_NOT_INITIALIZED,
             Self::OutOfMemory => sys::CHEETAH_OUT_OF_MEMORY,
             Self::InternalError => sys::CHEETAH_INTERNAL_ERROR,
-            Self::DataCorrupted => sys::CHEETAH_DATA_CORRUPTED,
             Self::Uncorrectable => sys::CHEETAH_UNCORRECTABLE,
             Self::Unknown(code) => code,
         }
@@ -105,14 +119,15 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Engine selection policy.
+/// Engine selection policy (`CHEETAH_2.0`).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub enum Engine {
     #[default]
     Auto,
     Direct,
     Gf256Lch,
-    TowerLch,
+    PhiLch16,
+    PhiLch32,
 }
 
 impl Engine {
@@ -121,7 +136,8 @@ impl Engine {
             Self::Auto => sys::CHEETAH_ENGINE_AUTO,
             Self::Direct => sys::CHEETAH_ENGINE_DIRECT,
             Self::Gf256Lch => sys::CHEETAH_ENGINE_GF256_LCH,
-            Self::TowerLch => sys::CHEETAH_ENGINE_TOWER_LCH,
+            Self::PhiLch16 => sys::CHEETAH_ENGINE_PHILCH16,
+            Self::PhiLch32 => sys::CHEETAH_ENGINE_PHILCH32,
         }
     }
 
@@ -129,7 +145,8 @@ impl Engine {
         match raw {
             sys::CHEETAH_ENGINE_DIRECT => Self::Direct,
             sys::CHEETAH_ENGINE_GF256_LCH => Self::Gf256Lch,
-            sys::CHEETAH_ENGINE_TOWER_LCH => Self::TowerLch,
+            sys::CHEETAH_ENGINE_PHILCH16 => Self::PhiLch16,
+            sys::CHEETAH_ENGINE_PHILCH32 => Self::PhiLch32,
             _ => Self::Auto,
         }
     }
@@ -149,7 +166,7 @@ impl fmt::Display for Engine {
     }
 }
 
-/// CPU SIMD/scalar execution backend.
+/// CPU SIMD/scalar execution backend (`CHEETAH_2.0`, 9 concrete ISAs + `Auto`).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub enum CpuIsa {
     #[default]
@@ -161,10 +178,12 @@ pub enum CpuIsa {
     Neon,
     Avx512Gfni,
     Avx512,
+    NeonSha3,
+    Sve2,
 }
 
 impl CpuIsa {
-    pub const ALL_CONCRETE: [CpuIsa; 7] = [
+    pub const ALL_CONCRETE: [CpuIsa; 9] = [
         CpuIsa::Scalar,
         CpuIsa::Ssse3,
         CpuIsa::Avx2,
@@ -172,6 +191,8 @@ impl CpuIsa {
         CpuIsa::Neon,
         CpuIsa::Avx512Gfni,
         CpuIsa::Avx512,
+        CpuIsa::NeonSha3,
+        CpuIsa::Sve2,
     ];
 
     pub fn to_raw(self) -> sys::CheetahCpuIsa {
@@ -184,6 +205,8 @@ impl CpuIsa {
             Self::Neon => sys::CHEETAH_ISA_NEON,
             Self::Avx512Gfni => sys::CHEETAH_ISA_AVX512_GFNI,
             Self::Avx512 => sys::CHEETAH_ISA_AVX512,
+            Self::NeonSha3 => sys::CHEETAH_ISA_NEON_SHA3,
+            Self::Sve2 => sys::CHEETAH_ISA_SVE2,
         }
     }
 
@@ -196,6 +219,8 @@ impl CpuIsa {
             sys::CHEETAH_ISA_NEON => Self::Neon,
             sys::CHEETAH_ISA_AVX512_GFNI => Self::Avx512Gfni,
             sys::CHEETAH_ISA_AVX512 => Self::Avx512,
+            sys::CHEETAH_ISA_NEON_SHA3 => Self::NeonSha3,
+            sys::CHEETAH_ISA_SVE2 => Self::Sve2,
             _ => Self::Auto,
         }
     }
@@ -215,12 +240,77 @@ impl fmt::Display for CpuIsa {
     }
 }
 
+/// Non-temporal streaming store policy (`CHEETAH_2.0`).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub enum NtPolicy {
+    #[default]
+    Auto,
+    Off,
+    Always,
+}
+
+impl NtPolicy {
+    pub fn to_raw(self) -> sys::CheetahNtPolicy {
+        match self {
+            Self::Auto => sys::CHEETAH_NT_AUTO,
+            Self::Off => sys::CHEETAH_NT_OFF,
+            Self::Always => sys::CHEETAH_NT_ALWAYS,
+        }
+    }
+}
+
+/// Reusable shared worker thread pool (`Send + Sync`) shareable across many [`Plan`]s.
+pub struct ThreadPool {
+    raw: NonNull<sys::CheetahThreadPool>,
+}
+
+// SAFETY: CheetahThreadPool uses lock-free atomic CAS leasing across concurrent callers.
+unsafe impl Send for ThreadPool {}
+unsafe impl Sync for ThreadPool {}
+
+impl ThreadPool {
+    /// Create a shared worker thread pool (`num_threads == 0` auto-tunes; `spin_hold_us == 0`
+    /// uses default `1,500 us`; [`SPIN_HOLD_OFF`] disables worker spinning).
+    pub fn new(num_threads: u32, spin_hold_us: u32) -> Result<Self, Error> {
+        let mut ptr: *mut sys::CheetahThreadPool = ptr::null_mut();
+        let rc = unsafe { sys::cheetah_thread_pool_create(num_threads, spin_hold_us, &mut ptr) };
+        Error::from_raw(rc)?;
+        let raw = NonNull::new(ptr).ok_or(Error::InternalError)?;
+        Ok(Self { raw })
+    }
+
+    #[inline]
+    pub fn num_threads(&self) -> u32 {
+        unsafe { sys::cheetah_thread_pool_num_threads(self.raw.as_ptr()) }
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        unsafe { sys::cheetah_thread_pool_destroy(self.raw.as_ptr()) };
+    }
+}
+
+impl fmt::Debug for ThreadPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadPool")
+            .field("num_threads", &self.num_threads())
+            .finish()
+    }
+}
+
 /// Configuration options for [`Plan`] creation.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Options {
     pub engine: Engine,
-    pub num_threads: u32,
     pub cpu_isa: CpuIsa,
+    pub num_threads: u32,
+    pub spin_hold_us: u32,
+    pub nt_policy: NtPolicy,
+    /// Optional expected shard size hint (`0` = dynamic per-call sizing, `C-3`).
+    pub hint_shard_bytes: u32,
+    /// Optional shared worker thread pool (guaranteed to outlive [`Plan`] via [`Arc`]).
+    pub pool: Option<Arc<ThreadPool>>,
 }
 
 impl Default for Options {
@@ -233,8 +323,12 @@ impl Options {
     pub fn new() -> Self {
         Self {
             engine: Engine::Auto,
-            num_threads: 1,
             cpu_isa: CpuIsa::Auto,
+            num_threads: 1,
+            spin_hold_us: 0,
+            nt_policy: NtPolicy::Auto,
+            hint_shard_bytes: 0,
+            pool: None,
         }
     }
 
@@ -243,39 +337,72 @@ impl Options {
         self
     }
 
-    pub fn with_num_threads(mut self, num_threads: u32) -> Self {
-        self.num_threads = num_threads;
-        self
-    }
-
     pub fn with_cpu_isa(mut self, cpu_isa: CpuIsa) -> Self {
         self.cpu_isa = cpu_isa;
         self
     }
 
-    fn to_raw(self) -> sys::CheetahOptions {
+    pub fn with_num_threads(mut self, num_threads: u32) -> Self {
+        self.num_threads = num_threads;
+        self
+    }
+
+    pub fn with_spin_hold_us(mut self, spin_hold_us: u32) -> Self {
+        self.spin_hold_us = spin_hold_us;
+        self
+    }
+
+    pub fn with_nt_policy(mut self, nt_policy: NtPolicy) -> Self {
+        self.nt_policy = nt_policy;
+        self
+    }
+
+    pub fn with_hint_shard_bytes(mut self, hint_shard_bytes: u32) -> Self {
+        self.hint_shard_bytes = hint_shard_bytes;
+        self
+    }
+
+    pub fn with_pool(mut self, pool: Arc<ThreadPool>) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+
+    fn to_raw(&self) -> sys::CheetahOptions {
         sys::CheetahOptions {
-            struct_size: size_of::<sys::CheetahOptions>() as u32,
             engine: self.engine.to_raw(),
-            num_threads: self.num_threads,
-            flags: 0,
             cpu_isa: self.cpu_isa.to_raw(),
+            num_threads: self.num_threads,
+            spin_hold_us: self.spin_hold_us,
+            nt_policy: self.nt_policy.to_raw(),
+            hint_shard_bytes: self.hint_shard_bytes,
+            pool: self
+                .pool
+                .as_ref()
+                .map_or(ptr::null_mut(), |p| p.raw.as_ptr()),
         }
     }
 }
 
-/// Report returned by [`Plan::locate_errors`], [`Plan::correct`], and [`Plan::correct_in_place`].
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct ErrorReport {
-    pub error_indices: Vec<u32>,
+/// Zero-allocation summary returned by [`Plan::locate_into`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct LocateSummary {
+    pub written: usize,
     pub num_errors: u32,
     pub num_erasures: u32,
     pub truncated: bool,
 }
 
-/// Single descriptor for [`Plan::update_parity_batch`].
-///
-/// Batch slices MUST be sorted in strictly ascending `original_index` order.
+/// Zero-allocation borrowed report returned by [`Plan::locate`] and [`Plan::correct`] (`C-8`).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct LocateReport<'a> {
+    pub error_indices: &'a [u32],
+    pub num_errors: u32,
+    pub num_erasures: u32,
+    pub truncated: bool,
+}
+
+/// Single descriptor for [`Plan::update_parity`] (`24 B` C representation; unsorted & duplicate
+/// indices are automatically sorted and coalesced by Cheetah).
 #[derive(Debug, Copy, Clone)]
 pub enum ParityUpdate<'a> {
     /// Compute `delta = old_data XOR new_data` and fold into parity.
@@ -292,6 +419,7 @@ pub enum ParityUpdate<'a> {
 }
 
 impl<'a> ParityUpdate<'a> {
+    #[inline]
     pub fn replace(original_index: u32, old_data: &'a [u8], new_data: &'a [u8]) -> Self {
         Self::Replace {
             original_index,
@@ -300,6 +428,7 @@ impl<'a> ParityUpdate<'a> {
         }
     }
 
+    #[inline]
     pub fn delta(original_index: u32, delta: &'a [u8]) -> Self {
         Self::Delta {
             original_index,
@@ -307,6 +436,7 @@ impl<'a> ParityUpdate<'a> {
         }
     }
 
+    #[inline]
     pub fn original_index(&self) -> u32 {
         match *self {
             Self::Replace { original_index, .. } | Self::Delta { original_index, .. } => {
@@ -316,60 +446,33 @@ impl<'a> ParityUpdate<'a> {
     }
 }
 
-static INIT_ONCE: OnceLock<Result<(), Error>> = OnceLock::new();
-
-/// Initialize Cheetah-RS (thread-safe and idempotent). Called automatically by [`Plan::new`].
-pub fn init() -> Result<(), Error> {
-    *INIT_ONCE.get_or_init(|| Error::from_raw(unsafe { sys::cheetah_init() }))
-}
-
-/// Returns `true` if Cheetah can execute on this host CPU (always `true`).
-pub fn is_supported() -> bool {
-    unsafe { sys::cheetah_is_supported() != 0 }
-}
-
 /// Returns the fastest SIMD/scalar backend supported by both this binary and host CPU.
 pub fn detected_isa() -> CpuIsa {
     CpuIsa::from_raw(unsafe { sys::cheetah_detected_isa() })
 }
 
-/// Runtime workspace alignment requirement (`64` bytes).
-pub fn alignment() -> usize {
-    unsafe { sys::cheetah_alignment() }
-}
-
-/// Universal all-field SIMD packet granularity (`64` bytes).
-pub fn granularity() -> usize {
-    unsafe { sys::cheetah_granularity() }
-}
-
-/// Enumerate all concrete CPU ISAs executable on the current host and binary.
-pub fn supported_isas() -> Result<Vec<CpuIsa>, Error> {
-    init()?;
-    let mut out = Vec::new();
+/// Enumerate every concrete [`CpuIsa`] backend supported on the current host CPU.
+pub fn available_isas() -> Vec<CpuIsa> {
+    let mut out = Vec::with_capacity(CpuIsa::ALL_CONCRETE.len());
     for &isa in &CpuIsa::ALL_CONCRETE {
-        let opts = Options::new().with_cpu_isa(isa).to_raw();
+        let raw_opts = Options::new().with_cpu_isa(isa).to_raw();
         let mut raw_plan: *mut sys::CheetahPlan = ptr::null_mut();
-        let rc = unsafe { sys::cheetah_plan_create(2, 1, 64, &opts, &mut raw_plan) };
+        let rc = unsafe { sys::cheetah_plan_create(2, 1, &raw_opts, &mut raw_plan) };
         if rc == sys::CHEETAH_SUCCESS {
             unsafe { sys::cheetah_plan_destroy(raw_plan) };
             out.push(isa);
         }
     }
-    Ok(out)
+    out
 }
 
 /// 64-byte aligned heap buffer backed by `cheetah_alloc_aligned` / `cheetah_free_aligned`.
-///
-/// Recommended for large-buffer non-temporal streaming and mandatory for C workspaces.
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,
     capacity: usize,
 }
 
-// SAFETY: AlignedBuf owns its heap allocation exclusively; &AlignedBuf yields &[u8] and
-// &mut AlignedBuf yields &mut [u8], identical to Box<[u8]>.
 unsafe impl Send for AlignedBuf {}
 unsafe impl Sync for AlignedBuf {}
 
@@ -393,23 +496,27 @@ impl AlignedBuf {
         })
     }
 
-    /// Ensure `self.len() >= min_len`, reallocating (64-byte aligned) and preserving existing
-    /// `0..self.len` prefix bytes when growing.
-    pub fn ensure_len(&mut self, min_len: usize) -> Result<(), Error> {
+    /// Grow scratch buffer capacity to `>= min_len` **without** copying previous scratch contents (`C-8`).
+    pub fn ensure_scratch(&mut self, min_len: usize) -> Result<(), Error> {
         if min_len <= self.capacity {
             self.len = self.len.max(min_len);
             return Ok(());
         }
-        let grown = Self::new(min_len)?;
-        if self.len > 0 {
-            // SAFETY: `self.ptr` is valid for `self.len` bytes, `grown.ptr` is freshly allocated
-            // for `min_len >= self.len` bytes, and the allocations do not overlap.
-            unsafe {
-                ptr::copy_nonoverlapping(self.ptr.as_ptr(), grown.ptr.as_ptr(), self.len);
-            }
+        let raw = unsafe { sys::cheetah_alloc_aligned(min_len) } as *mut u8;
+        let ptr = NonNull::new(raw).ok_or(Error::OutOfMemory)?;
+        if self.capacity > 0 {
+            unsafe { sys::cheetah_free_aligned(self.ptr.as_ptr().cast()) };
         }
-        *self = grown;
+        self.ptr = ptr;
+        self.len = min_len;
+        self.capacity = min_len;
         Ok(())
+    }
+
+    /// Ensure `self.len() >= min_len` (without redundant scratch memcpy on growth, `C-8`).
+    #[inline]
+    pub fn ensure_len(&mut self, min_len: usize) -> Result<(), Error> {
+        self.ensure_scratch(min_len)
     }
 
     #[inline]
@@ -502,24 +609,18 @@ impl fmt::Debug for AlignedBuf {
 }
 
 /// Reusable per-thread/per-call scratch state (`Send`, `!Sync`) enabling zero hot-path
-/// heap allocations across [`Plan`] calls.
-///
-/// Owns one 64-byte aligned C workspace (`AlignedBuf`) plus reusable Rust pointer/descriptor
-/// vectors stored strictly **outside** the C workspace.
+/// heap allocations across all [`Plan`] calls.
 pub struct Scratch {
     workspace: AlignedBuf,
     const_ptrs_a: Vec<*const c_void>,
     const_ptrs_b: Vec<*const c_void>,
     mut_ptrs_a: Vec<*mut c_void>,
-    mut_ptrs_b: Vec<*mut c_void>,
+    erased_u8: Vec<u8>,
     updates: Vec<sys::CheetahParityUpdate>,
     error_indices: Vec<u32>,
     _not_sync: PhantomData<*mut ()>,
 }
 
-// SAFETY: Scratch exclusively owns its heap buffers and only populates raw pointer vectors
-// transiently inside a single `&mut Scratch` FFI call (cleared before returning).
-// PhantomData<*mut ()> keeps Scratch strictly `!Sync`.
 unsafe impl Send for Scratch {}
 
 impl Default for Scratch {
@@ -529,56 +630,71 @@ impl Default for Scratch {
 }
 
 impl Scratch {
-    /// Create an empty `Scratch` (grows lazily on first use, then reuses allocations).
+    /// Construct an empty [`Scratch`] that grows lazily on first use.
     pub fn new() -> Self {
         Self {
-            workspace: AlignedBuf::new(0).expect("zero-length AlignedBuf cannot fail"),
+            workspace: AlignedBuf {
+                ptr: NonNull::dangling(),
+                len: 0,
+                capacity: 0,
+            },
             const_ptrs_a: Vec::new(),
             const_ptrs_b: Vec::new(),
             mut_ptrs_a: Vec::new(),
-            mut_ptrs_b: Vec::new(),
+            erased_u8: Vec::new(),
             updates: Vec::new(),
             error_indices: Vec::new(),
             _not_sync: PhantomData,
         }
     }
 
-    /// Pre-allocate workspace and pointer tables for `(plan, shard_bytes)` so subsequent hot-loop
-    /// calls perform zero heap allocations.
+    /// Pre-allocate all C workspace and Rust staging buffers for `plan` at `shard_bytes` (`C-8`).
     pub fn for_plan(plan: &Plan, shard_bytes: usize) -> Result<Self, Error> {
-        let mut s = Self::new();
+        Self::for_plan_ops(plan, shard_bytes, OP_ALL, plan.original_count())
+    }
+
+    /// Pre-allocate scratch for specific `op_mask` (`OP_*` bitmask) and `max_updates`.
+    pub fn for_plan_ops(
+        plan: &Plan,
+        shard_bytes: usize,
+        op_mask: u32,
+        max_updates: u32,
+    ) -> Result<Self, Error> {
+        plan.validate_shard_len(shard_bytes)?;
+        let ws_bytes = plan.scratch_bytes(shard_bytes, op_mask, max_updates)?;
         let k = plan.original_count() as usize;
         let r = plan.recovery_count() as usize;
-        let ws_need = plan
-            .encode_workspace_bytes(shard_bytes)
-            .max(plan.verify_workspace_bytes(shard_bytes))
-            .max(plan.correct_workspace_bytes(shard_bytes))
-            .max(plan.update_workspace_bytes(shard_bytes, 4.min(k as u32)));
-        s.workspace.ensure_len(ws_need)?;
-        s.const_ptrs_a.reserve(k);
-        s.const_ptrs_b.reserve(r);
-        s.mut_ptrs_a.reserve(k.max(r));
-        s.mut_ptrs_b.reserve(r);
-        s.updates.reserve(4.min(k));
-        s.error_indices.reserve(r / 2);
-        Ok(s)
+        let n = k + r;
+        let mut workspace = AlignedBuf {
+            ptr: NonNull::dangling(),
+            len: 0,
+            capacity: 0,
+        };
+        if ws_bytes > 0 {
+            workspace.ensure_scratch(ws_bytes)?;
+        }
+        Ok(Self {
+            workspace,
+            const_ptrs_a: Vec::with_capacity(n),
+            const_ptrs_b: Vec::with_capacity(r),
+            mut_ptrs_a: Vec::with_capacity(n),
+            erased_u8: Vec::with_capacity(n),
+            updates: Vec::with_capacity((max_updates as usize).min(k.min(64))),
+            error_indices: vec![0u32; r],
+            _not_sync: PhantomData,
+        })
     }
 
-    /// Ensure the 64-byte aligned C workspace has at least `min_bytes` capacity.
-    pub fn ensure_workspace(&mut self, min_bytes: usize) -> Result<(), Error> {
-        self.workspace.ensure_len(min_bytes)
+    #[inline]
+    pub fn workspace_capacity(&self) -> usize {
+        self.workspace.capacity
     }
 
-    /// Return the current allocated C workspace length in bytes.
-    pub fn workspace_len(&self) -> usize {
-        self.workspace.len()
-    }
-
-    fn clear_transient_ptrs(&mut self) {
+    fn clear_transient(&mut self) {
         self.const_ptrs_a.clear();
         self.const_ptrs_b.clear();
         self.mut_ptrs_a.clear();
-        self.mut_ptrs_b.clear();
+        self.erased_u8.clear();
         self.updates.clear();
     }
 
@@ -586,7 +702,7 @@ impl Scratch {
         if required == 0 {
             return Ok((ptr::null_mut(), 0));
         }
-        self.workspace.ensure_len(required)?;
+        self.workspace.ensure_scratch(required)?;
         Ok((self.workspace.as_mut_ptr().cast(), self.workspace.len()))
     }
 }
@@ -594,120 +710,50 @@ impl Scratch {
 impl fmt::Debug for Scratch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Scratch")
-            .field("workspace_len", &self.workspace.len())
+            .field("workspace_capacity", &self.workspace_capacity())
             .finish()
     }
 }
 
-/// RAII guard ensuring transient raw pointers in [`Scratch`] are cleared on every exit path
-/// (including early `?` error returns and unwinds).
-struct ScratchGuard<'a>(&'a mut Scratch);
-
-impl<'a> ScratchGuard<'a> {
-    #[inline]
-    fn new(scratch: &'a mut Scratch) -> Self {
-        scratch.clear_transient_ptrs();
-        Self(scratch)
-    }
-}
-
-impl Deref for ScratchGuard<'_> {
-    type Target = Scratch;
-
-    #[inline]
-    fn deref(&self) -> &Scratch {
-        self.0
-    }
-}
-
-impl DerefMut for ScratchGuard<'_> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Scratch {
-        self.0
-    }
-}
-
-impl Drop for ScratchGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        self.0.clear_transient_ptrs();
-    }
-}
-
-/// Reusable, thread-safe (`Send + Sync`) Cheetah-RS codec plan.
+/// Immutable, lock-free Reed-Solomon plan (`Send + Sync`, `CHEETAH_2.0`).
 pub struct Plan {
     raw: NonNull<sys::CheetahPlan>,
     k: u32,
     r: u32,
-    granularity: usize,
+    gran: usize,
+    _pool_owner: Option<Arc<ThreadPool>>,
 }
 
-// SAFETY: Per include/cheetah.h, a const CheetahPlan* is safe to share concurrently across threads
-// as long as each concurrent call uses disjoint Scratch/workspace and writable output buffers.
 unsafe impl Send for Plan {}
 unsafe impl Sync for Plan {}
 
-impl Drop for Plan {
-    fn drop(&mut self) {
-        unsafe { sys::cheetah_plan_destroy(self.raw.as_ptr()) };
-    }
-}
-
-impl fmt::Debug for Plan {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Plan")
-            .field("k", &self.k)
-            .field("r", &self.r)
-            .field("granularity", &self.granularity)
-            .field("engine", &self.engine())
-            .field("isa", &self.isa())
-            .field("detail", &self.engine_detail())
-            .finish()
-    }
-}
-
 impl Plan {
-    /// Create a plan with default options (`Engine::Auto`, `1` thread, `CpuIsa::Auto`).
+    /// Create an immutable [`Plan`] for `(original_count, recovery_count)` with default options
+    /// (`Engine::Auto`, `CpuIsa::Auto`, `num_threads = 1`, `hint_shard_bytes = 0`).
     pub fn new(original_count: u32, recovery_count: u32) -> Result<Self, Error> {
         Self::with_options(original_count, recovery_count, &Options::default())
     }
 
-    /// Create a plan with explicit [`Options`].
+    /// Create an immutable [`Plan`] with explicit [`Options`].
     pub fn with_options(
         original_count: u32,
         recovery_count: u32,
-        opts: &Options,
+        options: &Options,
     ) -> Result<Self, Error> {
-        Self::create(original_count, recovery_count, GRANULARITY, *opts)
-    }
-
-    /// Create a plan tuned for `shard_bytes` and explicit [`Options`].
-    pub fn create(
-        original_count: u32,
-        recovery_count: u32,
-        shard_bytes: usize,
-        opts: Options,
-    ) -> Result<Self, Error> {
-        init()?;
-        let raw_opts = opts.to_raw();
-        let mut out: *mut sys::CheetahPlan = ptr::null_mut();
+        let raw_opts = options.to_raw();
+        let mut ptr: *mut sys::CheetahPlan = ptr::null_mut();
         let rc = unsafe {
-            sys::cheetah_plan_create(
-                original_count,
-                recovery_count,
-                shard_bytes,
-                &raw_opts,
-                &mut out,
-            )
+            sys::cheetah_plan_create(original_count, recovery_count, &raw_opts, &mut ptr)
         };
         Error::from_raw(rc)?;
-        let raw = NonNull::new(out).ok_or(Error::InternalError)?;
+        let raw = NonNull::new(ptr).ok_or(Error::InternalError)?;
         let gran = unsafe { sys::cheetah_plan_granularity(raw.as_ptr()) };
         Ok(Self {
             raw,
             k: original_count,
             r: recovery_count,
-            granularity: gran.max(1),
+            gran,
+            _pool_owner: options.pool.clone(),
         })
     }
 
@@ -723,7 +769,12 @@ impl Plan {
 
     #[inline]
     pub fn total_shards(&self) -> usize {
-        self.k as usize + self.r as usize
+        (self.k as usize) + (self.r as usize)
+    }
+
+    #[inline]
+    pub fn granularity(&self) -> usize {
+        self.gran
     }
 
     #[inline]
@@ -749,44 +800,37 @@ impl Plan {
         unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("")
     }
 
-    /// Minimum shard byte-size quantum (`1` for `R==0`/`GF(2^8)`, `2` for `GF(2^16)`, `4` for `GF(2^32)`).
     #[inline]
-    pub fn granularity(&self) -> usize {
-        self.granularity
-    }
-
-    pub fn encode_workspace_bytes(&self, shard_bytes: usize) -> usize {
-        unsafe { sys::cheetah_plan_workspace_bytes(self.raw.as_ptr(), shard_bytes) }
-    }
-
-    pub fn decode_workspace_bytes(&self, shard_bytes: usize) -> usize {
-        unsafe { sys::cheetah_plan_workspace_bytes(self.raw.as_ptr(), shard_bytes) }
-    }
-
-    pub fn verify_workspace_bytes(&self, shard_bytes: usize) -> usize {
-        unsafe { sys::cheetah_plan_verify_workspace_bytes(self.raw.as_ptr(), shard_bytes) }
-    }
-
-    pub fn correct_workspace_bytes(&self, shard_bytes: usize) -> usize {
-        unsafe { sys::cheetah_plan_correct_workspace_bytes(self.raw.as_ptr(), shard_bytes) }
-    }
-
-    /// Required 64-byte aligned workspace bytes for `update_parity*` (`0` whenever `R <= 64 && num_updates <= 4`).
-    pub fn update_workspace_bytes(&self, shard_bytes: usize, num_updates: u32) -> usize {
-        unsafe {
-            sys::cheetah_plan_update_workspace_bytes(self.raw.as_ptr(), shard_bytes, num_updates)
-        }
-    }
-
     #[allow(clippy::manual_is_multiple_of)]
-    pub(crate) fn validate_shard_len(&self, shard_bytes: usize) -> Result<(), Error> {
-        if shard_bytes == 0 || shard_bytes % self.granularity != 0 {
+    pub fn validate_shard_len(&self, shard_bytes: usize) -> Result<(), Error> {
+        if shard_bytes == 0 || shard_bytes > MAX_SHARD_BYTES || (shard_bytes % self.gran) != 0 {
             return Err(Error::InvalidSize);
         }
         Ok(())
     }
 
-    /// Systematic encode from `K` read-only data slices into `R` writable parity slices.
+    /// Exact scratch workspace bytes required for `op_mask` (`OP_*` bitmask) and `max_updates`.
+    pub fn scratch_bytes(
+        &self,
+        shard_bytes: usize,
+        op_mask: u32,
+        max_updates: u32,
+    ) -> Result<usize, Error> {
+        let mut out: usize = 0;
+        let rc = unsafe {
+            sys::cheetah_plan_scratch_bytes(
+                self.raw.as_ptr(),
+                shard_bytes,
+                op_mask,
+                max_updates,
+                &mut out,
+            )
+        };
+        Error::from_raw(rc)?;
+        Ok(out)
+    }
+
+    /// Systematic encode: read `K` `data` shards and write `R` `parity` shards.
     pub fn encode<D: AsRef<[u8]>, P: AsMut<[u8]>>(
         &self,
         data: &[D],
@@ -801,11 +845,11 @@ impl Plan {
         let s = data[0].as_ref().len();
         self.validate_shard_len(s)?;
 
-        let mut scratch = ScratchGuard::new(scratch);
+        scratch.clear_transient();
         for d in data {
             let sl = d.as_ref();
             if sl.len() != s {
-                scratch.clear_transient_ptrs();
+                scratch.clear_transient();
                 return Err(Error::InvalidSize);
             }
             scratch.const_ptrs_a.push(sl.as_ptr().cast());
@@ -813,13 +857,13 @@ impl Plan {
         for p in parity.iter_mut() {
             let sl = p.as_mut();
             if sl.len() != s {
-                scratch.clear_transient_ptrs();
+                scratch.clear_transient();
                 return Err(Error::InvalidSize);
             }
             scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
         }
 
-        let req_ws = self.encode_workspace_bytes(s);
+        let req_ws = self.scratch_bytes(s, OP_ENCODE, 0)?;
         let (ws_ptr, ws_len) = scratch.workspace_args(req_ws)?;
         let par_ptr = if r == 0 {
             ptr::null()
@@ -836,12 +880,11 @@ impl Plan {
                 ws_len,
             )
         };
-        scratch.clear_transient_ptrs();
+        scratch.clear_transient();
         Error::from_raw(rc)
     }
 
-    /// Systematic encode when inputs are held as `&mut [D]` (e.g. `split_at_mut` on `&mut [&mut [u8]]`),
-    /// avoiding any temporary pointer `Vec` allocation.
+    /// Systematic encode when inputs are held as `&mut [D]` (`split_at_mut`).
     pub fn encode_mut_inputs<D: AsMut<[u8]>, P: AsMut<[u8]>>(
         &self,
         data: &mut [D],
@@ -856,11 +899,11 @@ impl Plan {
         let s = data[0].as_mut().len();
         self.validate_shard_len(s)?;
 
-        let mut scratch = ScratchGuard::new(scratch);
+        scratch.clear_transient();
         for d in data.iter_mut() {
             let sl = d.as_mut();
             if sl.len() != s {
-                scratch.clear_transient_ptrs();
+                scratch.clear_transient();
                 return Err(Error::InvalidSize);
             }
             scratch.const_ptrs_a.push(sl.as_ptr().cast());
@@ -868,13 +911,13 @@ impl Plan {
         for p in parity.iter_mut() {
             let sl = p.as_mut();
             if sl.len() != s {
-                scratch.clear_transient_ptrs();
+                scratch.clear_transient();
                 return Err(Error::InvalidSize);
             }
             scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
         }
 
-        let req_ws = self.encode_workspace_bytes(s);
+        let req_ws = self.scratch_bytes(s, OP_ENCODE, 0)?;
         let (ws_ptr, ws_len) = scratch.workspace_args(req_ws)?;
         let par_ptr = if r == 0 {
             ptr::null()
@@ -891,267 +934,12 @@ impl Plan {
                 ws_len,
             )
         };
-        scratch.clear_transient_ptrs();
+        scratch.clear_transient();
         Error::from_raw(rc)
     }
 
-    /// Erasure decode recovering lost original (data) shards into `out_data[i]` where `data[i]` is `None`.
-    pub fn decode<D: AsRef<[u8]>, P: AsRef<[u8]>, OD: AsMut<[u8]>>(
-        &self,
-        data: &[Option<D>],
-        parity: &[Option<P>],
-        out_data: &mut [Option<OD>],
-        scratch: &mut Scratch,
-    ) -> Result<(), Error> {
-        self.decode_inner::<D, P, OD, &mut [u8]>(data, parity, out_data, None, scratch)
-    }
-
-    /// Erasure decode recovering both lost original shards and lost parity shards (`CHEETAH_DECODE_ALL`).
-    pub fn decode_all<D: AsRef<[u8]>, P: AsRef<[u8]>, OD: AsMut<[u8]>, OP: AsMut<[u8]>>(
-        &self,
-        data: &[Option<D>],
-        parity: &[Option<P>],
-        out_data: &mut [Option<OD>],
-        out_parity: &mut [Option<OP>],
-        scratch: &mut Scratch,
-    ) -> Result<(), Error> {
-        self.decode_inner(data, parity, out_data, Some(out_parity), scratch)
-    }
-
-    fn decode_inner<D: AsRef<[u8]>, P: AsRef<[u8]>, OD: AsMut<[u8]>, OP: AsMut<[u8]>>(
-        &self,
-        data: &[Option<D>],
-        parity: &[Option<P>],
-        out_data: &mut [Option<OD>],
-        mut out_parity: Option<&mut [Option<OP>]>,
-        scratch: &mut Scratch,
-    ) -> Result<(), Error> {
-        let decode_all = out_parity.is_some();
-        let k = self.k as usize;
-        let r = self.r as usize;
-        if data.len() != k
-            || parity.len() != r
-            || out_data.len() != k
-            || out_parity.as_ref().is_some_and(|op| op.len() != r)
-        {
-            return Err(Error::InvalidCounts);
-        }
-
-        // Determine uniform shard length across all present inputs and required outputs.
-        let mut shard_len: Option<usize> = None;
-        let mut check_len = |n: usize| -> Result<(), Error> {
-            match shard_len {
-                None => {
-                    shard_len = Some(n);
-                    Ok(())
-                }
-                Some(prev) if prev == n => Ok(()),
-                Some(_) => Err(Error::InvalidSize),
-            }
-        };
-
-        let mut scratch = ScratchGuard::new(scratch);
-        let mut missing_d = 0usize;
-        let mut missing_p = 0usize;
-
-        for (i, slot) in data.iter().enumerate() {
-            match slot {
-                Some(buf) => {
-                    let sl = buf.as_ref();
-                    check_len(sl.len())?;
-                    scratch.const_ptrs_a.push(sl.as_ptr().cast());
-                    scratch.mut_ptrs_a.push(ptr::null_mut());
-                }
-                None => {
-                    missing_d += 1;
-                    scratch.const_ptrs_a.push(ptr::null());
-                    match out_data[i].as_mut() {
-                        Some(out) => {
-                            let sl = out.as_mut();
-                            check_len(sl.len())?;
-                            scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
-                        }
-                        None => {
-                            scratch.clear_transient_ptrs();
-                            return Err(Error::InvalidArgument);
-                        }
-                    }
-                }
-            }
-        }
-
-        for (j, slot) in parity.iter().enumerate() {
-            match slot {
-                Some(buf) => {
-                    let sl = buf.as_ref();
-                    check_len(sl.len())?;
-                    scratch.const_ptrs_b.push(sl.as_ptr().cast());
-                    scratch.mut_ptrs_b.push(ptr::null_mut());
-                }
-                None => {
-                    missing_p += 1;
-                    scratch.const_ptrs_b.push(ptr::null());
-                    if let Some(op) = out_parity.as_deref_mut() {
-                        match op[j].as_mut() {
-                            Some(out) => {
-                                let sl = out.as_mut();
-                                check_len(sl.len())?;
-                                scratch.mut_ptrs_b.push(sl.as_mut_ptr().cast());
-                            }
-                            None => {
-                                scratch.clear_transient_ptrs();
-                                return Err(Error::InvalidArgument);
-                            }
-                        }
-                    } else {
-                        scratch.mut_ptrs_b.push(ptr::null_mut());
-                    }
-                }
-            }
-        }
-
-        let s = match shard_len {
-            Some(n) => n,
-            None => {
-                scratch.clear_transient_ptrs();
-                return Err(Error::InvalidSize);
-            }
-        };
-        if let Err(e) = self.validate_shard_len(s) {
-            scratch.clear_transient_ptrs();
-            return Err(e);
-        }
-        if missing_d + missing_p > r {
-            scratch.clear_transient_ptrs();
-            return Err(Error::NeedMoreData);
-        }
-
-        let req_ws = self.decode_workspace_bytes(s);
-        let (ws_ptr, ws_len) = scratch.workspace_args(req_ws)?;
-        let par_in_ptr = if r == 0 {
-            ptr::null()
-        } else {
-            scratch.const_ptrs_b.as_ptr()
-        };
-        let par_out_ptr = if !decode_all || r == 0 {
-            ptr::null()
-        } else {
-            scratch.mut_ptrs_b.as_ptr()
-        };
-        let flags = if decode_all {
-            sys::CHEETAH_DECODE_ALL
-        } else {
-            sys::CHEETAH_DECODE_DATA_ONLY
-        };
-        let rc = unsafe {
-            sys::cheetah_plan_decode_ex(
-                self.raw.as_ptr(),
-                s,
-                scratch.const_ptrs_a.as_ptr(),
-                par_in_ptr,
-                scratch.mut_ptrs_a.as_ptr(),
-                par_out_ptr,
-                flags,
-                ws_ptr,
-                ws_len,
-            )
-        };
-        scratch.clear_transient_ptrs();
-        Error::from_raw(rc)
-    }
-
-    /// Zero-allocation in-place erasure reconstruction directly into `shards[0..K+R]` buffers.
-    ///
-    /// Slots where `present[i] == true` are read-only surviving shards; slots where
-    /// `present[i] == false` are overwritten with the reconstructed shards.
-    pub fn reconstruct_in_place<T: AsMut<[u8]>>(
-        &self,
-        shards: &mut [T],
-        present: &[bool],
-        recover_parity: bool,
-        scratch: &mut Scratch,
-    ) -> Result<(), Error> {
-        let k = self.k as usize;
-        let r = self.r as usize;
-        if shards.len() != k + r || present.len() != k + r {
-            return Err(Error::InvalidCounts);
-        }
-        let s = shards[0].as_mut().len();
-        self.validate_shard_len(s)?;
-
-        let mut scratch = ScratchGuard::new(scratch);
-        let mut missing_total = 0usize;
-        for (idx, shard) in shards.iter_mut().enumerate() {
-            let sl = shard.as_mut();
-            if sl.len() != s {
-                scratch.clear_transient_ptrs();
-                return Err(Error::InvalidSize);
-            }
-            if idx < k {
-                if present[idx] {
-                    scratch.const_ptrs_a.push(sl.as_ptr().cast());
-                    scratch.mut_ptrs_a.push(ptr::null_mut());
-                } else {
-                    missing_total += 1;
-                    scratch.const_ptrs_a.push(ptr::null());
-                    scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
-                }
-            } else if present[idx] {
-                scratch.const_ptrs_b.push(sl.as_ptr().cast());
-                scratch.mut_ptrs_b.push(ptr::null_mut());
-            } else {
-                missing_total += 1;
-                scratch.const_ptrs_b.push(ptr::null());
-                if recover_parity {
-                    scratch.mut_ptrs_b.push(sl.as_mut_ptr().cast());
-                } else {
-                    scratch.mut_ptrs_b.push(ptr::null_mut());
-                }
-            }
-        }
-        if missing_total > r {
-            scratch.clear_transient_ptrs();
-            return Err(Error::NeedMoreData);
-        }
-
-        let req_ws = self.decode_workspace_bytes(s);
-        let (ws_ptr, ws_len) = scratch.workspace_args(req_ws)?;
-        let par_in_ptr = if r == 0 {
-            ptr::null()
-        } else {
-            scratch.const_ptrs_b.as_ptr()
-        };
-        let par_out_ptr = if !recover_parity || r == 0 {
-            ptr::null()
-        } else {
-            scratch.mut_ptrs_b.as_ptr()
-        };
-        let flags = if recover_parity {
-            sys::CHEETAH_DECODE_ALL
-        } else {
-            sys::CHEETAH_DECODE_DATA_ONLY
-        };
-        let rc = unsafe {
-            sys::cheetah_plan_decode_ex(
-                self.raw.as_ptr(),
-                s,
-                scratch.const_ptrs_a.as_ptr(),
-                par_in_ptr,
-                scratch.mut_ptrs_a.as_ptr(),
-                par_out_ptr,
-                flags,
-                ws_ptr,
-                ws_len,
-            )
-        };
-        scratch.clear_transient_ptrs();
-        Error::from_raw(rc)
-    }
-
-    /// Fast intact-stripe parity verification.
-    ///
-    /// Returns `Ok(true)` if parity matches, `Ok(false)` if corruption is detected
-    /// (`CHEETAH_DATA_CORRUPTED`), or `Err(...)` for invalid arguments/unsupported configurations.
+    /// Intact-stripe verification (`C-33`): returns `Ok(true)` if valid codeword, `Ok(false)` if
+    /// corrupted, or `Err(...)` on invalid arguments / `R == 0` (`Unsupported`).
     pub fn verify<D: AsRef<[u8]>, P: AsRef<[u8]>>(
         &self,
         data: &[D],
@@ -1163,17 +951,22 @@ impl Plan {
         if data.len() != k || parity.len() != r {
             return Err(Error::InvalidCounts);
         }
-        if r == 0 {
-            return Err(Error::Unsupported);
-        }
         let s = data[0].as_ref().len();
         self.validate_shard_len(s)?;
+        if r == 0 {
+            for d in data {
+                if d.as_ref().len() != s {
+                    return Err(Error::InvalidSize);
+                }
+            }
+            return Err(Error::Unsupported);
+        }
 
-        let mut scratch = ScratchGuard::new(scratch);
+        scratch.clear_transient();
         for d in data {
             let sl = d.as_ref();
             if sl.len() != s {
-                scratch.clear_transient_ptrs();
+                scratch.clear_transient();
                 return Err(Error::InvalidSize);
             }
             scratch.const_ptrs_a.push(sl.as_ptr().cast());
@@ -1181,367 +974,385 @@ impl Plan {
         for p in parity {
             let sl = p.as_ref();
             if sl.len() != s {
-                scratch.clear_transient_ptrs();
+                scratch.clear_transient();
                 return Err(Error::InvalidSize);
             }
             scratch.const_ptrs_b.push(sl.as_ptr().cast());
         }
 
-        let req_ws = self.verify_workspace_bytes(s);
+        let req_ws = self.scratch_bytes(s, OP_VERIFY, 0)?;
         let (ws_ptr, ws_len) = scratch.workspace_args(req_ws)?;
+        let mut valid: u8 = 0;
         let rc = unsafe {
             sys::cheetah_plan_verify(
                 self.raw.as_ptr(),
                 s,
                 scratch.const_ptrs_a.as_ptr(),
                 scratch.const_ptrs_b.as_ptr(),
+                &mut valid,
                 ws_ptr,
                 ws_len,
             )
         };
-        scratch.clear_transient_ptrs();
-        match rc {
-            sys::CHEETAH_SUCCESS => Ok(true),
-            sys::CHEETAH_DATA_CORRUPTED => Ok(false),
-            other => {
-                Error::from_raw(other)?;
-                Ok(true)
-            }
-        }
+        scratch.clear_transient();
+        Error::from_raw(rc)?;
+        Ok(valid != 0)
     }
 
-    /// Read-only shard-level error location (`Shard-EC`) across intact or partially erased stripes.
-    pub fn locate_errors<D: AsRef<[u8]>, P: AsRef<[u8]>>(
+    /// Unified in-place erasure recovery over `shards[0..K+R]` and `erased[0..K+R]` (`true = erased`).
+    ///
+    /// When `recover_parity == false`, only erased data slots (`0..K`) are written (erased parity
+    /// slots `K..K+R` may even be empty slices!).
+    pub fn recover<T: AsMut<[u8]>>(
         &self,
-        data: &[Option<D>],
-        parity: &[Option<P>],
+        shards: &mut [T],
+        erased: &[bool],
+        recover_parity: bool,
         scratch: &mut Scratch,
-    ) -> Result<ErrorReport, Error> {
+    ) -> Result<(), Error> {
+        let flags = if recover_parity {
+            RECOVER_ALL
+        } else {
+            RECOVER_DATA_ONLY
+        };
+        self.recover_with_flags(shards, erased, flags, scratch)
+    }
+
+    /// Unified erasure recovery accepting explicit `RECOVER_* | FLAG_PREVALIDATED` flags.
+    pub fn recover_with_flags<T: AsMut<[u8]>>(
+        &self,
+        shards: &mut [T],
+        erased: &[bool],
+        recover_flags: u32,
+        scratch: &mut Scratch,
+    ) -> Result<(), Error> {
         let k = self.k as usize;
         let r = self.r as usize;
-        if data.len() != k || parity.len() != r {
+        let n = k + r;
+        if shards.len() != n || erased.len() != n {
             return Err(Error::InvalidCounts);
+        }
+        if (recover_flags & !(RECOVER_ALL | FLAG_PREVALIDATED)) != 0 {
+            return Err(Error::InvalidArgument);
+        }
+
+        // Unified C-5 preflight order:
+        // (1) Validate present shard lengths against each other.
+        let mut present_len: Option<usize> = None;
+        let mut missing_total = 0usize;
+        for (i, is_er) in erased.iter().copied().enumerate() {
+            if is_er {
+                missing_total += 1;
+            } else {
+                let len_i = shards[i].as_mut().len();
+                self.validate_shard_len(len_i)?;
+                if let Some(prev) = present_len {
+                    if len_i != prev {
+                        return Err(Error::InvalidSize);
+                    }
+                } else {
+                    present_len = Some(len_i);
+                }
+            }
+        }
+        // (2) Check missing > R BEFORE destination checks (handles R==0 & all-erased NeedMoreData!).
+        if missing_total > r {
+            return Err(Error::NeedMoreData);
+        }
+        let s = match present_len {
+            Some(v) => v,
+            None => return Err(Error::NeedMoreData),
+        };
+
+        // (3) Stage pointers & validate writable destination lengths.
+        let rec_all = (recover_flags & RECOVER_ALL) != 0;
+        scratch.clear_transient();
+        for (i, sh) in shards.iter_mut().enumerate() {
+            let is_er = erased[i];
+            scratch.erased_u8.push(u8::from(is_er));
+            if !is_er || i < k || rec_all {
+                let sl = sh.as_mut();
+                if sl.len() != s {
+                    scratch.clear_transient();
+                    return Err(Error::InvalidSize);
+                }
+                scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
+            } else {
+                scratch.mut_ptrs_a.push(ptr::null_mut());
+            }
+        }
+
+        let req_ws = self.scratch_bytes(s, OP_RECOVER, 0)?;
+        let (ws_ptr, ws_len) = scratch.workspace_args(req_ws)?;
+        let rc = unsafe {
+            sys::cheetah_plan_recover(
+                self.raw.as_ptr(),
+                s,
+                scratch.mut_ptrs_a.as_ptr(),
+                scratch.erased_u8.as_ptr(),
+                recover_flags,
+                ws_ptr,
+                ws_len,
+            )
+        };
+        scratch.clear_transient();
+        Error::from_raw(rc)
+    }
+
+    /// Zero-allocation read-only error location writing discovered corrupted indices into caller
+    /// `out_indices` (`C-31`).
+    ///
+    /// `erased` may be empty (`&[]`) when no shards are erased, or length `K + R` (`true = erased`).
+    /// Erased slots in `shards` are never read and may be empty slices.
+    pub fn locate_into<S: AsRef<[u8]>>(
+        &self,
+        shards: &[S],
+        erased: &[bool],
+        out_indices: &mut [u32],
+        scratch: &mut Scratch,
+    ) -> Result<LocateSummary, Error> {
+        let k = self.k as usize;
+        let r = self.r as usize;
+        let n = k + r;
+        if shards.len() != n || (!erased.is_empty() && erased.len() != n) {
+            return Err(Error::InvalidCounts);
+        }
+
+        // Unified C-5 preflight order:
+        let mut present_len: Option<usize> = None;
+        let mut missing_total = 0usize;
+        for i in 0..n {
+            let is_er = !erased.is_empty() && erased[i];
+            if is_er {
+                missing_total += 1;
+            } else {
+                let len_i = shards[i].as_ref().len();
+                self.validate_shard_len(len_i)?;
+                if let Some(prev) = present_len {
+                    if len_i != prev {
+                        return Err(Error::InvalidSize);
+                    }
+                } else {
+                    present_len = Some(len_i);
+                }
+            }
+        }
+        if missing_total > r {
+            return Err(Error::NeedMoreData);
         }
         if r == 0 {
             return Err(Error::Unsupported);
         }
+        let s = present_len.ok_or(Error::NeedMoreData)?;
 
-        let mut shard_len: Option<usize> = None;
-        let mut scratch = ScratchGuard::new(scratch);
-        for slot in data {
-            match slot {
-                Some(buf) => {
-                    let sl = buf.as_ref();
-                    match shard_len {
-                        None => shard_len = Some(sl.len()),
-                        Some(prev) if prev == sl.len() => {}
-                        Some(_) => {
-                            scratch.clear_transient_ptrs();
-                            return Err(Error::InvalidSize);
-                        }
-                    }
-                    scratch.const_ptrs_a.push(sl.as_ptr().cast());
-                }
-                None => scratch.const_ptrs_a.push(ptr::null()),
-            }
-        }
-        for slot in parity {
-            match slot {
-                Some(buf) => {
-                    let sl = buf.as_ref();
-                    match shard_len {
-                        None => shard_len = Some(sl.len()),
-                        Some(prev) if prev == sl.len() => {}
-                        Some(_) => {
-                            scratch.clear_transient_ptrs();
-                            return Err(Error::InvalidSize);
-                        }
-                    }
-                    scratch.const_ptrs_b.push(sl.as_ptr().cast());
-                }
-                None => scratch.const_ptrs_b.push(ptr::null()),
+        scratch.clear_transient();
+        for i in 0..n {
+            let is_er = !erased.is_empty() && erased[i];
+            scratch.erased_u8.push(u8::from(is_er));
+            if is_er {
+                scratch.const_ptrs_a.push(ptr::null());
+            } else {
+                scratch.const_ptrs_a.push(shards[i].as_ref().as_ptr().cast());
             }
         }
 
-        let s = match shard_len {
-            Some(n) => n,
-            None => {
-                scratch.clear_transient_ptrs();
-                return Err(Error::InvalidSize);
-            }
-        };
-        if let Err(e) = self.validate_shard_len(s) {
-            scratch.clear_transient_ptrs();
-            return Err(e);
-        }
-
-        let max_loc = r / 2;
-        scratch.error_indices.resize(max_loc, 0);
-        let mut raw_report = sys::CheetahErrorReport {
-            struct_size: size_of::<sys::CheetahErrorReport>() as u32,
-            max_locations: max_loc as u32,
+        let max_loc = u32::try_from(out_indices.len().min(u32::MAX as usize)).unwrap_or(u32::MAX);
+        let mut raw_rep = sys::CheetahErrorReport {
             error_indices: if max_loc == 0 {
                 ptr::null_mut()
             } else {
-                scratch.error_indices.as_mut_ptr()
+                out_indices.as_mut_ptr()
             },
+            max_locations: max_loc,
             num_errors: 0,
             num_erasures: 0,
             flags_out: 0,
         };
-
-        let req_ws = self.correct_workspace_bytes(s);
+        let req_ws = self.scratch_bytes(s, OP_LOCATE, 0)?;
         let (ws_ptr, ws_len) = scratch.workspace_args(req_ws)?;
         let rc = unsafe {
             sys::cheetah_plan_locate(
                 self.raw.as_ptr(),
                 s,
                 scratch.const_ptrs_a.as_ptr(),
-                scratch.const_ptrs_b.as_ptr(),
-                &mut raw_report,
+                if erased.is_empty() {
+                    ptr::null()
+                } else {
+                    scratch.erased_u8.as_ptr()
+                },
+                &mut raw_rep,
                 ws_ptr,
                 ws_len,
             )
         };
-        scratch.clear_transient_ptrs();
+        scratch.clear_transient();
         Error::from_raw(rc)?;
-
-        let written = (raw_report.num_errors as usize).min(max_loc);
-        Ok(ErrorReport {
-            error_indices: scratch.error_indices[..written].to_vec(),
-            num_errors: raw_report.num_errors,
-            num_erasures: raw_report.num_erasures,
-            truncated: (raw_report.flags_out & sys::CHEETAH_REPORT_TRUNCATED) != 0,
+        let written = (raw_rep.num_errors as usize).min(max_loc as usize);
+        Ok(LocateSummary {
+            written,
+            num_errors: raw_rep.num_errors,
+            num_erasures: raw_rep.num_erasures,
+            truncated: (raw_rep.flags_out & sys::CHEETAH_REPORT_TRUNCATED) != 0,
         })
     }
 
-    /// Atomic shard-level errors-and-erasures self-healing directly in place across `shards[0..K+R]`.
+    /// Zero-allocation read-only error location borrowing `error_indices: &'s [u32]` directly
+    /// from `scratch` (`0` `.to_vec()` heap allocations, `C-8`).
+    pub fn locate<'s, S: AsRef<[u8]>>(
+        &self,
+        shards: &[S],
+        erased: &[bool],
+        scratch: &'s mut Scratch,
+    ) -> Result<LocateReport<'s>, Error> {
+        let r = self.r as usize;
+        if scratch.error_indices.len() < r {
+            scratch.error_indices.resize(r, 0);
+        }
+        // Split borrow: temporarily take error_indices buffer so locate_into can use scratch.
+        let mut idx_buf = std::mem::take(&mut scratch.error_indices);
+        let res = self.locate_into(shards, erased, &mut idx_buf[..r], scratch);
+        scratch.error_indices = idx_buf;
+        let summary = res?;
+        Ok(LocateReport {
+            error_indices: &scratch.error_indices[..summary.written],
+            num_errors: summary.num_errors,
+            num_erasures: summary.num_erasures,
+            truncated: summary.truncated,
+        })
+    }
+
+    /// Zero-allocation joint errors-and-erasures correction over `shards[0..K+R]` and
+    /// `erased[0..K+R]` (`true = erased`), borrowing `error_indices: &'s [u32]` from `scratch` (`C-8`, `C-29`).
     ///
-    /// Slots where `present[i] == true` are surviving shards (repaired in place if silently
-    /// corrupted); slots where `present[i] == false` are erasures reconstructed directly into
-    /// `shards[i]`. On any error (including [`Error::Uncorrectable`]), zero shard bytes are modified.
-    pub fn correct_in_place<T: AsMut<[u8]>>(
+    /// Pass `CORRECT_DATA_ONLY`, `CORRECT_ALL`, optionally OR'd with `CORRECT_COLLABORATIVE_IRS`
+    /// (solves up to `e <= R - s - 1` beyond half-distance) and/or `FLAG_PREVALIDATED`.
+    pub fn correct<'s, T: AsMut<[u8]>>(
         &self,
         shards: &mut [T],
-        present: &[bool],
-        correct_parity: bool,
-        scratch: &mut Scratch,
-    ) -> Result<ErrorReport, Error> {
+        erased: &[bool],
+        correct_flags: u32,
+        scratch: &'s mut Scratch,
+    ) -> Result<LocateReport<'s>, Error> {
         let k = self.k as usize;
         let r = self.r as usize;
-        if shards.len() != k + r || present.len() != k + r {
+        let n = k + r;
+        if shards.len() != n || (!erased.is_empty() && erased.len() != n) {
             return Err(Error::InvalidCounts);
+        }
+        let allowed = CORRECT_ALL | CORRECT_COLLABORATIVE_IRS | FLAG_PREVALIDATED;
+        if (correct_flags & !allowed) != 0 {
+            return Err(Error::InvalidArgument);
+        }
+
+        // Unified C-5 preflight order:
+        let mut present_len: Option<usize> = None;
+        let mut missing_total = 0usize;
+        for i in 0..n {
+            let is_er = !erased.is_empty() && erased[i];
+            if is_er {
+                missing_total += 1;
+            } else {
+                let len_i = shards[i].as_mut().len();
+                self.validate_shard_len(len_i)?;
+                if let Some(prev) = present_len {
+                    if len_i != prev {
+                        return Err(Error::InvalidSize);
+                    }
+                } else {
+                    present_len = Some(len_i);
+                }
+            }
+        }
+        if missing_total > r {
+            return Err(Error::NeedMoreData);
         }
         if r == 0 {
             return Err(Error::Unsupported);
         }
-        let s = shards[0].as_mut().len();
-        self.validate_shard_len(s)?;
+        let s = present_len.ok_or(Error::NeedMoreData)?;
 
-        // Reuse scratch's four pointer vectors:
-        //   const_ptrs_a -> original_data (*mut c_void cast)
-        //   const_ptrs_b -> recovery_data (*mut c_void cast)
-        //   mut_ptrs_a   -> recovered_original
-        //   mut_ptrs_b   -> recovered_recovery
-        let mut scratch = ScratchGuard::new(scratch);
-        for (idx, shard) in shards.iter_mut().enumerate() {
-            let sl = shard.as_mut();
-            if sl.len() != s {
-                scratch.clear_transient_ptrs();
-                return Err(Error::InvalidSize);
-            }
-            if idx < k {
-                if present[idx] {
-                    scratch.const_ptrs_a.push(sl.as_mut_ptr().cast());
-                    scratch.mut_ptrs_a.push(ptr::null_mut());
-                } else {
-                    scratch.const_ptrs_a.push(ptr::null());
-                    scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
+        let corr_all = (correct_flags & CORRECT_ALL) != 0;
+        scratch.clear_transient();
+        for (i, sh) in shards.iter_mut().enumerate() {
+            let is_er = !erased.is_empty() && erased[i];
+            scratch.erased_u8.push(u8::from(is_er));
+            if !is_er || i < k || corr_all {
+                let sl = sh.as_mut();
+                if sl.len() != s {
+                    scratch.clear_transient();
+                    return Err(Error::InvalidSize);
                 }
-            } else if present[idx] {
-                scratch.const_ptrs_b.push(sl.as_mut_ptr().cast());
-                scratch.mut_ptrs_b.push(ptr::null_mut());
+                scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
             } else {
-                scratch.const_ptrs_b.push(ptr::null());
-                if correct_parity {
-                    scratch.mut_ptrs_b.push(sl.as_mut_ptr().cast());
-                } else {
-                    scratch.mut_ptrs_b.push(ptr::null_mut());
-                }
+                scratch.mut_ptrs_a.push(ptr::null_mut());
             }
         }
 
-        let max_loc = r / 2;
-        scratch.error_indices.resize(max_loc, 0);
-        let mut raw_report = sys::CheetahErrorReport {
-            struct_size: size_of::<sys::CheetahErrorReport>() as u32,
-            max_locations: max_loc as u32,
+        if scratch.error_indices.len() < r {
+            scratch.error_indices.resize(r, 0);
+        }
+        let max_loc = u32::try_from(r).unwrap_or(u32::MAX);
+        let mut raw_rep = sys::CheetahErrorReport {
             error_indices: if max_loc == 0 {
                 ptr::null_mut()
             } else {
                 scratch.error_indices.as_mut_ptr()
             },
+            max_locations: max_loc,
             num_errors: 0,
             num_erasures: 0,
             flags_out: 0,
         };
-
-        let req_ws = self.correct_workspace_bytes(s);
-        let (ws_ptr, ws_len) = scratch.workspace_args(req_ws)?;
-        let flags = if correct_parity {
-            sys::CHEETAH_CORRECT_ALL
-        } else {
-            sys::CHEETAH_CORRECT_DATA_ONLY
-        };
+        let req_ws = self.scratch_bytes(s, OP_CORRECT, 0)?;
+        let (ws_ptr, ws_len) = self_ws_for_correct(scratch, req_ws)?;
         let rc = unsafe {
             sys::cheetah_plan_correct(
                 self.raw.as_ptr(),
                 s,
-                scratch.const_ptrs_a.as_ptr() as *const *mut c_void,
-                scratch.const_ptrs_b.as_ptr() as *const *mut c_void,
                 scratch.mut_ptrs_a.as_ptr(),
-                if correct_parity {
-                    scratch.mut_ptrs_b.as_ptr()
-                } else {
+                if erased.is_empty() {
                     ptr::null()
+                } else {
+                    scratch.erased_u8.as_ptr()
                 },
-                flags,
-                &mut raw_report,
+                correct_flags,
+                &mut raw_rep,
                 ws_ptr,
                 ws_len,
             )
         };
-        scratch.clear_transient_ptrs();
+        scratch.clear_transient();
         Error::from_raw(rc)?;
-
-        let written = (raw_report.num_errors as usize).min(max_loc);
-        Ok(ErrorReport {
-            error_indices: scratch.error_indices[..written].to_vec(),
-            num_errors: raw_report.num_errors,
-            num_erasures: raw_report.num_erasures,
-            truncated: (raw_report.flags_out & sys::CHEETAH_REPORT_TRUNCATED) != 0,
+        let written = (raw_rep.num_errors as usize).min(r);
+        Ok(LocateReport {
+            error_indices: &scratch.error_indices[..written],
+            num_errors: raw_rep.num_errors,
+            num_erasures: raw_rep.num_erasures,
+            truncated: (raw_rep.flags_out & sys::CHEETAH_REPORT_TRUNCATED) != 0,
         })
     }
 
-    /// Incremental `O(R * S)` single-shard replacement parity update (`CHEETAH_1.1`).
+    /// Unified incremental `O(U * R * S)` parity update (`C-27`).
     ///
-    /// Updates `parity[r] ^= G[r, original_index] * (old_data XOR new_data)` for all `r in 0..R`.
+    /// Accepts 1 or up to `K` [`ParityUpdate`] items (`Replace` and/or `Delta`) in arbitrary
+    /// order; unsorted and duplicate `original_index` entries are automatically sorted and
+    /// coalesced with zero heap allocations.
     pub fn update_parity<P: AsMut<[u8]>>(
-        &self,
-        original_index: u32,
-        old_data: &[u8],
-        new_data: &[u8],
-        parity: &mut [P],
-        scratch: &mut Scratch,
-    ) -> Result<(), Error> {
-        let r = self.r as usize;
-        if parity.len() != r {
-            return Err(Error::InvalidCounts);
-        }
-        let s = old_data.len();
-        if new_data.len() != s {
-            return Err(Error::InvalidSize);
-        }
-        self.validate_shard_len(s)?;
-
-        let mut scratch = ScratchGuard::new(scratch);
-        for p in parity.iter_mut() {
-            let sl = p.as_mut();
-            if sl.len() != s {
-                scratch.clear_transient_ptrs();
-                return Err(Error::InvalidSize);
-            }
-            scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
-        }
-
-        let req_ws = self.update_workspace_bytes(s, 1);
-        let (ws_ptr, ws_len) = scratch.workspace_args(req_ws)?;
-        let par_ptr = if r == 0 {
-            ptr::null()
-        } else {
-            scratch.mut_ptrs_a.as_ptr()
-        };
-        let rc = unsafe {
-            sys::cheetah_plan_update_parity(
-                self.raw.as_ptr(),
-                s,
-                original_index,
-                old_data.as_ptr().cast(),
-                new_data.as_ptr().cast(),
-                par_ptr,
-                ws_ptr,
-                ws_len,
-            )
-        };
-        scratch.clear_transient_ptrs();
-        Error::from_raw(rc)
-    }
-
-    /// Incremental `O(R * S)` single-shard precomputed-delta parity update (`CHEETAH_1.1`).
-    ///
-    /// Updates `parity[r] ^= G[r, original_index] * delta` for all `r in 0..R`.
-    pub fn update_parity_delta<P: AsMut<[u8]>>(
-        &self,
-        original_index: u32,
-        delta: &[u8],
-        parity: &mut [P],
-        scratch: &mut Scratch,
-    ) -> Result<(), Error> {
-        let r = self.r as usize;
-        if parity.len() != r {
-            return Err(Error::InvalidCounts);
-        }
-        let s = delta.len();
-        self.validate_shard_len(s)?;
-
-        let mut scratch = ScratchGuard::new(scratch);
-        for p in parity.iter_mut() {
-            let sl = p.as_mut();
-            if sl.len() != s {
-                scratch.clear_transient_ptrs();
-                return Err(Error::InvalidSize);
-            }
-            scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
-        }
-
-        let req_ws = self.update_workspace_bytes(s, 1);
-        let (ws_ptr, ws_len) = scratch.workspace_args(req_ws)?;
-        let par_ptr = if r == 0 {
-            ptr::null()
-        } else {
-            scratch.mut_ptrs_a.as_ptr()
-        };
-        let rc = unsafe {
-            sys::cheetah_plan_update_parity_delta(
-                self.raw.as_ptr(),
-                s,
-                original_index,
-                delta.as_ptr().cast(),
-                par_ptr,
-                ws_ptr,
-                ws_len,
-            )
-        };
-        scratch.clear_transient_ptrs();
-        Error::from_raw(rc)
-    }
-
-    /// Fused multi-shard batch parity update (`CHEETAH_1.1`).
-    ///
-    /// `updates` MUST be sorted in strictly ascending `original_index` order (`O(U)` duplicate rejection).
-    pub fn update_parity_batch<P: AsMut<[u8]>>(
         &self,
         updates: &[ParityUpdate<'_>],
         parity: &mut [P],
         scratch: &mut Scratch,
     ) -> Result<(), Error> {
+        let k = self.k as usize;
         let r = self.r as usize;
         if parity.len() != r {
             return Err(Error::InvalidCounts);
         }
+        if updates.len() > k {
+            return Err(Error::InvalidArgument);
+        }
         let u = u32::try_from(updates.len()).map_err(|_| Error::InvalidArgument)?;
 
-        // Determine shard length from first update or first parity slice.
         let shard_len: Option<usize> = match updates.first() {
             Some(ParityUpdate::Replace { old_data, .. }) => Some(old_data.len()),
             Some(ParityUpdate::Delta { delta, .. }) => Some(delta.len()),
@@ -1549,71 +1360,64 @@ impl Plan {
         };
         let s = match shard_len {
             Some(n) => n,
-            None => {
-                // Both updates and parity are empty (U == 0, R == 0): valid no-op.
-                return Ok(());
-            }
+            None => return Ok(()),
         };
         self.validate_shard_len(s)?;
 
-        let mut scratch = ScratchGuard::new(scratch);
+        scratch.clear_transient();
         for upd in updates {
-            let desc = match *upd {
+            match *upd {
                 ParityUpdate::Replace {
                     original_index,
                     old_data,
                     new_data,
                 } => {
                     if old_data.len() != s || new_data.len() != s {
-                        scratch.clear_transient_ptrs();
+                        scratch.clear_transient();
                         return Err(Error::InvalidSize);
                     }
-                    sys::CheetahParityUpdate {
-                        struct_size: size_of::<sys::CheetahParityUpdate>(),
-                        original_index,
-                        kind: sys::CHEETAH_UPDATE_REPLACE,
-                        flags: 0,
-                        reserved: 0,
+                    if original_index >= self.k {
+                        scratch.clear_transient();
+                        return Err(Error::InvalidArgument);
+                    }
+                    scratch.updates.push(sys::CheetahParityUpdate {
                         old_data: old_data.as_ptr().cast(),
                         new_data: new_data.as_ptr().cast(),
-                        delta: ptr::null(),
-                    }
+                        original_index,
+                    });
                 }
                 ParityUpdate::Delta {
                     original_index,
                     delta,
                 } => {
                     if delta.len() != s {
-                        scratch.clear_transient_ptrs();
+                        scratch.clear_transient();
                         return Err(Error::InvalidSize);
                     }
-                    sys::CheetahParityUpdate {
-                        struct_size: size_of::<sys::CheetahParityUpdate>(),
-                        original_index,
-                        kind: sys::CHEETAH_UPDATE_DELTA,
-                        flags: 0,
-                        reserved: 0,
-                        old_data: ptr::null(),
-                        new_data: ptr::null(),
-                        delta: delta.as_ptr().cast(),
+                    if original_index >= self.k {
+                        scratch.clear_transient();
+                        return Err(Error::InvalidArgument);
                     }
+                    scratch.updates.push(sys::CheetahParityUpdate {
+                        old_data: ptr::null(),
+                        new_data: delta.as_ptr().cast(),
+                        original_index,
+                    });
                 }
-            };
-            scratch.updates.push(desc);
+            }
         }
-
         for p in parity.iter_mut() {
             let sl = p.as_mut();
             if sl.len() != s {
-                scratch.clear_transient_ptrs();
+                scratch.clear_transient();
                 return Err(Error::InvalidSize);
             }
             scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
         }
 
-        let req_ws = self.update_workspace_bytes(s, u);
+        let req_ws = self.scratch_bytes(s, OP_UPDATE, u)?;
         let (ws_ptr, ws_len) = scratch.workspace_args(req_ws)?;
-        let upd_ptr = if updates.is_empty() {
+        let upd_ptr = if u == 0 {
             ptr::null()
         } else {
             scratch.updates.as_ptr()
@@ -1624,18 +1428,42 @@ impl Plan {
             scratch.mut_ptrs_a.as_ptr()
         };
         let rc = unsafe {
-            sys::cheetah_plan_update_parity_batch(
+            sys::cheetah_plan_update_parity(
                 self.raw.as_ptr(),
                 s,
-                u,
                 upd_ptr,
+                u,
                 par_ptr,
                 ws_ptr,
                 ws_len,
             )
         };
-        scratch.clear_transient_ptrs();
+        scratch.clear_transient();
         Error::from_raw(rc)
+    }
+}
+
+#[inline]
+fn self_ws_for_correct(scratch: &mut Scratch, req_ws: usize) -> Result<(*mut c_void, usize), Error> {
+    scratch.workspace_args(req_ws)
+}
+
+impl Drop for Plan {
+    fn drop(&mut self) {
+        unsafe { sys::cheetah_plan_destroy(self.raw.as_ptr()) };
+    }
+}
+
+impl fmt::Debug for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Plan")
+            .field("k", &self.k)
+            .field("r", &self.r)
+            .field("granularity", &self.gran)
+            .field("engine", &self.engine())
+            .field("isa", &self.isa())
+            .field("num_threads", &self.num_threads())
+            .finish()
     }
 }
 
@@ -1643,530 +1471,293 @@ impl Plan {
 mod tests {
     use super::*;
     use crate::compat::ShredCoder;
-    use std::sync::Arc;
     use std::thread;
 
-    fn assert_send<T: Send>() {}
-    fn assert_sync<T: Sync>() {}
-
-    #[test]
-    fn test_send_sync_bounds() {
-        assert_send::<Plan>();
-        assert_sync::<Plan>();
-        assert_send::<AlignedBuf>();
-        assert_sync::<AlignedBuf>();
-        assert_send::<Scratch>();
-        assert_send::<ShredCoder>();
-        assert_sync::<ShredCoder>();
+    fn fill_det(buf: &mut [u8], idx: usize, salt: u64) {
+        let mut x = (idx as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(salt ^ 0xBF58_476D_1CE4_E5B9);
+        for b in buf.iter_mut() {
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^= x >> 27;
+            *b = (x & 0xFF) as u8;
+        }
     }
 
     #[test]
-    fn test_granularity_and_zero_workspace_contract() {
-        let p_gf8 = Plan::new(32, 32).unwrap();
-        assert_eq!(p_gf8.granularity(), 1);
-        assert_eq!(p_gf8.update_workspace_bytes(1228, 1), 0);
-        assert_eq!(p_gf8.update_workspace_bytes(1228, 4), 0);
+    fn c3_dynamic_hint_and_shared_thread_pool_concurrency() {
+        let pool = Arc::new(ThreadPool::new(4, SPIN_HOLD_OFF).expect("pool"));
+        assert!(pool.num_threads() >= 1);
 
-        let p_r0 = Plan::new(8, 0).unwrap();
-        assert_eq!(p_r0.granularity(), 1);
-        assert_eq!(p_r0.update_workspace_bytes(123, 1), 0);
-
-        let p_gf16 = Plan::new(300, 20).unwrap();
-        assert_eq!(p_gf16.granularity(), 2);
-        assert_eq!(p_gf16.update_workspace_bytes(1026, 1), 0);
-        assert_eq!(p_gf16.update_workspace_bytes(1025, 1), 0); // odd size invalid for GF16
-
-        let p_gf32 = Plan::new(65_537, 4).unwrap();
-        assert_eq!(p_gf32.granularity(), 4);
-        assert_eq!(p_gf32.update_workspace_bytes(132, 1), 0);
-    }
-
-    #[test]
-    fn test_concurrent_shared_plan_encode_verify() {
-        let k = 16u32;
-        let r = 4u32;
-        let s = 4096usize;
-        let plan = Arc::new(
-            Plan::create(k, r, s, Options::new().with_num_threads(2)).unwrap(),
-        );
+        // C-3: default Options uses hint_shard_bytes == 0 and honours num_threads > 1!
+        let opts_a = Options::new().with_pool(Arc::clone(&pool));
+        let opts_b = Options::new()
+            .with_engine(Engine::PhiLch16)
+            .with_pool(Arc::clone(&pool));
+        let plan_a = Arc::new(Plan::with_options(16, 4, &opts_a).expect("plan_a"));
+        let plan_b = Arc::new(Plan::with_options(32, 8, &opts_b).expect("plan_b"));
 
         let mut handles = Vec::new();
-        for tid in 0..4u8 {
-            let p = Arc::clone(&plan);
+        for tid in 0..8usize {
+            let pa = Arc::clone(&plan_a);
+            let pb = Arc::clone(&plan_b);
             handles.push(thread::spawn(move || {
-                let mut scratch = Scratch::for_plan(&p, s).unwrap();
-                for iter in 0..8u8 {
-                    let orig: Vec<AlignedBuf> = (0..k as usize)
-                        .map(|i| {
-                            let mut b = AlignedBuf::new(s).unwrap();
-                            for (j, byte) in b.as_mut_slice().iter_mut().enumerate() {
-                                *byte = ((tid as usize * 53 + iter as usize * 29 + i * 17 + j) & 0xFF) as u8;
-                            }
-                            b
-                        })
-                        .collect();
-                    let mut parity: Vec<AlignedBuf> = (0..r).map(|_| AlignedBuf::new(s).unwrap()).collect();
-                    p.encode(&orig, &mut parity, &mut scratch).unwrap();
-                    assert!(p.verify(&orig, &parity, &mut scratch).unwrap());
-                }
+                let pl = if (tid & 1) == 0 { &pa } else { &pb };
+                let k = pl.original_count() as usize;
+                let r = pl.recovery_count() as usize;
+                let s = 4096usize;
+                let mut sc = Scratch::for_plan(pl, s).expect("scratch");
+                let mut shards: Vec<Vec<u8>> = (0..(k + r))
+                    .map(|i| {
+                        let mut v = vec![0u8; s];
+                        if i < k {
+                            fill_det(&mut v, i, (tid as u64) * 97 + 1);
+                        }
+                        v
+                    })
+                    .collect();
+                let (d_mut, p_mut) = shards.split_at_mut(k);
+                pl.encode_mut_inputs(d_mut, p_mut, &mut sc).expect("encode");
+                let golden = shards.clone();
+
+                let (d_ro, p_ro) = shards.split_at(k);
+                assert!(pl.verify(d_ro, p_ro, &mut sc).expect("verify"));
+
+                let mut erased = vec![false; k + r];
+                let lost = tid % k;
+                erased[lost] = true;
+                shards[lost].fill(0xAA);
+                pl.recover(&mut shards, &erased, false, &mut sc)
+                    .expect("recover");
+                assert_eq!(shards[lost], golden[lost]);
             }));
         }
         for h in handles {
-            h.join().unwrap();
+            h.join().expect("thread join");
         }
     }
 
     #[test]
-    fn test_solana_agave_unaligned_odd_s_and_shred_coder() {
-        let k = 32usize;
-        let r = 32usize;
-        let coder = ShredCoder::new(k, r).unwrap();
-        assert_eq!(coder.granularity(), 1);
+    fn c5_preflight_precedence_and_c8_scratch_validation() {
+        let p_r0 = Plan::new(4, 0).expect("4+0");
+        assert_eq!(
+            Scratch::for_plan(&p_r0, 0).unwrap_err(),
+            Error::InvalidSize
+        );
+        let mut sc = Scratch::new();
+        let mut shards: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; 64]).collect();
 
-        for (case_idx, &s) in [923usize, 987usize, 1228usize].iter().enumerate() {
-            let offset = [1usize, 3usize, 7usize][case_idx];
-            // Allocate deliberately unaligned slabs (+1, +3, +7 byte offsets).
-            let mut backing: Vec<AlignedBuf> = (0..(k + r))
-                .map(|i| {
-                    let mut v = AlignedBuf::new(offset + s + 8).unwrap();
-                    if i < k {
-                        let sl = v.as_mut_slice();
-                        for j in 0..s {
-                            sl[offset + j] = ((i * 41 + j * 13 + s + 7) & 0xFF) as u8;
-                        }
-                    }
-                    v
-                })
-                .collect();
+        // C-5: R == 0 with missing > 0 -> NeedMoreData (NOT Unsupported!)
+        let erased_one = [true, false, false, false];
+        assert_eq!(
+            p_r0.recover(&mut shards, &erased_one, false, &mut sc)
+                .unwrap_err(),
+            Error::NeedMoreData
+        );
+        assert_eq!(
+            p_r0.locate(&shards, &erased_one, &mut sc).unwrap_err(),
+            Error::NeedMoreData
+        );
+        assert_eq!(
+            p_r0.correct(&mut shards, &erased_one, CORRECT_DATA_ONLY, &mut sc)
+                .unwrap_err(),
+            Error::NeedMoreData
+        );
 
-            let mut slices: Vec<&mut [u8]> = backing
-                .iter_mut()
-                .map(|v| &mut v.as_mut_slice()[offset..offset + s])
-                .collect();
-            assert_eq!((slices[0].as_ptr() as usize) % 64, offset % 64);
+        // C-5: R == 0 intact (missing == 0) -> Unsupported on verify/locate/correct
+        let intact = [false; 4];
+        assert_eq!(
+            p_r0.verify(&shards, &[] as &[&[u8]], &mut sc).unwrap_err(),
+            Error::Unsupported
+        );
+        assert_eq!(
+            p_r0.locate(&shards, &intact, &mut sc).unwrap_err(),
+            Error::Unsupported
+        );
+        assert_eq!(
+            p_r0.correct(&mut shards, &intact, CORRECT_DATA_ONLY, &mut sc)
+                .unwrap_err(),
+            Error::Unsupported
+        );
 
-            coder.encode(&mut slices).unwrap();
-            let ro_refs: Vec<&[u8]> = slices.iter().map(|sl| &**sl).collect();
-            assert!(coder.verify(&ro_refs).unwrap());
+        // C-5: All-erased stripe (even with empty destination buffers!) -> NeedMoreData (NOT InvalidSize!)
+        let p42 = Plan::new(4, 2).expect("4+2");
+        let mut empty_shards: Vec<Vec<u8>> = (0..6).map(|_| Vec::new()).collect();
+        let all_erased = [true; 6];
+        assert_eq!(
+            p42.recover(&mut empty_shards, &all_erased, false, &mut sc)
+                .unwrap_err(),
+            Error::NeedMoreData
+        );
+        assert_eq!(
+            p42.locate(&empty_shards, &all_erased, &mut sc).unwrap_err(),
+            Error::NeedMoreData
+        );
 
-            let orig_copy: Vec<Vec<u8>> = slices.iter().map(|sl| sl.to_vec()).collect();
-
-            // Erase 32 mixed shards (16 data + 16 parity) and recover in place.
-            let mut present = vec![true; k + r];
-            for i in 0..16 {
-                present[i * 2] = false;
-                slices[i * 2].fill(0xAA);
-                present[k + i * 2 + 1] = false;
-                slices[k + i * 2 + 1].fill(0x55);
-            }
-            coder.reconstruct_in_place(&mut slices, &present, true).unwrap();
-            for i in 0..(k + r) {
-                assert_eq!(slices[i], orig_copy[i].as_slice(), "mismatch at shard {i} for S={s}");
-            }
-        }
+        // C-8: Scratch::for_plan validates granularity (GF(2^16) rejects odd S=63)
+        let p16 = Plan::with_options(260, 8, &Options::new().with_engine(Engine::PhiLch16))
+            .expect("p16");
+        assert_eq!(p16.granularity(), 2);
+        assert_eq!(
+            Scratch::for_plan(&p16, 63).unwrap_err(),
+            Error::InvalidSize
+        );
     }
 
     #[test]
-    fn test_update_parity_single_delta_and_batch() {
-        let k = 32usize;
-        let r = 32usize;
-        let s = 1228usize;
-        let plan = Plan::new(k as u32, r as u32).unwrap();
-        let mut scratch = Scratch::for_plan(&plan, s).unwrap();
-
-        let mut data: Vec<Vec<u8>> = (0..k)
-            .map(|i| (0..s).map(|j| ((i * 29 + j * 17 + 3) & 0xFF) as u8).collect())
-            .collect();
-        let mut parity: Vec<Vec<u8>> = (0..r).map(|_| vec![0u8; s]).collect();
-        plan.encode(&data, &mut parity, &mut scratch).unwrap();
-
-        // 1. Single-shard replace on shred 7.
-        let old7 = data[7].clone();
-        let new7: Vec<u8> = (0..s).map(|j| ((j * 71 + 19) & 0xFF) as u8).collect();
-        plan.update_parity(7, &old7, &new7, &mut parity, &mut scratch)
-            .unwrap();
-        data[7] = new7;
-
-        let mut ref_parity: Vec<Vec<u8>> = (0..r).map(|_| vec![0u8; s]).collect();
-        plan.encode(&data, &mut ref_parity, &mut scratch).unwrap();
-        assert_eq!(parity, ref_parity, "single update_parity mismatch vs fresh encode");
-
-        // 2. Single-shard delta on shred 13.
-        let delta13: Vec<u8> = (0..s).map(|j| ((j * 11 + 5) & 0xFF) as u8).collect();
-        plan.update_parity_delta(13, &delta13, &mut parity, &mut scratch)
-            .unwrap();
-        for (dst, &d) in data[13].iter_mut().zip(delta13.iter()) {
-            *dst ^= d;
-        }
-        plan.encode(&data, &mut ref_parity, &mut scratch).unwrap();
-        assert_eq!(parity, ref_parity, "update_parity_delta mismatch vs fresh encode");
-
-        // 3. Fused batch U=4 mixed REPLACE + DELTA at {2, 9, 19, 31}.
-        let old2 = data[2].clone();
-        let new2: Vec<u8> = (0..s).map(|j| ((j * 3 + 91) & 0xFF) as u8).collect();
-        let delta9: Vec<u8> = (0..s).map(|j| ((j * 5 + 47) & 0xFF) as u8).collect();
-        let old19 = data[19].clone();
-        let new19: Vec<u8> = (0..s).map(|j| ((j * 7 + 13) & 0xFF) as u8).collect();
-        let delta31: Vec<u8> = (0..s).map(|j| ((j * 19 + 23) & 0xFF) as u8).collect();
-
-        let batch = [
-            ParityUpdate::replace(2, &old2, &new2),
-            ParityUpdate::delta(9, &delta9),
-            ParityUpdate::replace(19, &old19, &new19),
-            ParityUpdate::delta(31, &delta31),
-        ];
-        plan.update_parity_batch(&batch, &mut parity, &mut scratch)
-            .unwrap();
-
-        data[2] = new2;
-        for (dst, &d) in data[9].iter_mut().zip(delta9.iter()) {
-            *dst ^= d;
-        }
-        data[19] = new19;
-        for (dst, &d) in data[31].iter_mut().zip(delta31.iter()) {
-            *dst ^= d;
-        }
-        plan.encode(&data, &mut ref_parity, &mut scratch).unwrap();
-        assert_eq!(parity, ref_parity, "update_parity_batch mismatch vs fresh encode");
-    }
-
-    #[test]
-    fn test_shard_ec_unaligned_16_plus_6() {
-        let k = 16usize;
+    fn shard_ec_borrowed_locate_into_collaborative_irs_and_unsorted_updates() {
+        let k = 10usize;
         let r = 6usize;
-        let s = 987usize;
-        let plan = Plan::new(k as u32, r as u32).unwrap();
-        let mut scratch = Scratch::for_plan(&plan, s).unwrap();
+        let s = 333usize; // non-64B arbitrary 1B shard length
+        let plan = Plan::new(k as u32, r as u32).expect("10+6");
+        let mut sc = Scratch::for_plan(&plan, s).expect("scratch");
 
-        let mut backing: Vec<Vec<u8>> = (0..(k + r))
+        let mut shards: Vec<Vec<u8>> = (0..(k + r))
             .map(|i| {
-                let mut v = vec![0u8; 3 + s + 5];
+                let mut v = vec![0u8; s];
                 if i < k {
-                    for j in 0..s {
-                        v[3 + j] = ((i * 31 + j * 7 + 11) & 0xFF) as u8;
-                    }
+                    fill_det(&mut v, i, 4242);
                 }
                 v
             })
             .collect();
-        let mut shards: Vec<&mut [u8]> = backing.iter_mut().map(|v| &mut v[3..3 + s]).collect();
-        let (d_mut, p_mut) = shards.split_at_mut(k);
-        plan.encode_mut_inputs(d_mut, p_mut, &mut scratch).unwrap();
-
-        let golden: Vec<Vec<u8>> = shards.iter().map(|sl| sl.to_vec()).collect();
-
-        // Inject 2 silent corruptions (data[4], parity[2] => shard index 18).
-        shards[4][17] ^= 0xFF;
-        shards[k + 2][986] ^= 0x5A;
-
-        let d_ro: Vec<&[u8]> = shards[..k].iter().map(|sl| &**sl).collect();
-        let p_ro: Vec<&[u8]> = shards[k..].iter().map(|sl| &**sl).collect();
-        assert!(!plan.verify(&d_ro, &p_ro, &mut scratch).unwrap());
-
-        let d_opt: Vec<Option<&[u8]>> = d_ro.iter().copied().map(Some).collect();
-        let p_opt: Vec<Option<&[u8]>> = p_ro.iter().copied().map(Some).collect();
-        let loc = plan.locate_errors(&d_opt, &p_opt, &mut scratch).unwrap();
-        assert_eq!(loc.error_indices, vec![4, (k + 2) as u32]);
-        assert_eq!(loc.num_erasures, 0);
-
-        let present = vec![true; k + r];
-        let rep = plan
-            .correct_in_place(&mut shards, &present, true, &mut scratch)
-            .unwrap();
-        assert_eq!(rep.error_indices, vec![4, (k + 2) as u32]);
-        for i in 0..(k + r) {
-            assert_eq!(shards[i], golden[i].as_slice());
+        {
+            let (dm, pm) = shards.split_at_mut(k);
+            plan.encode_mut_inputs(dm, pm, &mut sc).expect("encode");
         }
-    }
 
-    // Minimal pure-std SHA-256 + JSON helpers for golden wire vector certification.
-    fn sha256_hex(data: &[u8]) -> String {
-        const K: [u32; 64] = [
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-            0xc67178f2,
+        // Unsorted + duplicate-index mixed Replace/Delta parity update (C-27)!
+        let old7 = shards[7].clone();
+        let mut new7 = vec![0u8; s];
+        fill_det(&mut new7, 7, 9001);
+        shards[7].copy_from_slice(&new7);
+
+        let mut dlt2 = vec![0u8; s];
+        fill_det(&mut dlt2, 2, 9002);
+        for (dst, &d) in shards[2].iter_mut().zip(dlt2.iter()) {
+            *dst ^= d;
+        }
+
+        let mut dlt7_dup = vec![0u8; s];
+        fill_det(&mut dlt7_dup, 7, 9003);
+        for (dst, &d) in shards[7].iter_mut().zip(dlt7_dup.iter()) {
+            *dst ^= d;
+        }
+
+        let updates = [
+            ParityUpdate::replace(7, &old7, &new7),
+            ParityUpdate::delta(2, &dlt2),
+            ParityUpdate::delta(7, &dlt7_dup),
         ];
-        let mut h: [u32; 8] = [
-            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-            0x5be0cd19,
-        ];
-        let bit_len = (data.len() as u64) * 8;
-        let mut msg = data.to_vec();
-        msg.push(0x80);
-        while (msg.len() % 64) != 56 {
-            msg.push(0);
-        }
-        msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.chunks_exact(64) {
-            let mut w = [0u32; 64];
-            for i in 0..16 {
-                w[i] = u32::from_be_bytes(chunk[4 * i..4 * i + 4].try_into().unwrap());
-            }
-            for i in 16..64 {
-                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-                w[i] = w[i - 16]
-                    .wrapping_add(s0)
-                    .wrapping_add(w[i - 7])
-                    .wrapping_add(s1);
-            }
-            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-            for i in 0..64 {
-                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-                let ch = (e & f) ^ ((!e) & g);
-                let t1 = hh
-                    .wrapping_add(s1)
-                    .wrapping_add(ch)
-                    .wrapping_add(K[i])
-                    .wrapping_add(w[i]);
-                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-                let maj = (a & b) ^ (a & c) ^ (b & c);
-                let t2 = s0.wrapping_add(maj);
-                hh = g;
-                g = f;
-                f = e;
-                e = d.wrapping_add(t1);
-                d = c;
-                c = b;
-                b = a;
-                a = t1.wrapping_add(t2);
-            }
-            for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-                *dst = dst.wrapping_add(add);
+        plan.update_parity(&updates, &mut shards[k..], &mut sc)
+            .expect("unsorted+dup update_parity");
+        assert!(plan
+            .verify(&shards[..k], &shards[k..], &mut sc)
+            .expect("verify after update"));
+        let golden = shards.clone();
+
+        // Corrupt 3 shards (2e = 6 <= R): test locate_into AND borrowed locate + correct
+        for &slot in &[1usize, 8, 14] {
+            for (b, byte) in shards[slot].iter_mut().enumerate() {
+                *byte ^= (0x51 + slot + b) as u8;
             }
         }
-        let mut out = String::with_capacity(64);
-        for word in h {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "{word:08x}");
+        assert!(!plan
+            .verify(&shards[..k], &shards[k..], &mut sc)
+            .expect("verify corrupt"));
+
+        let mut out_idx = [0u32; 8];
+        let sum = plan
+            .locate_into(&shards, &[], &mut out_idx, &mut sc)
+            .expect("locate_into");
+        assert_eq!(sum.num_errors, 3);
+        assert_eq!(&out_idx[..sum.written], &[1, 8, 14]);
+
+        {
+            let rep = plan.locate(&shards, &[], &mut sc).expect("locate");
+            assert_eq!(rep.error_indices, &[1, 8, 14]);
         }
-        out
-    }
-
-    fn extract_json_str<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
-        let needle = format!("\"{key}\"");
-        let pos = obj.find(&needle)?;
-        let rest = &obj[pos + needle.len()..];
-        let colon = rest.find(':')?;
-        let after = rest[colon + 1..].trim_start();
-        let after = after.strip_prefix('"')?;
-        let end = after.find('"')?;
-        Some(&after[..end])
-    }
-
-    fn extract_json_u64(obj: &str, key: &str) -> Option<u64> {
-        let needle = format!("\"{key}\"");
-        let pos = obj.find(&needle)?;
-        let rest = &obj[pos + needle.len()..];
-        let colon = rest.find(':')?;
-        let after = rest[colon + 1..].trim_start();
-        let end = after
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(after.len());
-        after[..end].parse().ok()
-    }
-
-    fn engine_from_name(name: &str) -> Engine {
-        match name {
-            "DIRECT" => Engine::Direct,
-            "GF256_LCH" => Engine::Gf256Lch,
-            "TOWER_LCH" => Engine::TowerLch,
-            _ => Engine::Auto,
+        {
+            let rep = plan
+                .correct(&mut shards, &[], CORRECT_ALL, &mut sc)
+                .expect("correct");
+            assert_eq!(rep.error_indices, &[1, 8, 14]);
         }
-    }
+        assert_eq!(shards, golden);
 
-    #[test]
-    fn test_frozen_v2_golden_wire_vectors() {
-        let isas = supported_isas().unwrap();
-        assert!(!isas.is_empty());
-
-        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let vec_path = manifest_dir.join("../../../tests/wire_vectors.json");
-        let raw = std::fs::read_to_string(&vec_path)
-            .expect("failed to read ../../../tests/wire_vectors.json");
-
-        let vec_start = raw.find("\"vectors\"").expect("missing vectors key");
-        let arr_start = raw[vec_start..].find('[').unwrap() + vec_start + 1;
-        let arr_end = raw.rfind(']').unwrap();
-        let body = &raw[arr_start..arr_end];
-
-        let mut count = 0usize;
-        let mut cursor = 0usize;
-        while let Some(rel_open) = body[cursor..].find('{') {
-            let open = cursor + rel_open;
-            let close = body[open..].find('}').expect("unclosed vector object") + open;
-            let obj = &body[open..=close];
-            cursor = close + 1;
-
-            let name = extract_json_str(obj, "name").unwrap();
-            let engine = engine_from_name(extract_json_str(obj, "engine").unwrap());
-            let expected_resolved = extract_json_str(obj, "resolved_engine").unwrap();
-            let k = extract_json_u64(obj, "k").unwrap() as u32;
-            let r = extract_json_u64(obj, "r").unwrap() as u32;
-            let s = extract_json_u64(obj, "shard_bytes").unwrap() as usize;
-            let seed = extract_json_u64(obj, "seed").unwrap() as u32;
-            let expected_sha256 = extract_json_str(obj, "parity_sha256").unwrap();
-
-            let orig: Vec<AlignedBuf> = (0..k as usize)
-                .map(|i| {
-                    let mut b = AlignedBuf::new(s).unwrap();
-                    for (j, byte) in b.as_mut_slice().iter_mut().enumerate() {
-                        *byte = ((i * 37 + j * 13 + seed as usize) & 0xFF) as u8;
-                    }
-                    b
-                })
-                .collect();
-
-            for &isa in &isas {
-                let plan = Plan::create(
-                    k,
-                    r,
-                    s,
-                    Options::new().with_engine(engine).with_cpu_isa(isa),
+        // Corrupt 5 shards (e = 5 = R - 1 > R/2): Collaborative IRS (C-18)!
+        for (t, &slot) in [0usize, 3, 5, 9, 13].iter().enumerate() {
+            fill_det(&mut shards[slot], slot, 0xDEAD_0000 + t as u64);
+        }
+        assert_eq!(
+            plan.correct(&mut shards, &[], CORRECT_ALL, &mut sc)
+                .unwrap_err(),
+            Error::Uncorrectable
+        );
+        {
+            let rep = plan
+                .correct(
+                    &mut shards,
+                    &[],
+                    CORRECT_ALL | CORRECT_COLLABORATIVE_IRS,
+                    &mut sc,
                 )
-                .unwrap();
-                assert_eq!(plan.engine().name(), expected_resolved, "vector {name} isa {isa}");
+                .expect("collaborative IRS");
+            assert_eq!(rep.error_indices, &[0, 3, 5, 9, 13]);
+        }
+        assert_eq!(shards, golden);
+    }
 
-                let mut scratch = Scratch::for_plan(&plan, s).unwrap();
-                let mut parity: Vec<AlignedBuf> = (0..r).map(|_| AlignedBuf::new(s).unwrap()).collect();
-                plan.encode(&orig, &mut parity, &mut scratch).unwrap();
-                assert!(plan.verify(&orig, &parity, &mut scratch).unwrap());
 
-                let mut got = Vec::with_capacity(r as usize * s);
-                for p in &parity {
-                    got.extend_from_slice(p);
+    #[test]
+    fn ffi_result_engine_isa_enum_parity_with_c_header() {
+        let pairs = [
+            (Error::NeedMoreData, "CHEETAH_NEED_MORE_DATA"),
+            (Error::InvalidArgument, "CHEETAH_INVALID_ARGUMENT"),
+            (Error::InvalidCounts, "CHEETAH_INVALID_COUNTS"),
+            (Error::InvalidSize, "CHEETAH_INVALID_SIZE"),
+            (Error::BadAlignment, "CHEETAH_BAD_ALIGNMENT"),
+            (Error::WorkspaceTooSmall, "CHEETAH_WORKSPACE_TOO_SMALL"),
+            (Error::Unsupported, "CHEETAH_UNSUPPORTED"),
+            (Error::PlatformUnsupported, "CHEETAH_PLATFORM_UNSUPPORTED"),
+            (Error::OutOfMemory, "CHEETAH_OUT_OF_MEMORY"),
+            (Error::InternalError, "CHEETAH_INTERNAL_ERROR"),
+            (Error::Uncorrectable, "CHEETAH_UNCORRECTABLE"),
+        ];
+        for (err, expected) in pairs {
+            assert_eq!(err.to_string(), expected);
+        }
+        assert_eq!(Engine::PhiLch16.name(), "PHILCH16");
+        assert_eq!(Engine::PhiLch32.name(), "PHILCH32");
+        assert_eq!(CpuIsa::NeonSha3.name(), "NEON_SHA3");
+        assert_eq!(CpuIsa::Sve2.name(), "SVE2");
+    }
+
+    #[test]
+    fn shred_coder_solana_923b_roundtrip() {
+        let coder = ShredCoder::new(32, 32).expect("32+32");
+        let s = 923usize;
+        let mut stripe: Vec<Vec<u8>> = (0..64)
+            .map(|i| {
+                let mut v = vec![0u8; s];
+                if i < 32 {
+                    fill_det(&mut v, i, 123);
                 }
-                assert_eq!(
-                    sha256_hex(&got),
-                    expected_sha256,
-                    "golden SHA-256 mismatch for {name} on {isa}"
-                );
-            }
-            count += 1;
-        }
-        assert_eq!(count, 11, "expected all 11 golden wire vectors");
-    }
-
-    #[test]
-    fn test_shred_coder_reconstruct_zero_missing_enforces_granularity() {
-        let coder = crate::compat::ShredCoder::new(260, 4).expect("GF16 ShredCoder");
-        assert_eq!(coder.plan().granularity(), 2);
-        let mut odd_shards: Vec<Option<Vec<u8>>> = (0..264).map(|_| Some(vec![0u8; 3])).collect();
-        assert_eq!(
-            coder.reconstruct(&mut odd_shards),
-            Err(Error::InvalidSize)
-        );
-    }
-
-    #[test]
-    fn test_aligned_buf_ensure_len_preserves_prefix() {
-        let mut buf = AlignedBuf::new(67).expect("alloc 67 B");
-        for (i, b) in buf.as_mut_slice().iter_mut().enumerate() {
-            *b = ((i * 29 + 11) & 0xFF) as u8;
-        }
-        let expected_prefix = buf.as_slice().to_vec();
-        buf.ensure_len(513).expect("grow to 513 B");
-        assert_eq!(buf.len(), 513);
-        assert_eq!(&buf.as_slice()[..67], expected_prefix.as_slice());
-        assert!(buf.as_slice()[67..].iter().all(|&x| x == 0));
-    }
-
-    #[test]
-    fn test_scratch_guard_clears_transient_ptrs_on_early_error_and_r1_correct() {
-        let plan = Plan::new(4, 1).expect("4+1 RAID-5 plan");
-        let mut scratch = Scratch::new();
-
-        // Trigger mismatched shard length mid-iteration in decode and verify transient vectors are cleared.
-        let d0 = vec![0x11u8; 64];
-        let d1 = vec![0x22u8; 64];
-        let d2 = vec![0x33u8; 32]; // mismatched!
-        let data = [Some(d0.as_slice()), None, Some(d2.as_slice()), Some(d1.as_slice())];
-        let p0 = vec![0x44u8; 64];
-        let parity = [Some(p0.as_slice())];
-        let mut out1 = vec![0u8; 64];
-        let mut out_data: [Option<&mut [u8]>; 4] = [None, Some(out1.as_mut_slice()), None, None];
-        assert_eq!(
-            plan.decode(&data, &parity, &mut out_data, &mut scratch),
-            Err(Error::InvalidSize)
-        );
-        assert!(scratch.const_ptrs_a.is_empty());
-        assert!(scratch.mut_ptrs_a.is_empty());
-
-        // Exercise R=1 (max_loc = r / 2 == 0) correct_in_place with 1 known erasure (2*0 + 1 <= 1).
-        let s = 97usize;
-        let orig: Vec<Vec<u8>> = (0..4)
-            .map(|i| (0..s).map(|j| ((i * 43 + j * 7 + 3) & 0xFF) as u8).collect())
+                v
+            })
             .collect();
-        let mut par = vec![vec![0u8; s]; 1];
-        plan.encode(&orig, &mut par, &mut scratch).unwrap();
+        coder.encode(&mut stripe).expect("encode");
+        assert!(coder.verify(&stripe).expect("verify"));
+        let golden = stripe.clone();
 
-        let mut stripe: Vec<Vec<u8>> = orig.clone();
-        stripe.push(par[0].clone());
-        stripe[2].fill(0xEE);
-        let present = [true, true, false, true, true];
-        let rep = plan
-            .correct_in_place(&mut stripe, &present, true, &mut scratch)
-            .expect("R=1 erasure recovery via correct_in_place");
-        assert_eq!(rep.num_errors, 0);
-        assert_eq!(rep.num_erasures, 1);
-        assert_eq!(stripe[2], orig[2]);
-    }
-
-    #[test]
-    fn test_update_parity_single_delta_and_batch_matches_full_encode() {
-        for &(k, r, s) in &[(10u32, 4u32, 923usize), (16, 6, 307), (300, 20, 514)] {
-            let plan = Plan::create(k, r, s, Options::default()).unwrap();
-            let mut scratch = Scratch::for_plan(&plan, s).unwrap();
-            let mut data: Vec<Vec<u8>> = (0..k as usize)
-                .map(|i| (0..s).map(|j| ((i * 31 + j * 17 + 5) & 0xFF) as u8).collect())
-                .collect();
-            let mut parity: Vec<Vec<u8>> = (0..r as usize).map(|_| vec![0u8; s]).collect();
-            plan.encode(&data, &mut parity, &mut scratch).unwrap();
-
-            // 1. update_parity (single replacement)
-            let new0: Vec<u8> = (0..s).map(|j| ((j * 53 + 99) & 0xFF) as u8).collect();
-            plan.update_parity(0, &data[0], &new0, &mut parity, &mut scratch).unwrap();
-            data[0] = new0;
-
-            // 2. update_parity_delta (single precomputed XOR delta)
-            let new3: Vec<u8> = (0..s).map(|j| ((j * 71 + 19) & 0xFF) as u8).collect();
-            let delta3: Vec<u8> = data[3].iter().zip(&new3).map(|(a, b)| a ^ b).collect();
-            plan.update_parity_delta(3, &delta3, &mut parity, &mut scratch).unwrap();
-            data[3] = new3;
-
-            // 3. update_parity_batch (mixed Replace + Delta in ascending index order)
-            let idx_a = 1usize;
-            let idx_b = (k as usize) - 1;
-            let new_a: Vec<u8> = (0..s).map(|j| ((j * 13 + 211) & 0xFF) as u8).collect();
-            let new_b: Vec<u8> = (0..s).map(|j| ((j * 97 + 43) & 0xFF) as u8).collect();
-            let delta_b: Vec<u8> = data[idx_b].iter().zip(&new_b).map(|(a, b)| a ^ b).collect();
-            {
-                let batch = [
-                    ParityUpdate::Replace {
-                        original_index: idx_a as u32,
-                        old_data: &data[idx_a],
-                        new_data: &new_a,
-                    },
-                    ParityUpdate::Delta {
-                        original_index: idx_b as u32,
-                        delta: &delta_b,
-                    },
-                ];
-                plan.update_parity_batch(&batch, &mut parity, &mut scratch).unwrap();
-            }
-            data[idx_a] = new_a;
-            data[idx_b] = new_b;
-
-            let mut expected_parity: Vec<Vec<u8>> = (0..r as usize).map(|_| vec![0u8; s]).collect();
-            plan.encode(&data, &mut expected_parity, &mut scratch).unwrap();
-            assert_eq!(parity, expected_parity, "mismatch for {k}+{r} S={s}");
+        let mut opt_stripe: Vec<Option<Vec<u8>>> = stripe.into_iter().map(Some).collect();
+        for i in (0..64).step_by(2) {
+            opt_stripe[i] = None;
+        }
+        coder.reconstruct(&mut opt_stripe).expect("reconstruct");
+        for i in 0..64 {
+            assert_eq!(opt_stripe[i].as_deref().unwrap(), golden[i].as_slice());
         }
     }
 }

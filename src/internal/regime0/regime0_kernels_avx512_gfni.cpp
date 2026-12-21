@@ -2204,6 +2204,58 @@ CHEETAH_NOINLINE void gf65536_matmul_aliased_packed_512(uint8_t* const* dsts,
 
 }  // namespace
 
+CHEETAH_NOINLINE static void transpose_col_block_outofline(
+    uint8_t* __restrict col_buf,
+    const uint8_t* __restrict row_major_mat,
+    uint32_t num_src,
+    uint32_t r0,
+    uint32_t rcnt,
+    uint32_t jb,
+    uint32_t jcnt) noexcept {
+    if (rcnt == 4u) {
+        const uint8_t* r0p = row_major_mat + static_cast<size_t>(r0) * num_src + jb;
+        const uint8_t* r1p = r0p + num_src;
+        const uint8_t* r2p = r1p + num_src;
+        const uint8_t* r3p = r2p + num_src;
+        uint32_t j = 0u;
+        for (; j + 4u <= jcnt; j += 4u) {
+            uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+            std::memcpy(&w0, r0p + j, 4u);
+            std::memcpy(&w1, r1p + j, 4u);
+            std::memcpy(&w2, r2p + j, 4u);
+            std::memcpy(&w3, r3p + j, 4u);
+            const __m128i t01 =
+                _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(w0)),
+                                  _mm_cvtsi32_si128(static_cast<int>(w1)));
+            const __m128i t23 =
+                _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(w2)),
+                                  _mm_cvtsi32_si128(static_cast<int>(w3)));
+            _mm_storeu_si128(
+                reinterpret_cast<__m128i*>(col_buf + static_cast<size_t>(j) * 4u),
+                _mm_unpacklo_epi16(t01, t23));
+        }
+        for (; j < jcnt; ++j) {
+            col_buf[j * 4u + 0u] = r0p[j];
+            col_buf[j * 4u + 1u] = r1p[j];
+            col_buf[j * 4u + 2u] = r2p[j];
+            col_buf[j * 4u + 3u] = r3p[j];
+        }
+    } else {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+        for (uint32_t j = 0; j < jcnt; ++j) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+            for (uint32_t r = 0; r < rcnt; ++r) {
+                col_buf[j * rcnt + r] =
+                    row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
+            }
+        }
+    }
+}
+
 void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                                  uint32_t num_dst,
                                  const uint8_t* const* srcs,
@@ -2245,48 +2297,23 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
 
     uint8_t col_buf[16u * kSourceBatch];
 
+    auto transpose_col_block = [&](uint32_t r0, uint32_t rcnt, uint32_t jb, uint32_t jcnt) noexcept {
+        transpose_col_block_outofline(col_buf, row_major_mat, num_src, r0, rcnt, jb, jcnt);
+    };
+
     auto run_row_block = [&](uint32_t r0, uint32_t rcnt) {
         const bool blk_row0 = row0_is_ones && (r0 == 0u);
+        const bool single_jb = (num_src <= kSourceBatch);
+        if (single_jb) {
+            transpose_col_block(r0, rcnt, 0u, num_src);
+        }
         for (size_t c_off = 0; c_off < len; c_off += c_step) {
             const size_t c_len = min_sz(c_step, len - c_off);
             const size_t vec_len = c_len & ~size_t(31u);
             for (uint32_t jb = 0; jb < num_src; jb += kSourceBatch) {
                 const uint32_t jcnt = min_u32(kSourceBatch, num_src - jb);
-                if (rcnt == 4u) {
-                    const uint8_t* r0p = row_major_mat + static_cast<size_t>(r0) * num_src + jb;
-                    const uint8_t* r1p = r0p + num_src;
-                    const uint8_t* r2p = r1p + num_src;
-                    const uint8_t* r3p = r2p + num_src;
-                    uint32_t j = 0u;
-                    for (; j + 4u <= jcnt; j += 4u) {
-                        uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
-                        std::memcpy(&w0, r0p + j, 4u);
-                        std::memcpy(&w1, r1p + j, 4u);
-                        std::memcpy(&w2, r2p + j, 4u);
-                        std::memcpy(&w3, r3p + j, 4u);
-                        const __m128i t01 =
-                            _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(w0)),
-                                              _mm_cvtsi32_si128(static_cast<int>(w1)));
-                        const __m128i t23 =
-                            _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(w2)),
-                                              _mm_cvtsi32_si128(static_cast<int>(w3)));
-                        _mm_storeu_si128(
-                            reinterpret_cast<__m128i*>(col_buf + static_cast<size_t>(j) * 4u),
-                            _mm_unpacklo_epi16(t01, t23));
-                    }
-                    for (; j < jcnt; ++j) {
-                        col_buf[j * 4u + 0u] = r0p[j];
-                        col_buf[j * 4u + 1u] = r1p[j];
-                        col_buf[j * 4u + 2u] = r2p[j];
-                        col_buf[j * 4u + 3u] = r3p[j];
-                    }
-                } else {
-                    for (uint32_t j = 0; j < jcnt; ++j) {
-                        for (uint32_t r = 0; r < rcnt; ++r) {
-                            col_buf[j * rcnt + r] =
-                                row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
-                        }
-                    }
+                if (!single_jb) {
+                    transpose_col_block(r0, rcnt, jb, jcnt);
                 }
                 const bool first = (jb == 0u);
                 const bool is_final = (jb + jcnt == num_src);
@@ -3323,6 +3350,143 @@ CHEETAH_NOINLINE void gf256_mac_rmw_2src_8out_512_t(uint8_t* const dsts[8],
     }
 }
 
+template <int Rows, int Srcs, bool Row0Ones>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
+CHEETAH_NOINLINE void gf256_mac_rmw_4src_8out_512_t(uint8_t* const dsts[8],
+                                                    const uint8_t* const a[4],
+                                                    const uint8_t* const b[4],
+                                                    const uint8_t* __restrict row_major_coeffs,
+                                                    uint32_t coeff_stride,
+                                                    size_t len) noexcept {
+    static_assert(Srcs == 3 || Srcs == 4, "3 or 4 fused sources");
+    static_assert(Rows >= 1 && Rows <= ((Srcs == 3) ? (Row0Ones ? 5 : 4) : (Row0Ones ? 4 : 3)), "<= 18 live ZMMs, 0 spills");
+    uint8_t* __restrict d0 = dsts[0];
+    uint8_t* __restrict d1 = (Rows >= 2) ? dsts[1] : nullptr;
+    uint8_t* __restrict d2 = (Rows >= 3) ? dsts[2] : nullptr;
+    uint8_t* __restrict d3 = (Rows >= 4) ? dsts[3] : nullptr;
+    uint8_t* __restrict d4 = (Rows >= 5) ? dsts[4] : nullptr;
+    uint8_t* __restrict d5 = (Rows >= 6) ? dsts[5] : nullptr;
+
+    const uint8_t* __restrict a0 = a[0];
+    const uint8_t* __restrict a1 = a[1];
+    const uint8_t* __restrict a2 = a[2];
+    const uint8_t* __restrict a3 = (Srcs >= 4) ? a[3] : nullptr;
+    const uint8_t* __restrict b0 = b[0];
+    const uint8_t* __restrict b1 = b[1];
+    const uint8_t* __restrict b2 = b[2];
+    const uint8_t* __restrict b3 = (Srcs >= 4) ? b[3] : nullptr;
+
+    auto ld_m = [&](int r, int s) noexcept -> __m512i {
+        if constexpr (Srcs < 4) {
+            if (s >= 3) return _mm512_setzero_si512();
+        }
+        if (r >= Rows || (Row0Ones && r == 0)) return _mm512_setzero_si512();
+        return gf256_mulmat_512(row_major_coeffs[static_cast<size_t>(r) * coeff_stride + static_cast<size_t>(s)]);
+    };
+
+    const __m512i m0_0 = ld_m(0, 0), m1_0 = ld_m(0, 1), m2_0 = ld_m(0, 2), m3_0 = ld_m(0, 3);
+    const __m512i m0_1 = ld_m(1, 0), m1_1 = ld_m(1, 1), m2_1 = ld_m(1, 2), m3_1 = ld_m(1, 3);
+    const __m512i m0_2 = ld_m(2, 0), m1_2 = ld_m(2, 1), m2_2 = ld_m(2, 2), m3_2 = ld_m(2, 3);
+    const __m512i m0_3 = ld_m(3, 0), m1_3 = ld_m(3, 1), m2_3 = ld_m(3, 2), m3_3 = ld_m(3, 3);
+    const __m512i m0_4 = ld_m(4, 0), m1_4 = ld_m(4, 1), m2_4 = ld_m(4, 2), m3_4 = ld_m(4, 3);
+    const __m512i m0_5 = ld_m(5, 0), m1_5 = ld_m(5, 1), m2_5 = ld_m(5, 2), m3_5 = ld_m(5, 3);
+
+    const bool has_b0 = (b0 != nullptr);
+    const bool has_b1 = (b1 != nullptr);
+    const bool has_b2 = (b2 != nullptr);
+    const bool has_b3 = (Srcs >= 4) && (b3 != nullptr);
+
+    size_t pos = 0u;
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (; pos + 64u <= len; pos += 64u) {
+        __m512i s0 = _mm512_loadu_si512(a0 + pos);
+        if (has_b0) s0 = _mm512_xor_si512(s0, _mm512_loadu_si512(b0 + pos));
+        __m512i s1 = _mm512_loadu_si512(a1 + pos);
+        if (has_b1) s1 = _mm512_xor_si512(s1, _mm512_loadu_si512(b1 + pos));
+        __m512i s2 = _mm512_loadu_si512(a2 + pos);
+        if (has_b2) s2 = _mm512_xor_si512(s2, _mm512_loadu_si512(b2 + pos));
+        __m512i s3 = _mm512_setzero_si512();
+        if constexpr (Srcs >= 4) {
+            s3 = _mm512_loadu_si512(a3 + pos);
+            if (has_b3) s3 = _mm512_xor_si512(s3, _mm512_loadu_si512(b3 + pos));
+        }
+
+        auto rmw_mul_row = [&](uint8_t* __restrict dr, __m512i c0, __m512i c1, __m512i c2, __m512i c3) noexcept {
+            __m512i acc = _mm512_xor_si512(_mm512_loadu_si512(dr + pos), gf256_mul_m512(s0, c0));
+            acc = _mm512_xor_si512(acc, gf256_mul_m512(s1, c1));
+            acc = _mm512_xor_si512(acc, gf256_mul_m512(s2, c2));
+            if constexpr (Srcs >= 4) {
+                acc = _mm512_xor_si512(acc, gf256_mul_m512(s3, c3));
+            }
+#if defined(__GNUC__) || defined(__clang__)
+            asm volatile("" : "+v"(acc));
+#endif
+            _mm512_storeu_si512(dr + pos, acc);
+        };
+
+        if constexpr (Row0Ones) {
+            __m512i xsum = _mm512_ternarylogic_epi64(s0, s1, s2, 0x96);
+            if constexpr (Srcs >= 4) xsum = _mm512_xor_si512(xsum, s3);
+            __m512i v0 = _mm512_xor_si512(_mm512_loadu_si512(d0 + pos), xsum);
+#if defined(__GNUC__) || defined(__clang__)
+            asm volatile("" : "+v"(v0));
+#endif
+            _mm512_storeu_si512(d0 + pos, v0);
+        } else {
+            rmw_mul_row(d0, m0_0, m1_0, m2_0, m3_0);
+        }
+        if constexpr (Rows >= 2) rmw_mul_row(d1, m0_1, m1_1, m2_1, m3_1);
+        if constexpr (Rows >= 3) rmw_mul_row(d2, m0_2, m1_2, m2_2, m3_2);
+        if constexpr (Rows >= 4) rmw_mul_row(d3, m0_3, m1_3, m2_3, m3_3);
+        if constexpr (Rows >= 5) rmw_mul_row(d4, m0_4, m1_4, m2_4, m3_4);
+        if constexpr (Rows >= 6) rmw_mul_row(d5, m0_5, m1_5, m2_5, m3_5);
+    }
+
+    if (pos < len) {
+        const __mmask64 km = (uint64_t{1} << static_cast<uint32_t>(len - pos)) - uint64_t{1};
+        __m512i s0 = _mm512_maskz_loadu_epi8(km, a0 + pos);
+        if (has_b0) s0 = _mm512_xor_si512(s0, _mm512_maskz_loadu_epi8(km, b0 + pos));
+        __m512i s1 = _mm512_maskz_loadu_epi8(km, a1 + pos);
+        if (has_b1) s1 = _mm512_xor_si512(s1, _mm512_maskz_loadu_epi8(km, b1 + pos));
+        __m512i s2 = _mm512_maskz_loadu_epi8(km, a2 + pos);
+        if (has_b2) s2 = _mm512_xor_si512(s2, _mm512_maskz_loadu_epi8(km, b2 + pos));
+        __m512i s3 = _mm512_setzero_si512();
+        if constexpr (Srcs >= 4) {
+            s3 = _mm512_maskz_loadu_epi8(km, a3 + pos);
+            if (has_b3) s3 = _mm512_xor_si512(s3, _mm512_maskz_loadu_epi8(km, b3 + pos));
+        }
+
+        auto eval_row = [&](__m512i c0, __m512i c1, __m512i c2, __m512i c3) noexcept -> __m512i {
+            __m512i acc = _mm512_xor_si512(gf256_mul_m512(s0, c0), gf256_mul_m512(s1, c1));
+            if constexpr (Srcs == 3) {
+                acc = _mm512_xor_si512(acc, gf256_mul_m512(s2, c2));
+            } else {
+                acc = _mm512_xor_si512(acc, _mm512_xor_si512(gf256_mul_m512(s2, c2), gf256_mul_m512(s3, c3)));
+            }
+            return acc;
+        };
+
+        if constexpr (Row0Ones) {
+            __m512i xsum = _mm512_ternarylogic_epi64(s0, s1, s2, 0x96);
+            if constexpr (Srcs >= 4) xsum = _mm512_xor_si512(xsum, s3);
+            _mm512_mask_storeu_epi8(d0 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d0 + pos), xsum));
+        } else {
+            _mm512_mask_storeu_epi8(d0 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d0 + pos), eval_row(m0_0, m1_0, m2_0, m3_0)));
+        }
+        if constexpr (Rows >= 2) _mm512_mask_storeu_epi8(d1 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d1 + pos), eval_row(m0_1, m1_1, m2_1, m3_1)));
+        if constexpr (Rows >= 3) _mm512_mask_storeu_epi8(d2 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d2 + pos), eval_row(m0_2, m1_2, m2_2, m3_2)));
+        if constexpr (Rows >= 4) _mm512_mask_storeu_epi8(d3 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d3 + pos), eval_row(m0_3, m1_3, m2_3, m3_3)));
+        if constexpr (Rows >= 5) _mm512_mask_storeu_epi8(d4 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d4 + pos), eval_row(m0_4, m1_4, m2_4, m3_4)));
+        if constexpr (Rows >= 6) _mm512_mask_storeu_epi8(d5 + pos, km, _mm512_xor_si512(_mm512_maskz_loadu_epi8(km, d5 + pos), eval_row(m0_5, m1_5, m2_5, m3_5)));
+    }
+}
+
 }  // namespace
 
 CHEETAH_NOINLINE void gf256_mac_rmw_1src_8out(uint8_t* const dsts[8],
@@ -3468,6 +3632,64 @@ CHEETAH_NOINLINE void gf256_mac_rmw_4out(uint8_t* const dsts[4],
                 default: break;
             }
         }
+    }
+}
+
+CHEETAH_NOINLINE void gf256_mac_rmw_4src_8out(uint8_t* const dsts[8],
+                                              uint32_t num_dst,
+                                              const uint8_t* const a[4],
+                                              const uint8_t* const b[4],
+                                              uint32_t num_src,
+                                              const uint8_t* __restrict row_major_coeffs,
+                                              uint32_t coeff_stride,
+                                              bool row0_is_ones,
+                                              size_t len) noexcept {
+    if (num_dst == 0u || num_dst > 8u || (num_src != 3u && num_src != 4u) || len == 0u) return;
+    uint32_t rl = 0u;
+    while (rl < num_dst) {
+        const bool sub_r0 = (row0_is_ones && rl == 0u);
+        const uint32_t cap = (num_src == 3u) ? (sub_r0 ? 5u : 4u) : (sub_r0 ? 4u : 3u);
+        const uint32_t take = (num_dst - rl > cap) ? cap : (num_dst - rl);
+        uint8_t* const* sub_d = dsts + rl;
+        const uint8_t* sub_c = row_major_coeffs + static_cast<size_t>(rl) * coeff_stride;
+        if (num_src == 3u) {
+            if (sub_r0) {
+                switch (take) {
+                    case 5u: gf256_mac_rmw_4src_8out_512_t<5, 3, true>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    case 4u: gf256_mac_rmw_4src_8out_512_t<4, 3, true>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    case 3u: gf256_mac_rmw_4src_8out_512_t<3, 3, true>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    case 2u: gf256_mac_rmw_4src_8out_512_t<2, 3, true>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    case 1u: gf256_mac_rmw_4src_8out_512_t<1, 3, true>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    default: break;
+                }
+            } else {
+                switch (take) {
+                    case 4u: gf256_mac_rmw_4src_8out_512_t<4, 3, false>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    case 3u: gf256_mac_rmw_4src_8out_512_t<3, 3, false>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    case 2u: gf256_mac_rmw_4src_8out_512_t<2, 3, false>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    case 1u: gf256_mac_rmw_4src_8out_512_t<1, 3, false>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    default: break;
+                }
+            }
+        } else {
+            if (sub_r0) {
+                switch (take) {
+                    case 4u: gf256_mac_rmw_4src_8out_512_t<4, 4, true>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    case 3u: gf256_mac_rmw_4src_8out_512_t<3, 4, true>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    case 2u: gf256_mac_rmw_4src_8out_512_t<2, 4, true>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    case 1u: gf256_mac_rmw_4src_8out_512_t<1, 4, true>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    default: break;
+                }
+            } else {
+                switch (take) {
+                    case 3u: gf256_mac_rmw_4src_8out_512_t<3, 4, false>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    case 2u: gf256_mac_rmw_4src_8out_512_t<2, 4, false>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    case 1u: gf256_mac_rmw_4src_8out_512_t<1, 4, false>(sub_d, a, b, sub_c, coeff_stride, len); break;
+                    default: break;
+                }
+            }
+        }
+        rl += take;
     }
 }
 

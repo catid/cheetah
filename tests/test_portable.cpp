@@ -24,6 +24,67 @@
 
 #include "cheetah.h"
 
+#include <vector>
+// --- CHEETAH_2.0 test migration helpers ---
+namespace cheetah_test_v2 {
+inline size_t plan_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_ver_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_VERIFY, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_cor_ws_bytes(const CheetahPlan* p, size_t s) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline size_t plan_upd_ws_bytes(const CheetahPlan* p, size_t s, uint32_t u) noexcept {
+    size_t out = 0u;
+    return (cheetah_plan_scratch_bytes(p, s, CHEETAH_OP_UPDATE, u, &out) == CHEETAH_SUCCESS)
+               ? out : 0u;
+}
+inline CheetahResult plan_create_s(uint32_t k, uint32_t r, size_t s,
+                                   const CheetahOptions* opts, CheetahPlan** out) noexcept {
+    CheetahOptions o = opts ? *opts : cheetah_options_default();
+    o.hint_shard_bytes = (s <= 0xFFFFFFFFu) ? static_cast<uint32_t>(s) : 0u;
+    if (o.engine == CHEETAH_ENGINE_PHILCH16 && (k + r > 65536u)) {
+        o.engine = CHEETAH_ENGINE_PHILCH32;
+    }
+    return ::cheetah_plan_create(k, r, &o, out);
+}
+inline CheetahResult plan_decode_s(const CheetahPlan* p, size_t s,
+                                   const void* const* orig_in, const void* const* rec_in,
+                                   void* const* out_orig, void* const* out_rec,
+                                   uint32_t rflags, void* ws, size_t ws_bytes) noexcept {
+    const uint32_t K = cheetah_plan_original_count(p);
+    const uint32_t R = cheetah_plan_recovery_count(p);
+    std::vector<void*> shards(K + R, nullptr);
+    std::vector<uint8_t> erased(K + R, 0u);
+    for (uint32_t i = 0u; i < K; ++i) {
+        if (orig_in[i] != nullptr) shards[i] = const_cast<void*>(orig_in[i]);
+        else { shards[i] = out_orig ? out_orig[i] : nullptr; erased[i] = 1u; }
+    }
+    for (uint32_t r = 0u; r < R; ++r) {
+        if (rec_in && rec_in[r] != nullptr) shards[K + r] = const_cast<void*>(rec_in[r]);
+        else {
+            shards[K + r] = ((rflags & CHEETAH_RECOVER_ALL) != 0u && out_rec) ? out_rec[r] : nullptr;
+            erased[K + r] = 1u;
+        }
+    }
+    return cheetah_plan_recover(p, s, shards.data(), erased.data(), rflags, ws, ws_bytes);
+}
+inline CheetahResult plan_decode_data(const CheetahPlan* p, size_t s,
+                                      const void* const* orig_in, const void* const* rec_in,
+                                      void* const* out_orig, void* ws, size_t ws_bytes) noexcept {
+    return plan_decode_s(p, s, orig_in, rec_in, out_orig, nullptr, CHEETAH_RECOVER_DATA_ONLY, ws, ws_bytes);
+}
+}  // namespace cheetah_test_v2
+
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -1590,20 +1651,19 @@ static void test_all_portable_codecs(const std::vector<IsaEntry>& isas) {
 // ============================================================================
 
 static void test_public_c_api_cross_isa(const std::vector<IsaEntry>& isas) {
-    CHECK_TRUE(cheetah_init() == CHEETAH_SUCCESS, "cheetah_init");
     Rng64 rng(0xDEADBEEF12345678ULL);
 
     struct PubCase { uint32_t K; uint32_t R; size_t S; CheetahEngine eng; bool test_correct; };
     const PubCase cases[] = {
         {16u,    4u,  320u,  CHEETAH_ENGINE_DIRECT,    true},
         {24u,    8u,  1024u, CHEETAH_ENGINE_GF256_LCH, true},
-        {20u,    6u,  512u,  CHEETAH_ENGINE_TOWER_LCH, true},
+        {20u,    6u,  512u,  CHEETAH_ENGINE_PHILCH16, true},
         {16u,    4u,  192u,  CHEETAH_ENGINE_AUTO,      true},
         // True N > 256 Direct16 & TowerLCH16 via public C API
         {250u,   8u,  512u,  CHEETAH_ENGINE_DIRECT,    true},
-        {250u,   8u,  512u,  CHEETAH_ENGINE_TOWER_LCH, true},
+        {250u,   8u,  512u,  CHEETAH_ENGINE_PHILCH16, true},
         // True N > 65536 PhiLCH32 with 64B quarter-lane tail via public C API
-        {65500u, 64u, 192u,  CHEETAH_ENGINE_TOWER_LCH, false},
+        {65500u, 64u, 192u,  CHEETAH_ENGINE_PHILCH32, false},
     };
 
     for (const auto& pc : cases) {
@@ -1632,7 +1692,7 @@ static void test_public_c_api_cross_isa(const std::vector<IsaEntry>& isas) {
         auto_opts.cpu_isa = CHEETAH_ISA_AUTO;
         auto_opts.num_threads = (pc.K > 1000u) ? 4u : 1u;
         PlanGuard auto_guard;
-        CHECK_TRUE(cheetah_plan_create(pc.K, pc.R, pc.S, &auto_opts, &auto_guard.plan) == CHEETAH_SUCCESS,
+        CHECK_TRUE(cheetah_test_v2::plan_create_s(pc.K, pc.R, pc.S, &auto_opts, &auto_guard.plan) == CHEETAH_SUCCESS,
                    "auto plan");
         AlignedBuf ref_rec_slab(static_cast<size_t>(pc.R) * pc.S);
         std::vector<void*> ref_rptrs(pc.R);
@@ -1641,7 +1701,7 @@ static void test_public_c_api_cross_isa(const std::vector<IsaEntry>& isas) {
             ref_rptrs[r] = ref_rec_slab.ptr + static_cast<size_t>(r) * pc.S;
             ref_rcptrs[r] = ref_rptrs[r];
         }
-        AlignedBuf auto_ws(cheetah_plan_workspace_bytes(auto_guard.plan, pc.S));
+        AlignedBuf auto_ws(cheetah_test_v2::plan_ws_bytes(auto_guard.plan, pc.S));
         CHECK_TRUE(cheetah_plan_encode(auto_guard.plan, pc.S, optrs.data(), ref_rptrs.data(),
                                        auto_ws.ptr, auto_ws.size) == CHEETAH_SUCCESS, "auto encode");
 
@@ -1656,7 +1716,7 @@ static void test_public_c_api_cross_isa(const std::vector<IsaEntry>& isas) {
             opts.cpu_isa = entry.isa;
             opts.num_threads = (pc.K > 1000u) ? 4u : 1u;
             PlanGuard guard;
-            const CheetahResult cr = cheetah_plan_create(pc.K, pc.R, pc.S, &opts, &guard.plan);
+            const CheetahResult cr = cheetah_test_v2::plan_create_s(pc.K, pc.R, pc.S, &opts, &guard.plan);
             CHECK_TRUE(cr == CHEETAH_SUCCESS, "portable C API plan must succeed");
             CHECK_TRUE(cheetah_plan_isa(guard.plan) == entry.isa, "cheetah_plan_isa exact match");
 
@@ -1668,19 +1728,21 @@ static void test_public_c_api_cross_isa(const std::vector<IsaEntry>& isas) {
                 rptrs[r] = rec_slab.ptr + static_cast<size_t>(r) * pc.S;
                 rcptrs[r] = rptrs[r];
             }
-            AlignedBuf ws(cheetah_plan_workspace_bytes(guard.plan, pc.S));
+            AlignedBuf ws(cheetah_test_v2::plan_ws_bytes(guard.plan, pc.S));
             CHECK_TRUE(cheetah_plan_encode(guard.plan, pc.S, optrs.data(), rptrs.data(),
                                            ws.ptr, ws.size) == CHEETAH_SUCCESS, "portable C API encode");
             CHECK_TRUE(std::memcmp(ref_rec_slab.ptr, rec_slab.ptr, ref_rec_slab.size) == 0,
                        "C API encode wire parity vs AUTO");
 
             // 2. Verify (positive + negative 1-byte flip)
-            AlignedBuf vws(cheetah_plan_verify_workspace_bytes(guard.plan, pc.S));
+            AlignedBuf vws(cheetah_test_v2::plan_ver_ws_bytes(guard.plan, pc.S));
+            uint8_t v_ok = 0u;
             CHECK_TRUE(cheetah_plan_verify(guard.plan, pc.S, optrs.data(), rcptrs.data(),
-                                           vws.ptr, vws.size) == CHEETAH_SUCCESS, "C API verify positive");
+                                           &v_ok, vws.ptr, vws.size) == CHEETAH_SUCCESS && v_ok == 1u,
+                       "C API verify positive");
             rec_slab.ptr[rec_slab.size - 1u] ^= 0x5Au;
             CHECK_TRUE(cheetah_plan_verify(guard.plan, pc.S, optrs.data(), rcptrs.data(),
-                                           vws.ptr, vws.size) == CHEETAH_DATA_CORRUPTED,
+                                           &v_ok, vws.ptr, vws.size) == CHEETAH_SUCCESS && v_ok == 0u,
                        "C API verify negative");
             rec_slab.ptr[rec_slab.size - 1u] ^= 0x5Au;
 
@@ -1703,7 +1765,7 @@ static void test_public_c_api_cross_isa(const std::vector<IsaEntry>& isas) {
                         ++oi;
                     }
                 }
-                CHECK_TRUE(cheetah_plan_decode(guard.plan, pc.S, d_orig.data(), rcptrs.data(),
+                CHECK_TRUE(cheetah_test_v2::plan_decode_data(guard.plan, pc.S, d_orig.data(), rcptrs.data(),
                                                out_ptrs.data(), ws.ptr, ws.size) == CHEETAH_SUCCESS,
                            "C API decode");
                 oi = 0u;
@@ -1718,7 +1780,7 @@ static void test_public_c_api_cross_isa(const std::vector<IsaEntry>& isas) {
 
             // 4. Correct (ShardEC end-to-end across Scalar / SSSE3 / AVX2 / AVX512): e = 1 & e = 2
             if (pc.test_correct && pc.R >= 4u) {
-                AlignedBuf cws(cheetah_plan_correct_workspace_bytes(guard.plan, pc.S));
+                AlignedBuf cws(cheetah_test_v2::plan_cor_ws_bytes(guard.plan, pc.S));
                 for (uint32_t nerr : {uint32_t{1u}, uint32_t{2u}}) {
                     AlignedBuf mut_orig(orig_slab.size), mut_rec(rec_slab.size);
                     std::memcpy(mut_orig.ptr, orig_slab.ptr, orig_slab.size);
@@ -1732,11 +1794,13 @@ static void test_public_c_api_cross_isa(const std::vector<IsaEntry>& isas) {
                     }
                     uint32_t err_idx[4]{};
                     CheetahErrorReport rep{};
-                    rep.struct_size = sizeof(rep);
-                    rep.error_indices = err_idx;
+                                        rep.error_indices = err_idx;
                     rep.max_locations = 4u;
-                    CHECK_TRUE(cheetah_plan_correct(guard.plan, pc.S, mo_ptrs.data(), mr_ptrs.data(),
-                                                    nullptr, nullptr, CHEETAH_CORRECT_ALL, &rep,
+                    std::vector<void*> all_rw(pc.K + pc.R);
+                    for (uint32_t j = 0u; j < pc.K; ++j) all_rw[j] = mo_ptrs[j];
+                    for (uint32_t r = 0u; r < pc.R; ++r) all_rw[pc.K + r] = mr_ptrs[r];
+                    CHECK_TRUE(cheetah_plan_correct(guard.plan, pc.S, all_rw.data(), nullptr,
+                                                    CHEETAH_CORRECT_ALL, &rep,
                                                     cws.ptr, cws.size) == CHEETAH_SUCCESS,
                                "C API correct");
                     CHECK_TRUE(rep.num_errors == nerr, "C API correct error count");
@@ -1763,110 +1827,6 @@ static void test_wave1_legacy_clamp_and_portable_ds(const std::vector<IsaEntry>&
     std::unique_ptr<PinnedThreadPool> pool;
     if (cpus.size() > 1u) {
         pool = std::make_unique<PinnedThreadPool>(cpus, &eff_topo, false);
-    }
-
-    // 1. has_legacy_schedule +0 B all-S' clamp (incl. S' = 4,608 B counterexample!)
-    struct ClampCase {
-        CodecFamily family;
-        uint32_t sym_bits;
-        uint32_t K;
-        uint32_t M;
-        uint32_t leg_nt;
-        uint32_t leg_chunk;
-        uint32_t new_nt;
-        uint32_t new_chunk;
-    };
-    const ClampCase clamp_cases[] = {
-        {CodecFamily::Regime1_LCH_GF256, 8u, 64u, 16u, 2u, 2048u, 1u, 8192u},
-        {CodecFamily::Regime1_LCH_GF256, 8u, 64u, 16u, 2u, 4096u, 8u, 4096u},
-        {CodecFamily::Regime1_LCH_GF256, 8u, 200u, 50u, 2u, 2048u, 1u, 8192u},
-        {CodecFamily::Regime2B_TowerLCH, 16u, 256u, 32u, 2u, 2048u, 1u, 8192u},
-    };
-    const size_t clamp_sizes[] = {64u, 1408u, 4096u, 4608u, 65536u};
-
-    for (const auto& cc : clamp_cases) {
-        ScheduleConfig leg_sc{};
-        leg_sc.N = cc.K + cc.M;
-        leg_sc.K = cc.K;
-        leg_sc.M = cc.M;
-        leg_sc.family = cc.family;
-        leg_sc.symbol_bits = cc.sym_bits;
-        leg_sc.num_threads = cc.leg_nt;
-        leg_sc.chunk_bytes = cc.leg_chunk;
-        leg_sc.use_planar_layout = true;
-
-        ScheduleConfig new_sc = leg_sc;
-        new_sc.num_threads = cc.new_nt;
-        new_sc.chunk_bytes = cc.new_chunk;
-        new_sc.has_legacy_schedule = true;
-        new_sc.legacy_num_threads = cc.leg_nt;
-        new_sc.legacy_chunk_bytes = cc.leg_chunk;
-
-        auto leg_c = make_portable_codec(leg_sc, isas.back().isa);
-        auto new_c = make_portable_codec(new_sc, isas.back().isa);
-
-        for (size_t S : clamp_sizes) {
-            const size_t leg_ws = leg_c->workspace_bytes(S);
-            const size_t new_ws = new_c->workspace_bytes(S);
-            CHECK_TRUE(new_ws <= leg_ws, "legacy clamp workspace_bytes grew above legacy_ws");
-            CHECK_TRUE(new_c->verify_workspace_bytes(S) <= leg_c->verify_workspace_bytes(S),
-                       "legacy clamp verify_workspace_bytes grew above legacy_ws");
-
-            if (S <= 4608u) {
-                const uint32_t N = cc.K + cc.M;
-                std::vector<AlignedBuf> shards(N), orig(N);
-                std::vector<const uint8_t*> dptrs(cc.K);
-                std::vector<uint8_t*> pptrs(cc.M), all_ptrs(N);
-                std::vector<const void*> vd(cc.K), vr(cc.M);
-                for (uint32_t i = 0u; i < N; ++i) {
-                    shards[i] = AlignedBuf(S);
-                    orig[i] = AlignedBuf(S);
-                    if (i < cc.K) {
-                        rng.fill(shards[i].ptr, S);
-                        std::memcpy(orig[i].ptr, shards[i].ptr, S);
-                        dptrs[i] = shards[i].ptr;
-                        vd[i] = shards[i].ptr;
-                    } else {
-                        pptrs[i - cc.K] = shards[i].ptr;
-                        vr[i - cc.K] = shards[i].ptr;
-                    }
-                    all_ptrs[i] = shards[i].ptr;
-                }
-                CodecWorkspace ws;
-                ws.ensure(new_ws, false, false);
-                CHECK_TRUE(new_c->encode(dptrs.data(), pptrs.data(), S, ws, pool.get()) == CodecStatus::Ok,
-                           "legacy clamped encode failed");
-                for (uint32_t r = 0u; r < cc.M; ++r) {
-                    std::memcpy(orig[cc.K + r].ptr, shards[cc.K + r].ptr, S);
-                }
-                CodecWorkspace vws;
-                vws.ensure(new_c->verify_workspace_bytes(S), false, false);
-                bool match = false;
-                CHECK_TRUE(new_c->verify_fused(vd.data(), vr.data(), S, vws, match, pool.get()) ==
-                               CodecStatus::Ok && match,
-                           "legacy clamped verify_fused clean failed");
-                shards[cc.K].ptr[S - 1u] ^= 0x01u;
-                match = true;
-                CHECK_TRUE(new_c->verify_fused(vd.data(), vr.data(), S, vws, match, pool.get()) ==
-                               CodecStatus::Ok && !match,
-                           "legacy clamped verify_fused corrupt missed");
-                shards[cc.K].ptr[S - 1u] ^= 0x01u;
-
-                std::vector<uint8_t> mask(N, 0u);
-                for (uint32_t i = 0u; i < std::min<uint32_t>(cc.M, 8u); ++i) {
-                    const uint32_t idx = (i * 7u) % cc.K;
-                    mask[idx] = 1u;
-                    std::memset(shards[idx].ptr, 0xAB, S);
-                }
-                CHECK_TRUE(new_c->decode(all_ptrs.data(), mask.data(), S, ws, pool.get(),
-                                         DecodeMode::RecoverAllErased) == CodecStatus::Ok,
-                           "legacy clamped decode failed");
-                for (uint32_t i = 0u; i < N; ++i) {
-                    CHECK_TRUE(std::memcmp(shards[i].ptr, orig[i].ptr, S) == 0,
-                               "legacy clamped decode mismatch");
-                }
-            }
-        }
     }
 
     // 2. PortableTowerLCH bounded q <= 128 deferred-shear cross-ISA differential parity
@@ -2761,20 +2721,20 @@ static void test_cycle1_c3d_and_shear(const std::vector<IsaEntry>& isas) {
         for (const auto& entry : isas) {
             if (entry.isa == CHEETAH_ISA_SCALAR) continue;
             CheetahOptions opts = cheetah_options_default();
-            opts.engine = CHEETAH_ENGINE_TOWER_LCH;
+            opts.engine = CHEETAH_ENGINE_PHILCH16;
             opts.cpu_isa = entry.isa;
             opts.num_threads = 1u;
             PlanGuard g1;
-            CHECK_TRUE(cheetah_plan_create(K, M, 4096u, &opts, &g1.plan) == CHEETAH_SUCCESS,
+            CHECK_TRUE(cheetah_test_v2::plan_create_s(K, M, 4096u, &opts, &g1.plan) == CHEETAH_SUCCESS,
                        "256+32 C API 1T plan failed");
-            CHECK_TRUE(cheetah_plan_workspace_bytes(g1.plan, 4096u) == exp_ws1,
+            CHECK_TRUE(cheetah_test_v2::plan_ws_bytes(g1.plan, 4096u) == exp_ws1,
                        "256+32 1T S=4096 workspace must match frozen Cycle-0 +0 B formula");
             if (avail_cpus >= 8) {
                 opts.num_threads = 8u;
                 PlanGuard g8;
-                CHECK_TRUE(cheetah_plan_create(K, M, 4096u, &opts, &g8.plan) == CHEETAH_SUCCESS,
+                CHECK_TRUE(cheetah_test_v2::plan_create_s(K, M, 4096u, &opts, &g8.plan) == CHEETAH_SUCCESS,
                            "256+32 C API 8T plan failed");
-                CHECK_TRUE(cheetah_plan_workspace_bytes(g8.plan, 4096u) == exp_ws8,
+                CHECK_TRUE(cheetah_test_v2::plan_ws_bytes(g8.plan, 4096u) == exp_ws8,
                            "256+32 8T S=4096 workspace must match frozen Cycle-0 +0 B formula");
             }
         }
