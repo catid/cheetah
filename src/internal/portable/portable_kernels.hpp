@@ -165,23 +165,39 @@ void gf8_mac_rmw_1src_8out_avx512(uint8_t* const dsts[8], uint32_t num_dst,
 # endif
 #endif
 
-#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+#if (defined(CHEETAH_HAS_NEON) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
 const PortableKernelTable& get_portable_kernels_neon() noexcept;
 const PortableKernelTable& get_portable_kernels_neon_armv80() noexcept;
 void gf8_mac_rmw_4out_neon(uint8_t* const dsts[4], uint32_t num_dst,
                            const uint8_t* const* srcs, uint32_t num_src,
                            const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
+#if defined(__aarch64__) || defined(_M_ARM64)
+void gf8_delta_neon_armv80(uint8_t* const* dsts, uint32_t rows, const uint8_t* src,
+                       const uint8_t* other, const uint8_t* coeffs, bool ones, size_t len) noexcept;
+#endif
 void gf8_mac_rmw_4out_neon_armv80(uint8_t* const dsts[4], uint32_t num_dst,
                                   const uint8_t* const* srcs, uint32_t num_src,
                                   const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
-# if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3)) && (defined(__aarch64__) || defined(_M_ARM64))
+# if (defined(CHEETAH_HAS_ARM64_PMULL) || defined(CHEETAH_HAS_NEON_PMULL) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
+const PortableKernelTable& get_portable_kernels_neon_pmull() noexcept;
+void gf8_delta_neon_pmull(uint8_t* const* dsts, uint32_t rows, const uint8_t* src,
+                          const uint8_t* other, const uint8_t* coeffs, bool ones, size_t len) noexcept;
+void gf8_mac_rmw_4out_neon_pmull(uint8_t* const dsts[4], uint32_t num_dst,
+                                 const uint8_t* const* srcs, uint32_t num_src,
+                                 const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
+# endif
+# if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
 const PortableKernelTable& get_portable_kernels_neon_sha3() noexcept;
+void gf8_delta_neon_sha3(uint8_t* const* dsts, uint32_t rows, const uint8_t* src,
+                       const uint8_t* other, const uint8_t* coeffs, bool ones, size_t len) noexcept;
 void gf8_mac_rmw_4out_neon_sha3(uint8_t* const dsts[4], uint32_t num_dst,
                                 const uint8_t* const* srcs, uint32_t num_src,
                                 const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
 # endif
 # if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
 const PortableKernelTable& get_portable_kernels_sve2() noexcept;
+void gf8_delta_sve2(uint8_t* const* dsts, uint32_t rows, const uint8_t* src,
+                       const uint8_t* other, const uint8_t* coeffs, bool ones, size_t len) noexcept;
 void gf8_mac_rmw_4out_sve2(uint8_t* const dsts[4], uint32_t num_dst,
                            const uint8_t* const* srcs, uint32_t num_src,
                            const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;

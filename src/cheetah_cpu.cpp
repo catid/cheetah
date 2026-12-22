@@ -8,7 +8,7 @@
     and all public helpers never execute unsupported SIMD instructions on any CPU.
 */
 
-#if !defined(_M_ARM64EC) && \
+#if !defined(CHEETAH_SWIFTPM_BUILD) && !defined(_M_ARM64EC) && \
     (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
 # if defined(_MSC_VER) && !defined(__clang__)
 #  if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__SSE4_2__)
@@ -26,6 +26,7 @@
 #endif
 
 #include "cheetah.h"
+#include "core/cpu_caps.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -40,13 +41,43 @@
 # else
 #  include <cpuid.h>
 # endif
-#elif (defined(__aarch64__) || defined(__arm__)) && defined(__linux__)
+#elif defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+# include <sys/sysctl.h>
+#elif (defined(__linux__) || defined(__ANDROID__)) && (defined(__aarch64__) || defined(__arm__))
 # include <sys/auxv.h>
 # if __has_include(<asm/hwcap.h>)
 #  include <asm/hwcap.h>
 # endif
-#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__APPLE__)
-# include <sys/sysctl.h>
+# if defined(__aarch64__)
+// Linux arm64 UAPI bit positions for older NDK and kernel headers.
+#  ifndef AT_HWCAP2
+#   define AT_HWCAP2 26
+#  endif
+#  ifndef HWCAP_ASIMD
+#   define HWCAP_ASIMD (1UL << 1u)
+#  endif
+#  ifndef HWCAP_AES
+#   define HWCAP_AES (1UL << 3u)
+#  endif
+#  ifndef HWCAP_PMULL
+#   define HWCAP_PMULL (1UL << 4u)
+#  endif
+#  ifndef HWCAP_SHA3
+#   define HWCAP_SHA3 (1UL << 17u)
+#  endif
+#  ifndef HWCAP_ASIMDDP
+#   define HWCAP_ASIMDDP (1UL << 20u)
+#  endif
+#  ifndef HWCAP_SVE
+#   define HWCAP_SVE (1UL << 22u)
+#  endif
+#  ifndef HWCAP2_SVE2
+#   define HWCAP2_SVE2 (1UL << 1u)
+#  endif
+#  ifndef HWCAP2_I8MM
+#   define HWCAP2_I8MM (1UL << 13u)
+#  endif
+# endif
 #endif
 
 #if defined(_WIN32)
@@ -55,35 +86,23 @@
 
 namespace cheetah_internal {
 
-constexpr uint32_t kCapScalar     = 1u << 0u;
-constexpr uint32_t kCapSsse3      = 1u << 1u;
-constexpr uint32_t kCapAvx2       = 1u << 2u;
-constexpr uint32_t kCapAvx2Gfni   = 1u << 3u;
-constexpr uint32_t kCapNeon       = 1u << 4u;
-constexpr uint32_t kCapAvx512Gfni = 1u << 5u;
-constexpr uint32_t kCapAvx512     = 1u << 6u;
-constexpr uint32_t kCapArm64Sha3  = 1u << 7u;
-constexpr uint32_t kCapArm64Sve2  = 1u << 8u;
-
-struct Arm64HwcapFeatures {
-    bool has_asimd = false;
-    bool has_sha3 = false;
-    bool has_sve = false;
-    bool has_sve2 = false;
-};
-
 // Pure ARM64 HWCAP/sysctl -> capability-bitmask evaluator.
 // Separated from live OS probes so synthetic capability matrices can be verified
 // deterministically across x86-64 and ARM64 hosts.
 uint32_t evaluate_arm64_isa_caps(const Arm64HwcapFeatures& f,
                                  bool compiled_neon,
                                  bool compiled_arm64_sha3,
-                                 bool compiled_arm64_sve2) noexcept {
+                                 bool compiled_arm64_sve2,
+                                 bool compiled_arm64_pmull) noexcept {
     uint32_t caps = kCapScalar;
     if (!compiled_neon || !f.has_asimd) {
         return caps;
     }
     caps |= kCapNeon;
+    if (compiled_arm64_pmull && f.has_pmull) caps |= kCapArm64Pmull;
+    if (f.has_aes)     caps |= kCapArm64Aes;
+    if (f.has_dotprod) caps |= kCapArm64DotProd;
+    if (f.has_i8mm)    caps |= kCapArm64I8mm;
     if (compiled_arm64_sha3 && f.has_sha3) {
         caps |= kCapArm64Sha3;
     }
@@ -92,6 +111,14 @@ uint32_t evaluate_arm64_isa_caps(const Arm64HwcapFeatures& f,
         caps |= kCapArm64Sve2;
     }
     return caps;
+}
+
+uint32_t evaluate_arm64_isa_caps(const Arm64HwcapFeatures& f,
+                                 bool compiled_neon,
+                                 bool compiled_arm64_sha3,
+                                 bool compiled_arm64_sve2) noexcept {
+    return evaluate_arm64_isa_caps(
+        f, compiled_neon, compiled_arm64_sha3, compiled_arm64_sve2, /*compiled_arm64_pmull=*/true);
 }
 
 struct X86CpuidFeatures {
@@ -283,61 +310,54 @@ uint32_t probe_host_isa_caps() noexcept {
 # endif  // CHEETAH_HAS_X86_SIMD
 
 #elif defined(__aarch64__) || defined(_M_ARM64)
-# if defined(CHEETAH_HAS_NEON)
+# if defined(CHEETAH_HAS_NEON) || defined(CHEETAH_SWIFTPM_BUILD)
     Arm64HwcapFeatures feat{};
-#  if defined(__linux__)
-    constexpr unsigned long kAsimdBit =
-#   ifdef HWCAP_ASIMD
-        static_cast<unsigned long>(HWCAP_ASIMD);
-#   else
-        (1UL << 1u);
-#   endif
-    constexpr unsigned long kSha3Bit =
-#   ifdef HWCAP_SHA3
-        static_cast<unsigned long>(HWCAP_SHA3);
-#   else
-        (1UL << 17u);
-#   endif
-    constexpr unsigned long kSveBit =
-#   ifdef HWCAP_SVE
-        static_cast<unsigned long>(HWCAP_SVE);
-#   else
-        (1UL << 22u);
-#   endif
-    constexpr unsigned long kSve2Bit =
-#   ifdef HWCAP2_SVE2
-        static_cast<unsigned long>(HWCAP2_SVE2);
-#   else
-        (1UL << 1u);
-#   endif
-    const unsigned long hwcap = getauxval(AT_HWCAP);
-#   ifdef AT_HWCAP2
-    const unsigned long hwcap2 = getauxval(AT_HWCAP2);
-#   else
-    const unsigned long hwcap2 = 0UL;
-#   endif
-    feat.has_asimd = (hwcap & kAsimdBit) != 0UL;
-    feat.has_sha3  = (hwcap & kSha3Bit) != 0UL;
-    feat.has_sve   = (hwcap & kSveBit) != 0UL;
-    feat.has_sve2  = (hwcap2 & kSve2Bit) != 0UL;
-#  elif defined(__APPLE__)
+#  if defined(__APPLE__)
     feat.has_asimd = true;
-    int sha3_val = 0;
-    size_t sha3_len = sizeof(sha3_val);
-    if (sysctlbyname("hw.optional.arm.FEAT_SHA3", &sha3_val, &sha3_len, nullptr, 0) == 0 && sha3_val != 0) {
-        feat.has_sha3 = true;
-    } else {
-        sha3_val = 0;
-        sha3_len = sizeof(sha3_val);
-        if (sysctlbyname("hw.optional.armv8_2_sha3", &sha3_val, &sha3_len, nullptr, 0) == 0 && sha3_val != 0) {
-            feat.has_sha3 = true;
+    const auto apple_feat = [](const char* primary, const char* legacy, bool default_present) noexcept -> bool {
+        int value = 0;
+        size_t len = sizeof(value);
+        if (::sysctlbyname(primary, &value, &len, nullptr, 0) == 0 && len == sizeof(value)) {
+            return value != 0;
         }
-    }
+        if (legacy != nullptr) {
+            value = 0;
+            len = sizeof(value);
+            if (::sysctlbyname(legacy, &value, &len, nullptr, 0) == 0 && len == sizeof(value)) {
+                return value != 0;
+            }
+        }
+        return default_present;
+    };
+    // Every 64-bit Apple ARM64 SoC since A7 implements FEAT_PMULL and FEAT_AES; pre-iOS-15
+    // kernels omit hw.optional.arm.FEAT_{PMULL,AES} (ENOENT), so default-present=true there.
+    feat.has_pmull   = apple_feat("hw.optional.arm.FEAT_PMULL", "hw.optional.armv8_pmull", true);
+    feat.has_aes     = apple_feat("hw.optional.arm.FEAT_AES", "hw.optional.armv8_aes", true);
+    feat.has_dotprod = apple_feat("hw.optional.arm.FEAT_DotProd", "hw.optional.armv8_2_dp", false) ||
+                       apple_feat("hw.optional.armv8_2_dotprod", nullptr, false);
+    feat.has_i8mm    = apple_feat("hw.optional.arm.FEAT_I8MM", nullptr, false);
+    feat.has_sha3    = apple_feat("hw.optional.arm.FEAT_SHA3", "hw.optional.armv8_2_sha3", false);
+#  elif defined(__linux__) || defined(__ANDROID__)
+    const unsigned long hwcap = ::getauxval(AT_HWCAP);
+    const unsigned long hwcap2 = ::getauxval(AT_HWCAP2);
+    feat.has_asimd   = (hwcap & HWCAP_ASIMD) != 0UL;
+    feat.has_pmull   = (hwcap & HWCAP_PMULL) != 0UL;
+    feat.has_aes     = (hwcap & HWCAP_AES) != 0UL;
+    feat.has_dotprod = (hwcap & HWCAP_ASIMDDP) != 0UL;
+    feat.has_i8mm    = (hwcap2 & HWCAP2_I8MM) != 0UL;
+    feat.has_sha3    = (hwcap & HWCAP_SHA3) != 0UL;
+    feat.has_sve     = (hwcap & HWCAP_SVE) != 0UL;
+    feat.has_sve2    = (hwcap2 & HWCAP2_SVE2) != 0UL;
 #  else
     // AArch64 on Windows ARM64, BSD, etc. guarantees ASIMD/NEON.
     feat.has_asimd = true;
 #  endif
-#  if defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3)
+#  if defined(CHEETAH_HAS_ARM64_PMULL) || defined(CHEETAH_HAS_NEON_PMULL) || defined(CHEETAH_SWIFTPM_BUILD)
+    constexpr bool kCompiledArm64Pmull = true;
+#  else
+    constexpr bool kCompiledArm64Pmull = false;
+#  endif
+#  if defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3) || defined(CHEETAH_SWIFTPM_BUILD)
     constexpr bool kCompiledArm64Sha3 = true;
 #  else
     constexpr bool kCompiledArm64Sha3 = false;
@@ -347,8 +367,9 @@ uint32_t probe_host_isa_caps() noexcept {
 #  else
     constexpr bool kCompiledArm64Sve2 = false;
 #  endif
-    caps = evaluate_arm64_isa_caps(feat, /*compiled_neon=*/true, kCompiledArm64Sha3, kCompiledArm64Sve2);
-# endif  // CHEETAH_HAS_NEON
+    caps = evaluate_arm64_isa_caps(
+        feat, /*compiled_neon=*/true, kCompiledArm64Sha3, kCompiledArm64Sve2, kCompiledArm64Pmull);
+# endif  // CHEETAH_HAS_NEON || CHEETAH_SWIFTPM_BUILD
 
 #elif defined(__arm__) || defined(_M_ARM)
 # if defined(CHEETAH_HAS_NEON)
@@ -409,8 +430,29 @@ CheetahCpuIsa resolve_isa(CheetahCpuIsa requested) noexcept {
     return resolve_isa_from_caps(requested, cached_host_caps());
 }
 
+uint32_t arm64_capabilities() noexcept {
+    return cached_host_caps() & (kCapNeon | kCapArm64Pmull | kCapArm64Aes | kCapArm64DotProd |
+                                 kCapArm64I8mm | kCapArm64Sha3 | kCapArm64Sve2);
+}
+
+bool arm64_has_pmull() noexcept {
+    return (arm64_capabilities() & kCapArm64Pmull) != 0u;
+}
+
+bool arm64_has_aes() noexcept {
+    return (arm64_capabilities() & kCapArm64Aes) != 0u;
+}
+
+bool arm64_has_dotprod() noexcept {
+    return (arm64_capabilities() & kCapArm64DotProd) != 0u;
+}
+
+bool arm64_has_i8mm() noexcept {
+    return (arm64_capabilities() & kCapArm64I8mm) != 0u;
+}
+
 bool arm64_has_sha3() noexcept {
-    return (cached_host_caps() & kCapArm64Sha3) != 0u;
+    return (arm64_capabilities() & kCapArm64Sha3) != 0u;
 }
 
 bool has_neon_sha3() noexcept {
@@ -418,7 +460,7 @@ bool has_neon_sha3() noexcept {
 }
 
 bool arm64_has_sve2() noexcept {
-    return (cached_host_caps() & kCapArm64Sve2) != 0u;
+    return (arm64_capabilities() & kCapArm64Sve2) != 0u;
 }
 
 }  // namespace cheetah_internal

@@ -115,6 +115,7 @@ inline CheetahResult plan_decode_data(const CheetahPlan* p, size_t s,
 #include <string>
 #include <vector>
 
+#include "core/cpu_caps.hpp"
 #include "core/codec_api.hpp"
 #include "core/gf256.hpp"
 #include "core/gf65536_tower.hpp"
@@ -126,8 +127,6 @@ inline CheetahResult plan_decode_data(const CheetahPlan* p, size_t s,
 
 namespace cheetah_internal {
 bool isa_is_available(CheetahCpuIsa isa) noexcept;
-bool arm64_has_sha3() noexcept;
-bool arm64_has_sve2() noexcept;
 }  // namespace cheetah_internal
 
 namespace {
@@ -4039,23 +4038,31 @@ static void test_arm64_multi_tier_and_direct_lch_fastpaths(const std::vector<Isa
         void (*mac_rmw)(uint8_t* const dsts[4], uint32_t num_dst,
                         const uint8_t* const* srcs, uint32_t num_src,
                         const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
+        decltype(&cheetah_core::portable::gf8_delta_neon_armv80) delta;
     };
     std::vector<Arm64Tier> tiers;
     tiers.push_back({"neon_armv80", &cheetah_core::portable::get_portable_kernels_neon_armv80(),
                      &cheetah_core::shard_ec::get_shard_ec_kernels_neon_armv80(),
-                     &cheetah_core::portable::gf8_mac_rmw_4out_neon_armv80});
+                     &cheetah_core::portable::gf8_mac_rmw_4out_neon_armv80, &cheetah_core::portable::gf8_delta_neon_armv80});
+# if defined(CHEETAH_HAS_ARM64_PMULL)
+    if (cheetah_internal::arm64_has_pmull()) {
+        tiers.push_back({"neon_pmull", &cheetah_core::portable::get_portable_kernels_neon_pmull(),
+                         &cheetah_core::shard_ec::get_shard_ec_kernels_neon_pmull(),
+                         &cheetah_core::portable::gf8_mac_rmw_4out_neon_pmull, &cheetah_core::portable::gf8_delta_neon_pmull});
+    }
+# endif
 # if defined(CHEETAH_HAS_ARM64_SHA3)
     if (cheetah_internal::arm64_has_sha3()) {
         tiers.push_back({"neon_sha3", &cheetah_core::portable::get_portable_kernels_neon_sha3(),
                          &cheetah_core::shard_ec::get_shard_ec_kernels_neon_sha3(),
-                         &cheetah_core::portable::gf8_mac_rmw_4out_neon_sha3});
+                         &cheetah_core::portable::gf8_mac_rmw_4out_neon_sha3, &cheetah_core::portable::gf8_delta_neon_sha3});
     }
 # endif
 # if defined(CHEETAH_HAS_ARM64_SVE2)
     if (cheetah_internal::arm64_has_sve2()) {
         tiers.push_back({"sve2", &cheetah_core::portable::get_portable_kernels_sve2(),
                          &cheetah_core::shard_ec::get_shard_ec_kernels_sve2(),
-                         &cheetah_core::portable::gf8_mac_rmw_4out_sve2});
+                         &cheetah_core::portable::gf8_mac_rmw_4out_sve2, &cheetah_core::portable::gf8_delta_sve2});
     }
 # endif
 
@@ -4063,6 +4070,52 @@ static void test_arm64_multi_tier_and_direct_lch_fastpaths(const std::vector<Isa
     const ShardECKernelTable* ref_sec = &cheetah_core::shard_ec::get_shard_ec_kernels_scalar();
 
     for (const auto& tier : tiers) {
+        // Check all row counts, both forms of the delta, and untouched margins.
+        for (size_t len : {1u, 15u, 16u, 17u, 64u, 131u, 257u}) {
+            uint8_t a[257], b[257], cs[8] = {37, 0, 1, 255, 81, 2, 16, 93};
+            rng.fill(a, len);
+            rng.fill(b, len);
+            for (uint32_t rows = 1; rows <= 8; ++rows) {
+                for (bool replace : {false, true}) {
+                    for (bool ones : {false, true}) {
+                        uint8_t got[8][259], expected[8][259];
+                        uint8_t* ptrs[8];
+                        for (unsigned r = 0; r < 8; ++r) {
+                            rng.fill(got[r], sizeof(got[r]));
+                            ptrs[r] = got[r] + 1;
+                        }
+                        std::memcpy(expected, got, sizeof(got));
+                        for (unsigned r = 0; r < rows; ++r) {
+                            for (size_t k = 0; k < len; ++k) {
+                                const uint8_t v = a[k] ^ (replace ? b[k] : 0);
+                                expected[r][k + 1] ^= (ones && r == 0) ? v : cheetah_core::gf256_mul(v, cs[r]);
+                            }
+                        }
+                        tier.delta(ptrs, rows, a, replace ? b : nullptr, cs, ones, len);
+                        CHECK_TRUE(std::memcmp(expected, got, sizeof(got)) == 0, "ARM64 GF8 delta mismatch");
+                    }
+                }
+            }
+        }
+
+        // Nonzero accumulators, padded row strides and all GF16 twiddle classes.
+        for (uint16_t w : {0u, 1u, 0x5au, 0x100u, 0x4242u, 0xc715u}) {
+            const auto tw = cheetah_core::make_tower_twiddle(w, cheetah_core::kDefaultTowerAlpha);
+            const auto t1 = cheetah_core::make_tower_twiddle(0x7321u, cheetah_core::kDefaultTowerAlpha);
+            const auto t2 = cheetah_core::make_tower_twiddle(0x4000u, cheetah_core::kDefaultTowerAlpha);
+            constexpr size_t step = 320u, bytes = 256u;
+            AlignedBuf src(4 * step), ref(4 * step), got(4 * step);
+            rng.fill(src.ptr, 4 * step);
+            rng.fill(ref.ptr, 4 * step);
+            std::memcpy(got.ptr, ref.ptr, 4 * step);
+            ref_kt->r2b32->tower16_r4_inv_xor_acc(ref.ptr, src.ptr, step, tw, t1, t2, bytes);
+            tier.kt->r2b32->tower16_r4_inv_xor_acc(got.ptr, src.ptr, step, tw, t1, t2, bytes);
+            CHECK_TRUE(std::memcmp(ref.ptr, got.ptr, 4 * step) == 0, "ARM64 GF16 radix-4 inverse MAC");
+            ref_kt->r2b32->tower16_r2_inv_xor_acc(ref.ptr, ref.ptr + step, src.ptr, src.ptr + step, tw, bytes);
+            tier.kt->r2b32->tower16_r2_inv_xor_acc(got.ptr, got.ptr + step, src.ptr, src.ptr + step, tw, bytes);
+            CHECK_TRUE(std::memcmp(ref.ptr, got.ptr, 4 * step) == 0, "ARM64 GF16 radix-2 inverse MAC");
+        }
+
         // 2a. gf8_mac_rmw_4out across 1..4 rows, row0_is_ones, odd lengths
         for (size_t len : {size_t{1u}, size_t{15u}, size_t{16u}, size_t{64u}, size_t{131u}}) {
             for (uint32_t nd = 1u; nd <= 4u; ++nd) {
@@ -4257,6 +4310,11 @@ static void test_arm64_multi_tier_and_direct_lch_fastpaths(const std::vector<Isa
                 CHECK_TRUE(std::memcmp(rx.ptr, gx.ptr, bytes) == 0 &&
                            std::memcmp(ry.ptr, gy.ptr, bytes) == 0,
                            "ARM64 tier tower32_r2_inv mismatch");
+                ref_kt->r2b32->tower32_r2_inv_xor_acc(rx.ptr, ry.ptr, sx.ptr, sy.ptr, tw, bytes);
+                tier.kt->r2b32->tower32_r2_inv_xor_acc(gx.ptr, gy.ptr, sx.ptr, sy.ptr, tw, bytes);
+                CHECK_TRUE(std::memcmp(rx.ptr, gx.ptr, bytes) == 0 &&
+                           std::memcmp(ry.ptr, gy.ptr, bytes) == 0,
+                           "ARM64 tier tower32_r2_inv_xor_acc mismatch");
             }
         }
 

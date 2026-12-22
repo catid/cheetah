@@ -104,7 +104,7 @@ extern "C" {
 #define CHEETAH_SPIN_HOLD_OFF 0xFFFFFFFFu
 
 /* Fixed-width 32-bit ABI enum contract (immune to C -fshort-enums). */
-#ifdef __cplusplus
+#if defined(__cplusplus) || defined(__swift__)
 typedef enum CheetahResult : int32_t {
 #else
 typedef int32_t CheetahResult;
@@ -122,7 +122,7 @@ enum {
     CHEETAH_OUT_OF_MEMORY        =  -9, /* Dynamic allocation failed during plan or pool creation. */
     CHEETAH_INTERNAL_ERROR       = -10, /* Unexpected internal invariant failure. */
     CHEETAH_UNCORRECTABLE        = -11  /* Errors + erasures exceed correction radius or fail verification. */
-#ifdef __cplusplus
+#if defined(__cplusplus) || defined(__swift__)
 } CheetahResult;
 #else
 };
@@ -135,7 +135,7 @@ enum {
    GF(2^16) and GF(2^32) planar layouts, packet-tail plane packing depends on shard_bytes % packet_bytes
    so cooperating peers must agree on shard_bytes. For R >= 2, explicit engines (DIRECT, GF256_LCH,
    PHILCH16, PHILCH32) use distinct generator matrices and are not wire-interchangeable. */
-#ifdef __cplusplus
+#if defined(__cplusplus) || defined(__swift__)
 typedef enum CheetahEngine : uint32_t {
 #else
 typedef uint32_t CheetahEngine;
@@ -146,14 +146,14 @@ enum {
     CHEETAH_ENGINE_GF256_LCH = 2, /* Native GF(2^8) pruned LCH-AFFT (N <= 256). */
     CHEETAH_ENGINE_PHILCH16  = 3, /* Subfield-Collapsed Quadratic Tower LCH over GF(2^16) (N <= 65536). */
     CHEETAH_ENGINE_PHILCH32  = 4  /* Double-Subfield-Collapsed PhiLCH32 over GF(2^32) (N <= 16777216). */
-#ifdef __cplusplus
+#if defined(__cplusplus) || defined(__swift__)
 } CheetahEngine;
 #else
 };
 #endif
 
 /* Hardware SIMD backend selection (all ISAs produce 100% bit-identical wire output). */
-#ifdef __cplusplus
+#if defined(__cplusplus) || defined(__swift__)
 typedef enum CheetahCpuIsa : uint32_t {
 #else
 typedef uint32_t CheetahCpuIsa;
@@ -169,14 +169,14 @@ enum {
     CHEETAH_ISA_AVX512      = 7, /* x86-64 AVX-512F/BW/VL/DQ split-nibble LUT backend (no GFNI). */
     CHEETAH_ISA_NEON_SHA3   = 8, /* ARMv8.2-A NEON + FEAT_SHA3 (EOR3 / BCAX) 128-bit backend. */
     CHEETAH_ISA_SVE2        = 9  /* ARMv9 SVE2 + FEAT_SHA3 VLA backend (128-bit .. 2048-bit). */
-#ifdef __cplusplus
+#if defined(__cplusplus) || defined(__swift__)
 } CheetahCpuIsa;
 #else
 };
 #endif
 
 /* Non-temporal streaming store policy for large output slabs. */
-#ifdef __cplusplus
+#if defined(__cplusplus) || defined(__swift__)
 typedef enum CheetahNtPolicy : uint32_t {
 #else
 typedef uint32_t CheetahNtPolicy;
@@ -185,7 +185,7 @@ enum {
     CHEETAH_NT_AUTO   = 0, /* Topology & LLC footprint heuristic (default). */
     CHEETAH_NT_OFF    = 1, /* Keep output lines cache-temporal (best when caller reads/hashes output immediately). */
     CHEETAH_NT_ALWAYS = 2  /* Force non-temporal streaming stores on 64B-aligned output slabs. */
-#ifdef __cplusplus
+#if defined(__cplusplus) || defined(__swift__)
 } CheetahNtPolicy;
 #else
 };

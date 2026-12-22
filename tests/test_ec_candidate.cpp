@@ -16,6 +16,7 @@
 #include "cheetah.h"
 #include "cheetah.hpp"
 #include "core/codec_api.hpp"
+#include "core/cpu_caps.hpp"
 #include "core/gf256.hpp"
 #include "core/gf65536_tower.hpp"
 #include "core/regime0_direct.hpp"
@@ -212,6 +213,11 @@ const ShardECKernelTable* expected_shard_ec_table_for_isa(CheetahCpuIsa isa) noe
 #endif
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON:
+# if defined(CHEETAH_HAS_ARM64_PMULL) && (defined(__aarch64__) || defined(_M_ARM64))
+            if (cheetah_internal::arm64_has_pmull()) {
+                return &get_shard_ec_kernels_neon_pmull();
+            }
+# endif
             return &get_shard_ec_kernels_neon_armv80();
 # if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON_SHA3:
@@ -688,7 +694,14 @@ void test_t54_xfer06_project_dot_differential() {
 # endif
 #endif
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
-    if (host_supports_isa(CHEETAH_ISA_NEON)) isas.push_back(&get_shard_ec_kernels_neon_armv80());
+    if (host_supports_isa(CHEETAH_ISA_NEON)) {
+        isas.push_back(&get_shard_ec_kernels_neon_armv80());
+# if defined(CHEETAH_HAS_ARM64_PMULL) && (defined(__aarch64__) || defined(_M_ARM64))
+        if (cheetah_internal::arm64_has_pmull()) {
+            isas.push_back(&get_shard_ec_kernels_neon_pmull());
+        }
+# endif
+    }
 # if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
     if (host_supports_isa(CHEETAH_ISA_NEON_SHA3)) isas.push_back(&get_shard_ec_kernels_neon_sha3());
 # endif

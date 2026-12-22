@@ -313,7 +313,7 @@ IGNORED_LINKER_DYNSYMS = frozenset({"_init", "_fini", "_edata", "_end", "__bss_s
 
 VALID_TIERS = frozenset({
     "baseline", "ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni",
-    "neon", "neon_sha3", "sve2",
+    "neon", "neon_pmull", "neon_sha3", "sve2",
 })
 
 MACHO_MH_MAGIC_32 = 0xFEEDFACE
@@ -526,7 +526,7 @@ def check_arm64_instruction(
     tier: str, raw_word: Optional[int], mnem: str, code: str
 ) -> Optional[str]:
     """Enforce strict per-tier ARM64 ISA ceilings across baseline, neon, neon_sha3, and sve2 TUs."""
-    if tier not in ("baseline", "neon", "neon_sha3", "sve2"):
+    if tier not in ("baseline", "neon", "neon_pmull", "neon_sha3", "sve2"):
         return f"invalid tier '{tier}' for ARM64 object"
     low_mnem = mnem.strip().lower()
     if (
@@ -537,7 +537,7 @@ def check_arm64_instruction(
         return f"undecodable/undefined ARM64 instruction '{mnem}'"
     # Check raw 32-bit machine word for 64x64->128 FEAT_PMULL (`0 Q 001110 11 1 Rm[20:16] 111000 Rn Rd`)
     # unconditionally across ALL ARM64 tiers (excludes Rm bits [20:16] via mask 0xBFE0FC00, CH-P1-06).
-    if raw_word is not None and (raw_word & 0xBFE0FC00) == 0x0EE0E000:
+    if tier != "neon_pmull" and raw_word is not None and (raw_word & 0xBFE0FC00) == 0x0EE0E000:
         return f"forbidden +crypto 64-bit '{mnem}' (.1q/.1d/.2d FEAT_PMULL) in {tier} ARM64 TU"
     # Raw 32-bit check for SME SVCR access (`MRS/MSR SVCR` 0xD51B4240/0xD53B4240 and
     # `MSR SVCRSM/SVCRZA/SVCRSMZA, #imm` op1=3, CRn=4, op2 in {3,4,5}, Rt=31 -> smstart/smstop),
@@ -575,7 +575,7 @@ def check_arm64_instruction(
         return f"forbidden ARMv8.2-A +sha3 instruction '{mnem}' in {tier} ARMv8.0-A TU"
     if ARM64_CRYPTO_MNEM_RE.match(low_mnem):
         return f"forbidden +crypto (AES/SHA/SM3/SM4) instruction '{mnem}' in {tier} ARM64 TU"
-    if low_mnem in ("pmull", "pmull2") and ARM64_PMULL64_OPERAND_RE.search(ops):
+    if tier != "neon_pmull" and low_mnem in ("pmull", "pmull2") and ARM64_PMULL64_OPERAND_RE.search(ops):
         return f"forbidden +crypto 64-bit '{mnem}' (.1q/.1d/.2d FEAT_PMULL) in {tier} ARM64 TU"
     if ARM64_FP_ARITH_MNEM_RE.match(low_mnem):
         if ARM64_FP16_VEC_OPERAND_RE.search(ops) or ARM64_FP16_SCALAR_HREG_RE.search(ops):
@@ -1021,6 +1021,8 @@ def find_llvm_objdump_optional() -> Optional[str]:
 def arm64_tier_strict_decode_flags(tier: str) -> List[str]:
     if tier == "sve2":
         return ["--mcpu=cortex-a53", "--mattr=-crc,-crypto,+sha3,+sve,+sve2"]
+    if tier == "neon_pmull":
+        return ["--mcpu=cortex-a53", "--mattr=-crc,+crypto"]
     if tier == "neon_sha3":
         return ["--mcpu=cortex-a53", "--mattr=-crc,-crypto,+sha3"]
     return ["--mcpu=cortex-a53", "--mattr=-crc,-crypto"]
@@ -1596,8 +1598,18 @@ def audit_linked_elf(
             target_set.add(sym_name[1:])
 
     if arch == "arm64":
+        allowed_arm64_pmull_syms: Set[str] = set()
         allowed_arm64_sha3_syms: Set[str] = set()
         allowed_arm64_sve2_syms: Set[str] = set()
+        for obj in simd_objs_by_tier.get("neon_pmull", []):
+            obj_m = macho_arch_args("arm64", is_macho_binary(obj))
+            for cur_nm in nm_bins:
+                for nm_flags in nm_flag_sets:
+                    nm_out = run_cmd([cur_nm, *obj_m, *nm_flags, str(obj)])
+                    for line in nm_out.splitlines():
+                        parts = line.split(None, 2)
+                        if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
+                            _add_norm_sym(allowed_arm64_pmull_syms, parts[2])
         for obj in simd_objs_by_tier.get("neon_sha3", []):
             obj_m = macho_arch_args("arm64", is_macho_binary(obj))
             for cur_nm in nm_bins:
@@ -1724,6 +1736,12 @@ def audit_linked_elf(
                 or norm_sym in allowed_arm64_sha3_syms
             ):
                 eff_tier = "neon_sha3"
+            elif (
+                cur_sym in allowed_arm64_pmull_syms
+                or base_sym in allowed_arm64_pmull_syms
+                or norm_sym in allowed_arm64_pmull_syms
+            ):
+                eff_tier = "neon_pmull"
             else:
                 eff_tier = "baseline"
             reason = check_arm64_instruction(eff_tier, raw_word, mnem, code)
@@ -1746,6 +1764,8 @@ def audit_linked_elf(
         )
         if llvm_od and insn_count > 0 and leaks == 0:
             active_linked_tiers = ["baseline"]
+            if allowed_arm64_pmull_syms:
+                active_linked_tiers.append("neon_pmull")
             if allowed_arm64_sha3_syms:
                 active_linked_tiers.append("neon_sha3")
             if allowed_arm64_sve2_syms:
@@ -1811,6 +1831,12 @@ def audit_linked_elf(
                         or n_sym in allowed_arm64_sha3_syms
                     ):
                         sym_tier = "neon_sha3"
+                    elif (
+                        st_sym in allowed_arm64_pmull_syms
+                        or b_sym in allowed_arm64_pmull_syms
+                        or n_sym in allowed_arm64_pmull_syms
+                    ):
+                        sym_tier = "neon_pmull"
                     else:
                         sym_tier = "baseline"
                     if sym_tier != chk_tier:
@@ -2136,6 +2162,7 @@ def run_self_test() -> int:
         ("baseline", "  14: 1ee24020 	fcvt	s0, h1"),
         ("baseline", "  18: 54fffa21 	b.ne	8398 <fn+0x128>"),
         ("baseline", "  1c: d65f03c0 	ret"),
+        ("neon_pmull", "  1c: 0ee2e020 	pmull	v0.1q, v1.1d, v2.1d"),
         ("neon_sha3", "  20: ce020820 	eor3	v0.16b, v1.16b, v2.16b, v3.16b"),
         ("neon_sha3", "  24: ce220820 	bcax	v0.16b, v1.16b, v2.16b, v3.16b"),
         ("neon_sha3", "  28: ce820420 	xar	v0.2d, v1.2d, v2.2d, #1"),
@@ -2224,6 +2251,8 @@ def run_self_test() -> int:
         ("neon_sha3", "  b4: 04203000 	eor	z0.d, z0.d, z1.d"),
         ("neon_sha3", "  b8: 85804000 	ldr	z0, [x0]"),
         ("neon_sha3", "  bc: 4e284820 	aese	v0.16b, v1.16b"),
+        ("neon_pmull", "  bf: ce020820 	eor3	v0.16b, v1.16b, v2.16b, v3.16b"),
+        ("neon_pmull", "  be: 4e284820 	aese	v0.16b, v1.16b"),
         ("neon_sha3", "  c0: 0ee2e020 	pmull	v0.1q, v1.1d, v2.1d"),
         ("neon_sha3", "  c4: c8e1fc20 	casal	x1, x0, [x1]"),
         ("neon_sha3", "  c8: 1ac15000 	crc32cb	w0, w0, w1"),
@@ -3262,12 +3291,13 @@ def run_audit(args: argparse.Namespace) -> int:
         return 2
     if arch == "x86_64" and (
         expected_by_tier.get("neon")
+        or expected_by_tier.get("neon_pmull")
         or expected_by_tier.get("neon_sha3")
         or expected_by_tier.get("sve2")
     ):
         arm_present = {
             t: sorted(expected_by_tier[t])
-            for t in ("neon", "neon_sha3", "sve2")
+            for t in ("neon", "neon_pmull", "neon_sha3", "sve2")
             if expected_by_tier.get(t)
         }
         print(
@@ -3301,14 +3331,14 @@ def run_audit(args: argparse.Namespace) -> int:
         if tier is None:
             errors.append(f"Unclassified library object file (not in cheetah_isa_manifest.json): {rel_src}")
             continue
-        if arch == "x86_64" and tier in ("neon", "neon_sha3", "sve2"):
+        if arch == "x86_64" and tier in ("neon", "neon_pmull", "neon_sha3", "sve2"):
             errors.append(f"Unexpected ARM/NEON object ({tier}) in x86_64 build: {rel_src}")
             continue
-        if arch == "arm64" and tier not in ("baseline", "neon", "neon_sha3", "sve2"):
+        if arch == "arm64" and tier not in ("baseline", "neon", "neon_pmull", "neon_sha3", "sve2"):
             errors.append(f"Unexpected x86-64 SIMD object ({tier}) in arm64 build: {rel_src}")
             continue
         if arch == "macos_universal":
-            if tier in ("neon", "neon_sha3", "sve2"):
+            if tier in ("neon", "neon_pmull", "neon_sha3", "sve2"):
                 obj_arch_specs: List[Tuple[str, bool]] = [("arm64", False)]
             elif tier in ("ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni"):
                 obj_arch_specs = [("x86_64", False)]
@@ -3340,7 +3370,7 @@ def run_audit(args: argparse.Namespace) -> int:
 
     expected_all = set(src_to_tier.keys())
     if arch == "x86_64":
-        for arm_t in ("neon", "neon_sha3", "sve2"):
+        for arm_t in ("neon", "neon_pmull", "neon_sha3", "sve2"):
             expected_all -= expected_by_tier.get(arm_t, set())
     missing_objs = sorted(expected_all - seen_sources)
     if missing_objs:
@@ -3357,7 +3387,7 @@ def run_audit(args: argparse.Namespace) -> int:
         if not sp_ok:
             errors.extend(sp_errs)
     arm_spill_targets: List[Path] = []
-    for stier in ("neon", "neon_sha3", "sve2"):
+    for stier in ("neon", "neon_pmull", "neon_sha3", "sve2"):
         arm_spill_targets.extend(simd_objs_by_tier.get(stier, []))
     if arm_spill_targets:
         sp_ok, _, sp_errs, _ = verify_simd_spills.audit_targets(
@@ -3385,7 +3415,7 @@ def run_audit(args: argparse.Namespace) -> int:
                 )
                 continue
             if arch == "macos_universal":
-                if itier in ("neon", "neon_sha3", "sve2"):
+                if itier in ("neon", "neon_pmull", "neon_sha3", "sve2"):
                     i_specs: List[Tuple[str, bool]] = [("arm64", False)]
                 elif itier in ("ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni"):
                     i_specs = [("x86_64", False)]
@@ -3503,7 +3533,7 @@ def run_audit(args: argparse.Namespace) -> int:
 
     tier_summary = ", ".join(
         f"{t}={counts_by_tier.get(t, 0)}"
-        for t in ("baseline", "ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni", "neon", "neon_sha3", "sve2")
+        for t in ("baseline", "ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni", "neon", "neon_pmull", "neon_sha3", "sve2")
         if counts_by_tier.get(t, 0) > 0
     )
     abi_msg = (
@@ -3545,7 +3575,7 @@ def run_object_map_audit(tsv_path: Path, verbose: bool) -> int:
         if not obj_path.is_file():
             errors.append(f"Missing object file in --object-map: {obj_path}")
             continue
-        if tier in ("neon", "neon_sha3", "sve2"):
+        if tier in ("neon", "neon_pmull", "neon_sha3", "sve2"):
             target_arches = ["arm64"]
         elif tier in ("ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni"):
             target_arches = ["x86_64"]
@@ -3577,7 +3607,7 @@ def run_object_map_audit(tsv_path: Path, verbose: bool) -> int:
             )
             total_insns += insns
         counts_by_tier[tier] = counts_by_tier.get(tier, 0) + 1
-        if tier in ("avx512", "avx512_gfni", "neon", "neon_sha3", "sve2"):
+        if tier in ("avx512", "avx512_gfni", "neon", "neon_pmull", "neon_sha3", "sve2"):
             sp_ok, _, sp_errs, _ = verify_simd_spills.audit_targets(
                 [obj_path], required_arches=target_arches
             )

@@ -6,22 +6,22 @@
 
 #define CHEETAH_PK_IMPL_NEON 1
 #define CHEETAH_NEON_OPS_STRUCT_NAME NeonOps
+#include "core/cpu_caps.hpp"
 #include "vec_ops_neon.hpp"
 #include "portable_kernels_template.hpp"
-
-#if (defined(__aarch64__) || defined(_M_ARM64)) && \
-    (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3) || defined(CHEETAH_HAS_ARM64_SVE2))
-namespace cheetah_internal {
-bool arm64_has_sha3() noexcept;
-bool arm64_has_sve2() noexcept;
-}  // namespace cheetah_internal
-#endif
 
 namespace cheetah_core::portable {
 
 const PortableKernelTable& get_portable_kernels_neon_armv80() noexcept {
     return PortableKernelImpl<NeonOps>::portable_table();
 }
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+void gf8_delta_neon_armv80(uint8_t* const* dsts, uint32_t rows, const uint8_t* src,
+                       const uint8_t* other, const uint8_t* coeffs, bool ones, size_t len) noexcept {
+    NeonOps::gf8_delta(dsts, rows, src, other, coeffs, ones, len);
+}
+#endif
 
 void gf8_mac_rmw_4out_neon_armv80(uint8_t* const dsts[4], uint32_t num_dst,
                                   const uint8_t* const* srcs, uint32_t num_src,
@@ -36,9 +36,14 @@ const PortableKernelTable& get_portable_kernels_neon() noexcept {
         return get_portable_kernels_sve2();
     }
 #endif
-#if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3)) && (defined(__aarch64__) || defined(_M_ARM64))
+#if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
     if (cheetah_internal::arm64_has_sha3()) {
         return get_portable_kernels_neon_sha3();
+    }
+#endif
+#if (defined(CHEETAH_HAS_ARM64_PMULL) || defined(CHEETAH_HAS_NEON_PMULL) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
+    if (cheetah_internal::arm64_has_pmull()) {
+        return get_portable_kernels_neon_pmull();
     }
 #endif
     return get_portable_kernels_neon_armv80();
@@ -53,9 +58,15 @@ void gf8_mac_rmw_4out_neon(uint8_t* const dsts[4], uint32_t num_dst,
         return;
     }
 #endif
-#if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3)) && (defined(__aarch64__) || defined(_M_ARM64))
+#if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
     if (cheetah_internal::arm64_has_sha3()) {
         gf8_mac_rmw_4out_neon_sha3(dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+        return;
+    }
+#endif
+#if (defined(CHEETAH_HAS_ARM64_PMULL) || defined(CHEETAH_HAS_NEON_PMULL) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
+    if (cheetah_internal::arm64_has_pmull()) {
+        gf8_mac_rmw_4out_neon_pmull(dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
         return;
     }
 #endif
@@ -76,9 +87,14 @@ const ShardECKernelTable& get_shard_ec_kernels_neon() noexcept {
         return get_shard_ec_kernels_sve2();
     }
 #endif
-#if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3)) && (defined(__aarch64__) || defined(_M_ARM64))
+#if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
     if (cheetah_internal::arm64_has_sha3()) {
         return get_shard_ec_kernels_neon_sha3();
+    }
+#endif
+#if (defined(CHEETAH_HAS_ARM64_PMULL) || defined(CHEETAH_HAS_NEON_PMULL) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
+    if (cheetah_internal::arm64_has_pmull()) {
+        return get_shard_ec_kernels_neon_pmull();
     }
 #endif
     return get_shard_ec_kernels_neon_armv80();

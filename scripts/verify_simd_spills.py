@@ -957,7 +957,7 @@ def audit_targets(
     def _tier_required_arches(tier: str, rel_src: str, manifest_arch: str) -> List[str]:
         if tier in ("ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni"):
             return ["x86_64"]
-        if tier in ("neon", "neon_sha3", "sve2"):
+        if tier in ("neon", "neon_pmull", "neon_sha3", "sve2"):
             return ["arm64"]
         if manifest_arch == "macos_universal":
             if rel_src in X86_ONLY_BASELINE_MANIFEST_SRCS:

@@ -69,6 +69,9 @@ struct PhysicalCoreInfo {
     int primary_cpu = 0;               // First hardware thread on this core
     int smt_sibling_cpu = -1;          // First SMT sibling on this core (-1 if none)
     std::vector<int> smt_sibling_cpus; // All SMT sibling CPUs on this core (supports SMT2/4/8)
+#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__))
+    int cpu_capacity = 0;             // Linux scheduler scale, zero when unavailable
+#endif
 };
 
 struct CcdDomain {

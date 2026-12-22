@@ -4064,7 +4064,9 @@ int cli_main(int argc, char** argv) {
     ::umask(g_saved_umask);
 #endif
     int rc = 1;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     try {
+#endif
         if (argc < 2) {
             print_usage();
             rc = 1;
@@ -4101,6 +4103,7 @@ int cli_main(int argc, char** argv) {
                 }
             }
         }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "error: out of memory\n");
         rc = 1;
@@ -4111,6 +4114,7 @@ int cli_main(int argc, char** argv) {
         std::fprintf(stderr, "error: unexpected internal error\n");
         rc = 1;
     }
+#endif
 
     if (std::fflush(stdout) != 0 || std::ferror(stdout) != 0) {
         std::fprintf(stderr, "error: failed to write to stdout\n");

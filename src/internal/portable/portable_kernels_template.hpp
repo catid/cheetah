@@ -2159,9 +2159,15 @@ struct PortableKernelImpl {
                                              size_t row_step, const TowerTwiddle& tw02,
                                              const TowerTwiddle& tw01, const TowerTwiddle& tw23,
                                              size_t bytes) noexcept {
+#if defined(CHEETAH_PK_IMPL_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        Ops::template tower_r4_inv_planar_general<true>(
+            acc_base, acc_base + row_step, acc_base + 2u * row_step, acc_base + 3u * row_step,
+            tw02, tw01, tw23, bytes & ~size_t{127u}, tmp_base, row_step);
+#else
         for (size_t pos = 0; pos + 128u <= bytes; pos += 128u) {
             r2b32_tower16_r4_inv_xor_acc_128(acc_base, tmp_base, row_step, pos, tw02, tw01, tw23);
         }
+#endif
     }
 
     static void r2b32_tower16_r4_f4_fwd(uint8_t* p0, uint8_t* p1, uint8_t* p2, uint8_t* p3,
@@ -2246,9 +2252,13 @@ struct PortableKernelImpl {
     static void r2b32_tower16_r2_inv_xor_acc(uint8_t* ax, uint8_t* ay,
                                              const uint8_t* tx, const uint8_t* ty,
                                              const TowerTwiddle& tw, size_t bytes) noexcept {
+#if defined(CHEETAH_PK_IMPL_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        Ops::tower16_inv_acc(ax, ay, tx, ty, tw, bytes & ~size_t{127u});
+#else
         for (size_t pos = 0; pos + 128u <= bytes; pos += 128u) {
             r2b32_tower16_r2_inv_xor_acc_128(ax + pos, ay + pos, tx + pos, ty + pos, tw);
         }
+#endif
     }
 
     // Core 128B packet multiply C = A * W over GF(2^32) using Ops' SIMD GF(2^16) engine.
@@ -2421,9 +2431,13 @@ struct PortableKernelImpl {
                                              const uint8_t* __restrict tx,
                                              const uint8_t* __restrict ty,
                                              const Tower32Twiddle& tw, size_t bytes) noexcept {
+#if defined(CHEETAH_PK_IMPL_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        Ops::tower32_inv_acc(ax, ay, tx, ty, tw, bytes & ~size_t{127u});
+#else
         for (size_t pos = 0; pos + 128u <= bytes; pos += 128u) {
             r2b32_tower32_r2_inv_xor_acc_128(ax + pos, ay + pos, tx + pos, ty + pos, tw);
         }
+#endif
     }
 
     CHEETAH_NOINLINE static void r2b32_pad64(uint8_t* dst128, const uint8_t* src64) noexcept {
@@ -2855,6 +2869,43 @@ struct PortableKernelImpl {
         const size_t full128 = len & ~size_t{127u};
         const bool has_tail64 = ((len & size_t{64u}) != 0u);
 
+#if defined(CHEETAH_PK_IMPL_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        // Coefficients are already contiguous within each output row.
+        for (uint32_t cb = 0; cb < count && full128; ) {
+            const uint32_t jb = pk_min_u32(16u, count - cb);
+            const bool load = !first_batch || cb != 0;
+            uint32_t r = 0;
+            for (; r + 1 < k_out; r += 2) {
+                Ops::template gf16_matmul_tile_pmull<2>(dsts[r], dsts[r + 1], srcs + cb, jb,
+                    tws[r] + cb, tws[r + 1] + cb, full128, load, false, false);
+            }
+            if (r < k_out) {
+                Ops::template gf16_matmul_tile_pmull<1>(dsts[r], nullptr, srcs + cb, jb,
+                    tws[r] + cb, nullptr, full128, load, false, false);
+            }
+            cb += jb;
+        }
+        if (has_tail64) {
+            // Four 16-byte planes hold two independent GF16 vectors.
+            for (uint32_t r = 0; r < k_out; ++r) {
+                for (size_t off = full128; off < full128 + 64u; off += 32u) {
+                    uint8_t* dp = dsts[r] + off;
+                    uint8x16_t lo = first_batch ? vdupq_n_u8(0) : vld1q_u8(dp);
+                    uint8x16_t hi = first_batch ? vdupq_n_u8(0) : vld1q_u8(dp + 16);
+                    for (uint32_t j = 0; j < count; ++j) {
+                        const uint8_t* sp = srcs[j] + off;
+                        uint8x16_t a, b;
+                        Ops::neon_gf16_mul_16B_onthefly(vld1q_u8(sp), vld1q_u8(sp + 16),
+                            kNibblePairTbl.entry, tws[r][j], vdupq_n_u8(15), a, b);
+                        lo = veorq_u8(lo, a);
+                        hi = veorq_u8(hi, b);
+                    }
+                    vst1q_u8(dp, lo);
+                    vst1q_u8(dp + 16, hi);
+                }
+            }
+        }
+#else
         if (full128 > 0u) {
             // Explicitly aggregate-initialize every element so Clang -O0 never emits
             // a weak COMDAT TowerTwiddle::TowerTwiddle() inside a SIMD leaf TU.
@@ -2894,6 +2945,7 @@ struct PortableKernelImpl {
                                    first_batch && (j == 0u));
             }
         }
+#endif
     }
 
     static void r2b32_bary_accum_1_gf16sub(uint8_t* __restrict dst0,
@@ -2970,9 +3022,20 @@ struct PortableKernelImpl {
     }
 
     static CHEETAH_FORCE_INLINE void pk_xor_lin_tw32(LinTw32& dst, const LinTw32& src) noexcept {
+#if defined(CHEETAH_PK_IMPL_NEON) && defined(__aarch64__)
+        // Only nine bytes are live. A scalar XOR lets Clang carry the state
+        // through the butterfly call in callee-saved general registers.
+        uint64_t x, y;
+        std::memcpy(&x, dst.k, sizeof(x));
+        std::memcpy(&y, src.k, sizeof(y));
+        x ^= y;
+        std::memcpy(dst.k, &x, sizeof(x));
+        dst.k[8] ^= src.k[8];
+#else
         for (uint32_t i = 0u; i < 9u; ++i) {
             dst.k[i] = static_cast<uint8_t>(dst.k[i] ^ src.k[i]);
         }
+#endif
     }
 
     static CHEETAH_FORCE_INLINE TowerTwiddle pk_classify_tw16(
@@ -3768,6 +3831,9 @@ struct PortableKernelImpl {
             sec_scale_gf8(dst, src, len, tw.m0.k0, xor_acc);
             return;
         }
+#if defined(CHEETAH_PK_IMPL_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        Ops::scale_interleaved32(dst, src, len, tw, xor_acc);
+#else
         const size_t full_len = len & ~size_t{127u};
         alignas(64) uint8_t tmp_pl[128];
         for (size_t i = 0u; i < full_len; i += 128u) {
@@ -3818,6 +3884,7 @@ struct PortableKernelImpl {
                 }
             }
         }
+#endif
     }
 
 #if defined(CHEETAH_PK_IMPL_AVX512)
@@ -4692,6 +4759,9 @@ struct PortableKernelImpl {
         if (tw.kind == Twiddle32Kind::GF256) {
             return Ops::scale_xor_cmp_gf8(src, cmp, len, tw.m0.k0);
         }
+#if defined(CHEETAH_PK_IMPL_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        return Ops::scale_cmp32(src, cmp, len, tw);
+#else
         const size_t full_len = len & ~size_t{127u};
         if (full_len > 0u) {
             alignas(64) uint8_t tmp[256];
@@ -4718,6 +4788,7 @@ struct PortableKernelImpl {
             }
         }
         return 0u;
+#endif
     }
 
     // M-CH-5A: Populate all 9 portable ShardECKernelTable optional slots across all 5 ISAs!
@@ -4781,7 +4852,16 @@ struct PortableKernelImpl {
                 continue;
             }
             if (tw.kind == TwiddleKind::Subfield) {
-                Ops::scale_buf(dp, lam_pkt64, 64u, tw.k0);
+                // Use the deinterleaved input already in registers. Calling the
+                // scalable buffer kernel here forces a save of both NEON pairs.
+                const NeonTbl t = neon_load_lut(tw.k0);
+                auto scale_pair = [&](uint8x16x2_t q, uint8_t* out) noexcept {
+                    q.val[0] = neon_gf_mul_vec(q.val[0], t, mask_0f);
+                    q.val[1] = neon_gf_mul_vec(q.val[1], t, mask_0f);
+                    vst2q_u8(out, q);
+                };
+                scale_pair(q0, dp);
+                scale_pair(q1, dp + 32u);
                 continue;
             }
             const NeonTbl t0 = neon_load_lut(tw.k0);
@@ -4867,6 +4947,18 @@ struct PortableKernelImpl {
                                            uint8_t c0,
                                            uint8_t c1) noexcept {
         if (len == 0u) return 0u;
+#if defined(CHEETAH_PK_IMPL_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        const NeonTbl t0 = neon_load_lut(c0), t1 = neon_load_lut(c1);
+        const uint8x16_t mask = vdupq_n_u8(15);
+        size_t i = 0;
+        for (; len - i >= 16u; i += 16u) {
+            const uint8x16_t a = neon_gf_mul_xor_vec(vld1q_u8(cmp + i), vld1q_u8(src0 + i), t0, mask);
+            if (vmaxvq_u8(neon_gf_mul_xor_vec(a, vld1q_u8(src1 + i), t1, mask))) return 1u;
+        }
+        for (; i < len; ++i) {
+            if ((pk_gf256_mul(src0[i], c0) ^ pk_gf256_mul(src1[i], c1)) != cmp[i]) return 1u;
+        }
+#else
         alignas(64) uint8_t tmp[256];
         for (size_t i = 0u; i < len; ) {
             const size_t chunk = pk_min_sz(size_t{256u}, len - i);
@@ -4875,6 +4967,7 @@ struct PortableKernelImpl {
             if (Ops::xor_cmp_or_reduce(tmp, cmp + i, chunk) != 0u) return 1u;
             i += chunk;
         }
+#endif
         return 0u;
     }
 

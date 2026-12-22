@@ -52,6 +52,8 @@ namespace cheetah_core {
 
 namespace {
 
+size_t query_runtime_page_size() noexcept;
+
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
 struct PoolDiagAtomics {
     std::atomic<uint64_t> dispatch_calls{0u};
@@ -93,6 +95,17 @@ struct PoolTraceLockGuard {
 #endif
 
 #if defined(__linux__)
+
+// All callers pin the calling thread, including the owner-only restore.
+// Bionic exposes the sched_* API and lacks the pthread_*affinity_np pair.
+int set_current_affinity(size_t bytes, const cpu_set_t* set) noexcept {
+#if defined(__ANDROID__)
+    if (::sched_setaffinity(0, bytes, set) == 0) return 0;
+    return errno != 0 ? errno : EIO;
+#else
+    return pthread_setaffinity_np(pthread_self(), bytes, set);
+#endif
+}
 
 struct ReusableCpuSet {
     cpu_set_t stack_set{};
@@ -139,7 +152,7 @@ struct ReusableCpuSet {
             CPU_ZERO(s);
             CPU_SET(cpu_id, s);
         }
-        const int rc = pthread_setaffinity_np(pthread_self(), set_bytes, s);
+        const int rc = set_current_affinity(set_bytes, s);
         if (err_out) *err_out = rc;
         return rc == 0;
     }
@@ -173,7 +186,7 @@ struct ReusableCpuSet {
             if (err_out) *err_out = EINVAL;
             return false;
         }
-        const int rc = pthread_setaffinity_np(pthread_self(), set_bytes, s);
+        const int rc = set_current_affinity(set_bytes, s);
         if (err_out) *err_out = rc;
         return rc == 0;
     }
@@ -478,7 +491,7 @@ HardwareTopology make_fallback_topology() {
     } else if (fast_total_l2 > 0u) {
         topo.caches.l3_bytes_per_ccd = fast_total_l2;
     }
-    if (fast_phys > 0u && static_cast<int>(fast_phys) <= topo.num_physical_cores) {
+    if (fast_phys > 0u && fast_phys < static_cast<size_t>(topo.num_physical_cores)) {
         topo.num_fast_cores = static_cast<int>(fast_phys);
     }
 #endif
@@ -512,6 +525,19 @@ HardwareTopology make_fallback_topology() {
 }
 
 #if defined(__linux__)
+#if defined(__aarch64__) || defined(__arm__)
+int count_fast_cores(const std::vector<PhysicalCoreInfo>& cores) noexcept {
+    if (cores.empty()) return 0;
+    const auto slow = std::min_element(cores.begin(), cores.end(), [](const auto& a, const auto& b) {
+        return a.cpu_capacity < b.cpu_capacity;
+    });
+    if (slow->cpu_capacity <= 0) return 0;
+    return static_cast<int>(std::count_if(cores.begin(), cores.end(), [&](const auto& c) {
+        return c.cpu_capacity > slow->cpu_capacity;
+    }));
+}
+#endif
+
 HardwareTopology discover_topology_for_cpus(const std::vector<int>& cpus) {
     if (cpus.empty()) {
         return detail::make_single_thread_fallback_topology();
@@ -522,6 +548,7 @@ HardwareTopology discover_topology_for_cpus(const std::vector<int>& cpus) {
 
     std::map<int, std::string> cpu_l3_key;
     std::map<std::string, size_t> l3_key_size;
+    std::map<std::string, size_t> l2_cluster_size;
     std::map<std::string, std::vector<int>> l3_groups;
 
     for (int c : cpus) {
@@ -552,8 +579,14 @@ HardwareTopology discover_topology_for_cpus(const std::vector<int>& cpus) {
                 topo.caches.l1d_bytes = bytes;
             } else if (level == 1 && type == "Instruction" && topo.caches.l1i_bytes == 0) {
                 topo.caches.l1i_bytes = bytes;
-            } else if (level == 2 && topo.caches.l2_bytes == 0) {
-                topo.caches.l2_bytes = bytes;
+            } else if (level == 2) {
+                if (topo.caches.l2_bytes == 0) {
+                    topo.caches.l2_bytes = bytes;
+                }
+                std::string l2_scl;
+                if (bytes > 0u && read_sysfs_string(idx_dir + "/shared_cpu_list", l2_scl)) {
+                    l2_cluster_size[l2_scl] = std::max(l2_cluster_size[l2_scl], bytes);
+                }
             } else if (level == 3) {
                 if (topo.caches.l3_bytes_per_ccd == 0) {
                     topo.caches.l3_bytes_per_ccd = bytes;
@@ -568,6 +601,23 @@ HardwareTopology discover_topology_for_cpus(const std::vector<int>& cpus) {
         }
     }
 
+#if defined(__aarch64__) || defined(__arm__)
+    // Some Android sandboxes restrict cache sysfs. Leave unknown sizes at
+    // zero when libc also has no information, rather than guessing a model.
+# if defined(_SC_LEVEL1_DCACHE_SIZE)
+    if (!topo.caches.l1d_bytes) {
+        const long bytes = ::sysconf(_SC_LEVEL1_DCACHE_SIZE);
+        if (bytes > 0) topo.caches.l1d_bytes = static_cast<size_t>(bytes);
+    }
+# endif
+# if defined(_SC_LEVEL2_CACHE_SIZE)
+    if (!topo.caches.l2_bytes) {
+        const long bytes = ::sysconf(_SC_LEVEL2_CACHE_SIZE);
+        if (bytes > 0) topo.caches.l2_bytes = static_cast<size_t>(bytes);
+    }
+# endif
+#endif
+
     std::vector<std::pair<int, std::string>> sorted_l3;
     for (auto& [key, members] : l3_groups) {
         std::sort(members.begin(), members.end());
@@ -577,6 +627,13 @@ HardwareTopology discover_topology_for_cpus(const std::vector<int>& cpus) {
 
     std::map<std::string, int> l3_key_to_ccd;
     if (sorted_l3.empty()) {
+        if (topo.caches.l3_bytes_per_ccd == 0u && !l2_cluster_size.empty()) {
+            size_t total_l2 = 0u;
+            for (const auto& kv : l2_cluster_size) {
+                total_l2 += kv.second;
+            }
+            topo.caches.l3_bytes_per_ccd = total_l2;
+        }
         topo.num_ccds = 1;
         CcdDomain ccd{};
         ccd.ccd_id = 0;
@@ -631,11 +688,26 @@ HardwareTopology discover_topology_for_cpus(const std::vector<int>& cpus) {
         } else {
             info.ccd_id = 0;
         }
+#if defined(__aarch64__) || defined(__arm__)
+        read_sysfs_int("/sys/devices/system/cpu/cpu" + std::to_string(info.primary_cpu) +
+                       "/cpu_capacity", info.cpu_capacity);
+#endif
         cores.push_back(info);
     }
 
+#if defined(__aarch64__) || defined(__arm__)
+    // Use scheduler capacity only when all CPUs report it. Homogeneous Pi
+    // and server cores keep their established CPU order.
+    if (std::any_of(cores.begin(), cores.end(), [](const auto& c) { return c.cpu_capacity <= 0; })) {
+        for (auto& c : cores) c.cpu_capacity = 0;
+    }
+    topo.num_fast_cores = count_fast_cores(cores);
+#endif
     std::sort(cores.begin(), cores.end(), [](const PhysicalCoreInfo& a, const PhysicalCoreInfo& b) {
         if (a.ccd_id != b.ccd_id) return a.ccd_id < b.ccd_id;
+#if defined(__aarch64__) || defined(__arm__)
+        if (a.cpu_capacity != b.cpu_capacity) return a.cpu_capacity > b.cpu_capacity;
+#endif
         return a.primary_cpu < b.primary_cpu;
     });
 
@@ -902,8 +974,7 @@ bool ensure_fork_tracking_registered_slow() noexcept {
         // and BEFORE publishing kAtforkRegistered. On madvise failure, munmap immediately and
         // fall back cleanly to g_wipe_marker == nullptr (PID+epoch check).
         if (g_wipe_marker.load(std::memory_order_acquire) == nullptr) {
-            const long psz = ::sysconf(_SC_PAGESIZE);
-            const size_t page_bytes = (psz > 0) ? static_cast<size_t>(psz) : size_t{4096u};
+            const size_t page_bytes = query_runtime_page_size();
             void* page = ::mmap(nullptr, page_bytes, PROT_READ | PROT_WRITE,
                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (page != MAP_FAILED) {
@@ -1112,6 +1183,9 @@ HardwareTopology filter_topology_with_optional_affinity(
 
         PhysicalCoreInfo info{};
         info.physical_core_id = core.physical_core_id;
+#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__))
+        info.cpu_capacity = core.cpu_capacity;
+#endif
         info.ccd_id = it->second;
         info.numa_node = core.numa_node;
         info.primary_cpu = members[0];
@@ -1142,6 +1216,9 @@ HardwareTopology filter_topology_with_optional_affinity(
     }
     out.num_logical_cpus = total_logical;
     out.num_physical_cores = static_cast<int>(out.cores.size());
+#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__))
+    out.num_fast_cores = count_fast_cores(out.cores);
+#endif
     out.num_ccds = static_cast<int>(out.ccds.size());
     return out;
 }
@@ -1585,7 +1662,7 @@ bool pin_current_thread_to_cpu(int cpu_id) noexcept {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(cpu_id, &set);
-        return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+        return set_current_affinity(sizeof(set), &set) == 0;
     }
     const size_t ncpus = static_cast<size_t>(cpu_id) + 1u;
     cpu_set_t* set = CPU_ALLOC(ncpus);
@@ -1595,7 +1672,7 @@ bool pin_current_thread_to_cpu(int cpu_id) noexcept {
     const size_t set_sz = CPU_ALLOC_SIZE(ncpus);
     CPU_ZERO_S(set_sz, set);
     CPU_SET_S(static_cast<size_t>(cpu_id), set_sz, set);
-    const int rc = pthread_setaffinity_np(pthread_self(), set_sz, set);
+    const int rc = set_current_affinity(set_sz, set);
     CPU_FREE(set);
     return rc == 0;
 #else
@@ -1623,7 +1700,7 @@ bool pin_current_thread_to_cpus(const std::vector<int>& cpu_ids) noexcept {
                 CPU_SET(c, &set);
             }
         }
-        return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+        return set_current_affinity(sizeof(set), &set) == 0;
     }
     const size_t ncpus = static_cast<size_t>(max_cpu) + 1u;
     cpu_set_t* set = CPU_ALLOC(ncpus);
@@ -1637,7 +1714,7 @@ bool pin_current_thread_to_cpus(const std::vector<int>& cpu_ids) noexcept {
             CPU_SET_S(static_cast<size_t>(c), set_sz, set);
         }
     }
-    const int rc = pthread_setaffinity_np(pthread_self(), set_sz, set);
+    const int rc = set_current_affinity(set_sz, set);
     CPU_FREE(set);
     return rc == 0;
 #else
@@ -1736,7 +1813,9 @@ void AlignedBuffer::reset() noexcept {
 namespace {
 
 size_t query_runtime_page_size() noexcept {
-    constexpr size_t kFallbackPageSize = 4096u;
+    // If sysconf is unavailable, over-align to a common multiple of the
+    // supported page sizes so mmap trimming and posix_memalign stay valid.
+    constexpr size_t kFallbackPageSize = 64u * 1024u;
     static std::atomic<size_t> s_page_size{0u};
     if (const size_t hit = s_page_size.load(std::memory_order_relaxed); hit != 0u) {
         return hit;
@@ -1746,7 +1825,7 @@ size_t query_runtime_page_size() noexcept {
     const long raw = ::sysconf(_SC_PAGESIZE);
     if (raw > 0) {
         const size_t cand = static_cast<size_t>(raw);
-        if (cand >= 4096u && (cand & (cand - 1u)) == 0u) {
+        if (cand >= kCacheLineBytes && (cand & (cand - 1u)) == 0u) {
             psz = cand;
         }
     }
@@ -2467,7 +2546,7 @@ void PinnedThreadPool::init_pool_nothrow(const int* cpus,
             }
             const size_t set_sz = CPU_ALLOC_SIZE(ncpus);
             CPU_ZERO_S(set_sz, set);
-            const int rc = pthread_getaffinity_np(owner_pthread_, set_sz, set);
+            const int rc = linux_sched_getaffinity_cb(set_sz, set, nullptr);
             if (rc == 0) {
                 saved_caller_cpuset_ = set;
                 saved_caller_cpuset_bytes_ = set_sz;
@@ -2549,8 +2628,7 @@ void PinnedThreadPool::restore_caller_affinity() noexcept {
     if (saved_caller_cpuset_ != nullptr) {
         if (!is_forked_child_cold() && caller_affinity_saved_ &&
             pthread_equal(pthread_self(), owner_pthread_)) {
-            (void)pthread_setaffinity_np(owner_pthread_, saved_caller_cpuset_bytes_,
-                                         saved_caller_cpuset_);
+            (void)set_current_affinity(saved_caller_cpuset_bytes_, saved_caller_cpuset_);
         }
         CPU_FREE(saved_caller_cpuset_);
         saved_caller_cpuset_ = nullptr;

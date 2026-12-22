@@ -1,0 +1,4 @@
+module CCheetah {
+    header "cheetah.h"
+    export *
+}

@@ -435,11 +435,20 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
         for (; i + 16u <= nbytes; i += 16u) {
             vst1q_u8(dst + i, neon_gf_mul_vec(vld1q_u8(src + i), tbl, mask_0f));
         }
+#if defined(CHEETAH_NEON_PMULL64_TIER) && (defined(__aarch64__) || defined(_M_ARM64))
+        for (; i < nbytes; ++i) {
+            const uint64_t p = static_cast<uint64_t>(vmull_p64(static_cast<poly64_t>(src[i]), static_cast<poly64_t>(c)));
+            const uint64_t q = static_cast<uint64_t>(vmull_p64(static_cast<poly64_t>(p >> 8u), static_cast<poly64_t>(0x47u))) >> 6u;
+            const uint64_t r = static_cast<uint64_t>(vmull_p64(static_cast<poly64_t>(q), static_cast<poly64_t>(0x1Du)));
+            dst[i] = static_cast<uint8_t>((p ^ r) & 0xFFu);
+        }
+#else
         const NibblePair& ep = kNibblePairTbl.entry[c];
         for (; i < nbytes; ++i) {
             const uint8_t x = src[i];
             dst[i] = static_cast<uint8_t>(ep.lo[x & 0x0F] ^ ep.hi[x >> 4]);
         }
+#endif
     }
 
     static void scale_xor_buf(uint8_t* __restrict dst,
@@ -501,8 +510,8 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
             vst1q_u8(buf + i, neon_gf_mul_vec(vld1q_u8(buf + i), tbl, mask_0f));
         }
         for (; i < nbytes; ++i) {
-            const uint8_t x = buf[i];
-            buf[i] = static_cast<uint8_t>(lo[x & 0x0F] ^ hi[x >> 4]);
+            // Keep both tables in registers even for a partial vector.
+            buf[i] = vgetq_lane_u8(neon_gf_mul_vec(vdupq_n_u8(buf[i]), tbl, mask_0f), 0);
         }
     }
 
@@ -1699,6 +1708,53 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
     }
 
 #if defined(__aarch64__) || defined(_M_ARM64)
+    // One source (or old XOR new) feeds up to eight parity rows. Keep one
+    // pair of nibble tables per row and split each source vector just once.
+    template <unsigned Rows>
+    static CHEETAH_NOINLINE void gf8_delta_rows(uint8_t* const* dsts, const uint8_t* src,
+                                                 const uint8_t* other, const uint8_t* coeffs,
+                                                 bool ones, size_t len) noexcept {
+        const NeonTbl t0 = neon_load_lut(ones ? 1u : coeffs[0]);
+        const NeonTbl t1 = Rows > 1 ? neon_load_lut(coeffs[1]) : t0;
+        const NeonTbl t2 = Rows > 2 ? neon_load_lut(coeffs[2]) : t0;
+        const NeonTbl t3 = Rows > 3 ? neon_load_lut(coeffs[3]) : t0;
+        size_t i = 0u;
+        for (; len - i >= 16u; i += 16u) {
+            uint8x16_t v = vld1q_u8(src + i);
+            if (other) v = veorq_u8(v, vld1q_u8(other + i));
+            const uint8x16_t lo = vandq_u8(v, vdupq_n_u8(15));
+            const uint8x16_t hi = vshrq_n_u8(v, 4);
+            auto update = [&](unsigned r, NeonTbl lut) noexcept {
+                uint8_t* p = dsts[r] + i;
+                vst1q_u8(p, neon_gf_mul_xor_nibbles(vld1q_u8(p), lo, hi, lut));
+            };
+            if (ones) neon_xor_store(dsts[0] + i, v);
+            else update(0, t0);
+            if constexpr (Rows > 1) update(1, t1);
+            if constexpr (Rows > 2) update(2, t2);
+            if constexpr (Rows > 3) update(3, t3);
+        }
+        for (; i < len; ++i) {
+            const uint8_t v = static_cast<uint8_t>(src[i] ^ (other ? other[i] : 0));
+            for (unsigned r = 0; r < Rows; ++r) {
+                dsts[r][i] ^= (ones && r == 0) ? v : neon_s_gf8_mul(v, coeffs[r]);
+            }
+        }
+    }
+
+    static void gf8_delta(uint8_t* const* dsts, uint32_t rows, const uint8_t* src,
+                          const uint8_t* other, const uint8_t* coeffs, bool ones, size_t len) noexcept {
+        for (; rows >= 4u; rows -= 4u, dsts += 4, coeffs += 4) {
+            gf8_delta_rows<4>(dsts, src, other, coeffs, ones, len);
+            ones = false;
+        }
+        switch (rows) {
+            case 3: gf8_delta_rows<3>(dsts, src, other, coeffs, ones, len); break;
+            case 2: gf8_delta_rows<2>(dsts, src, other, coeffs, ones, len); break;
+            case 1: gf8_delta_rows<1>(dsts, src, other, coeffs, ones, len); break;
+        }
+    }
+
     // Single-pass register-resident RMW GF(2^8) 1..4-row MAC (eliminates 1 KiB tmp_out stack bounce
     // and 4 separate xor_buf passes on parity updates and multi-block spillover).
     template <int Rows, bool Row0Ones>
@@ -2305,28 +2361,46 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
         }
     }
 
+    static CHEETAH_FORCE_INLINE void neon_xor_store(uint8_t* dst, uint8x16_t v) noexcept {
+        vst1q_u8(dst, veorq_u8(vld1q_u8(dst), v));
+    }
+
+    // Fuse the inverse and accumulator update so four 128-byte rows never need
+    // to be copied onto the stack. The same butterflies serve in-place transforms.
+    template <bool Accumulate = false>
     CHEETAH_NOINLINE static void tower_r4_inv_planar_general(
         uint8_t* __restrict p0, uint8_t* __restrict p1,
         uint8_t* __restrict p2, uint8_t* __restrict p3,
         const cheetah_core::TowerTwiddle& tw02,
         const cheetah_core::TowerTwiddle& tw01,
         const cheetah_core::TowerTwiddle& tw23,
-        size_t bytes) noexcept {
+        size_t bytes, const uint8_t* src = nullptr, size_t step = 0u) noexcept {
+        const uint8_t* s0 = Accumulate ? src : p0;
+        const uint8_t* s1 = Accumulate ? src + step : p1;
+        const uint8_t* s2 = Accumulate ? src + 2u * step : p2;
+        const uint8_t* s3 = Accumulate ? src + 3u * step : p3;
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         for (size_t off = 0u; off + 64u <= bytes; off += 64u) {
             for (size_t lane = 0u; lane < 32u; lane += 16u) {
-                uint8x16_t r0_0 = vld1q_u8(p0 + off + lane), r0_1 = vld1q_u8(p0 + off + 32u + lane);
-                uint8x16_t r1_0 = vld1q_u8(p1 + off + lane), r1_1 = vld1q_u8(p1 + off + 32u + lane);
-                uint8x16_t r2_0 = vld1q_u8(p2 + off + lane), r2_1 = vld1q_u8(p2 + off + 32u + lane);
-                uint8x16_t r3_0 = vld1q_u8(p3 + off + lane), r3_1 = vld1q_u8(p3 + off + 32u + lane);
+                uint8x16_t r0_0 = vld1q_u8(s0 + off + lane), r0_1 = vld1q_u8(s0 + off + 32u + lane);
+                uint8x16_t r1_0 = vld1q_u8(s1 + off + lane), r1_1 = vld1q_u8(s1 + off + 32u + lane);
+                uint8x16_t r2_0 = vld1q_u8(s2 + off + lane), r2_1 = vld1q_u8(s2 + off + 32u + lane);
+                uint8x16_t r3_0 = vld1q_u8(s3 + off + lane), r3_1 = vld1q_u8(s3 + off + 32u + lane);
                 neon_tower_r2_inv_regs(r0_0, r0_1, r1_0, r1_1, tw01, mask_0f);
                 neon_tower_r2_inv_regs(r2_0, r2_1, r3_0, r3_1, tw23, mask_0f);
                 neon_tower_r2_inv_regs(r0_0, r0_1, r2_0, r2_1, tw02, mask_0f);
                 neon_tower_r2_inv_regs(r1_0, r1_1, r3_0, r3_1, tw02, mask_0f);
-                vst1q_u8(p0 + off + lane, r0_0); vst1q_u8(p0 + off + 32u + lane, r0_1);
-                vst1q_u8(p1 + off + lane, r1_0); vst1q_u8(p1 + off + 32u + lane, r1_1);
-                vst1q_u8(p2 + off + lane, r2_0); vst1q_u8(p2 + off + 32u + lane, r2_1);
-                vst1q_u8(p3 + off + lane, r3_0); vst1q_u8(p3 + off + 32u + lane, r3_1);
+                if constexpr (Accumulate) {
+                    neon_xor_store(p0 + off + lane, r0_0); neon_xor_store(p0 + off + 32u + lane, r0_1);
+                    neon_xor_store(p1 + off + lane, r1_0); neon_xor_store(p1 + off + 32u + lane, r1_1);
+                    neon_xor_store(p2 + off + lane, r2_0); neon_xor_store(p2 + off + 32u + lane, r2_1);
+                    neon_xor_store(p3 + off + lane, r3_0); neon_xor_store(p3 + off + 32u + lane, r3_1);
+                } else {
+                    vst1q_u8(p0 + off + lane, r0_0); vst1q_u8(p0 + off + 32u + lane, r0_1);
+                    vst1q_u8(p1 + off + lane, r1_0); vst1q_u8(p1 + off + 32u + lane, r1_1);
+                    vst1q_u8(p2 + off + lane, r2_0); vst1q_u8(p2 + off + 32u + lane, r2_1);
+                    vst1q_u8(p3 + off + lane, r3_0); vst1q_u8(p3 + off + 32u + lane, r3_1);
+                }
             }
         }
     }
@@ -2833,13 +2907,6 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
     // AArch64 Multi-Row PMULL.P8 GF(2^16) Direct Panel (XFER-07 + XFER-02)
     // ========================================================================
 
-    struct NeonTw16Entry {
-        uint8_t k0;
-        uint8_t k1;
-        uint8_t k2;
-        cheetah_core::TwiddleKind kind;
-    };
-
     static CHEETAH_FORCE_INLINE void neon_pmull_tower16_acc_branchless(
         uint8x16_t& c0_lo, uint8x16_t& c0_hi,
         uint8x16_t& c1_lo, uint8x16_t& c1_hi,
@@ -2859,10 +2926,10 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
 
     template <uint32_t NR>
     CHEETAH_NOINLINE static void gf16_matmul_tile_pmull(
-        uint8_t* const (&dp)[NR],
+        uint8_t* dp0, uint8_t* dp1,
         const uint8_t* const* sp,
         uint32_t jb,
-        const NeonTw16Entry (*mt)[NR],
+        const cheetah_core::TowerTwiddle* mt, const cheetah_core::TowerTwiddle* mt1,
         size_t tlen,
         bool load_dst,
         bool load_interleaved,
@@ -2904,9 +2971,9 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
                     const uint8_t* sj = sp[j] + off;
                     const uint8x16_t v0a = vld1q_u8(sj),       v0b = vld1q_u8(sj + 16u);
                     const uint8x16_t v1a = vld1q_u8(sj + 32u), v1b = vld1q_u8(sj + 48u);
-                    const poly8x16_t vk0 = neon_ld1r_p8(&mt[j][0].k0);
-                    const poly8x16_t vk1 = neon_ld1r_p8(&mt[j][0].k1);
-                    const poly8x16_t vk2 = neon_ld1r_p8(&mt[j][0].k2);
+                    const poly8x16_t vk0 = neon_ld1r_p8(&mt[j].k0);
+                    const poly8x16_t vk1 = neon_ld1r_p8(&mt[j].k1);
+                    const poly8x16_t vk2 = neon_ld1r_p8(&mt[j].k2);
                     neon_pmull_tower16_acc_branchless(
                         c0a_lo, c0a_hi, c1a_lo, c1a_hi,
                         vreinterpretq_p8_u8(v0a), vreinterpretq_p8_u8(v1a),
@@ -2916,7 +2983,7 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
                         vreinterpretq_p8_u8(v0b), vreinterpretq_p8_u8(v1b),
                         vreinterpretq_p8_u8(veorq_u8(v0b, v1b)), vk0, vk1, vk2);
                 }
-                uint8_t* out_p = dp[0] + off;
+                uint8_t* out_p = dp0 + off;
                 commit_row_lane(out_p, 0u,
                                 neon_reduce_pmull_p8(c0a_lo, c0a_hi, red_lo_tbl, red_hi_tbl, mask_0f),
                                 neon_reduce_pmull_p8(c1a_lo, c1a_hi, red_lo_tbl, red_hi_tbl, mask_0f));
@@ -2939,15 +3006,15 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
                         const poly8x16_t pas = vreinterpretq_p8_u8(veorq_u8(v0, v1));
                         neon_pmull_tower16_acc_branchless(
                             r0_0lo, r0_0hi, r0_1lo, r0_1hi, pa0, pa1, pas,
-                            neon_ld1r_p8(&mt[j][0].k0), neon_ld1r_p8(&mt[j][0].k1), neon_ld1r_p8(&mt[j][0].k2));
+                            neon_ld1r_p8(&mt[j].k0), neon_ld1r_p8(&mt[j].k1), neon_ld1r_p8(&mt[j].k2));
                         neon_pmull_tower16_acc_branchless(
                             r1_0lo, r1_0hi, r1_1lo, r1_1hi, pa0, pa1, pas,
-                            neon_ld1r_p8(&mt[j][1].k0), neon_ld1r_p8(&mt[j][1].k1), neon_ld1r_p8(&mt[j][1].k2));
+                            neon_ld1r_p8(&mt1[j].k0), neon_ld1r_p8(&mt1[j].k1), neon_ld1r_p8(&mt1[j].k2));
                     }
-                    commit_row_lane(dp[0] + off, lane,
+                    commit_row_lane(dp0 + off, lane,
                                     neon_reduce_pmull_p8(r0_0lo, r0_0hi, red_lo_tbl, red_hi_tbl, mask_0f),
                                     neon_reduce_pmull_p8(r0_1lo, r0_1hi, red_lo_tbl, red_hi_tbl, mask_0f));
-                    commit_row_lane(dp[1] + off, lane,
+                    commit_row_lane(dp1 + off, lane,
                                     neon_reduce_pmull_p8(r1_0lo, r1_0hi, red_lo_tbl, red_hi_tbl, mask_0f),
                                     neon_reduce_pmull_p8(r1_1lo, r1_1hi, red_lo_tbl, red_hi_tbl, mask_0f));
                 }
@@ -3009,40 +3076,20 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
                     }
                 }
 
+                // Read the two contiguous coefficient streams directly. Repacking them
+                // into a second 16x2 table costs more than the entire short-packet MAC.
                 uint32_t r0 = 0u;
-                for (; num_dst - r0 >= 2u;) {
-                    uint8_t* dp[2];
-                    NeonTw16Entry mt[kSrcBatch][2];
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) interleave(disable)
-#endif
-                    for (uint32_t r = 0u; r < 2u; ++r) {
-                        dp[r] = dsts[r0 + r] + dst_offset + pos;
-                        const cheetah_core::TowerTwiddle* trow =
-                            row_major_tw + static_cast<size_t>(r0 + r) * num_src + cb;
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) interleave(disable)
-#endif
-                        for (uint32_t j = 0u; j < jb; ++j) {
-                            mt[j][r] = NeonTw16Entry{trow[j].k0, trow[j].k1, trow[j].k2, trow[j].kind};
-                        }
-                    }
-                    gf16_matmul_tile_pmull<2u>(dp, s_ptrs, jb, mt, tlen,
+                for (; num_dst - r0 >= 2u; r0 += 2u) {
+                    uint8_t* dp0 = dsts[r0] + dst_offset + pos;
+                    uint8_t* dp1 = dsts[r0 + 1u] + dst_offset + pos;
+                    const auto* mt = row_major_tw + static_cast<size_t>(r0) * num_src + cb;
+                    gf16_matmul_tile_pmull<2u>(dp0, dp1, s_ptrs, jb, mt, mt + num_src, tlen,
                                                load_dst, load_interleaved, store_interleaved);
-                    r0 += 2u;
                 }
                 if (r0 < num_dst) {
-                    uint8_t* dp[1] = {dsts[r0] + dst_offset + pos};
-                    NeonTw16Entry mt[kSrcBatch][1];
-                    const cheetah_core::TowerTwiddle* trow =
-                        row_major_tw + static_cast<size_t>(r0) * num_src + cb;
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) interleave(disable)
-#endif
-                    for (uint32_t j = 0u; j < jb; ++j) {
-                        mt[j][0] = NeonTw16Entry{trow[j].k0, trow[j].k1, trow[j].k2, trow[j].kind};
-                    }
-                    gf16_matmul_tile_pmull<1u>(dp, s_ptrs, jb, mt, tlen,
+                    uint8_t* dp0 = dsts[r0] + dst_offset + pos;
+                    const auto* mt = row_major_tw + static_cast<size_t>(r0) * num_src + cb;
+                    gf16_matmul_tile_pmull<1u>(dp0, nullptr, s_ptrs, jb, mt, nullptr, tlen,
                                                load_dst, load_interleaved, store_interleaved);
                 }
                 cb += jb;
@@ -3237,6 +3284,11 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
     }
 
 #if !defined(__AARCH64EB__)
+    // GCC's pre-RA scheduler overlaps independent tower products beyond the
+    // 32-register budget. Keep post-RA scheduling enabled for both variants.
+#if defined(__GNUC__) && !defined(__clang__)
+    __attribute__((optimize("no-schedule-insns")))
+#endif
     static CHEETAH_NOINLINE void pointwise_mul_gf32_general(uint32_t* dst,
                                                             const uint32_t* a,
                                                             const uint32_t* b,
@@ -3247,8 +3299,6 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
         const uint8x16_t red_hi_tbl = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
         const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
         const NeonTbl tbl_alpha = neon_load_tbl(kSplitNibbleTbl.lo[alpha], kSplitNibbleTbl.hi[alpha]);
-        const uint8x16_t vb0 = vdupq_n_u8(static_cast<uint8_t>(beta & 0xFFu));
-        const uint8x16_t vb1 = vdupq_n_u8(static_cast<uint8_t>(beta >> 8u));
         size_t i = 0u;
         for (; count - i >= 16u; i += 16u) {
             uint8x16x4_t va = vld4q_u8(reinterpret_cast<const uint8_t*>(a + i));
@@ -3264,13 +3314,18 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
                                      p2_0, p2_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
             neon_pmull_gf16_mul_pair(va.val[2], va.val[3], vb.val[2], vb.val[3],
                                      p1_0, p1_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
+            // Keep beta scalar until the first three products have retired. GCC
+            // otherwise keeps three extra broadcasts live across both LD4s.
+            uint32_t bcast = beta;
+#if defined(__GNUC__) && !defined(__clang__)
+            __asm__ volatile("" : "+r"(bcast) : "w"(p1_0), "w"(p1_1));
+#endif
+            const uint8x16_t vb0 = vdupq_n_u8(static_cast<uint8_t>(bcast));
+            const uint8x16_t vb1 = vdupq_n_u8(static_cast<uint8_t>(bcast >> 8u));
             neon_pmull_gf16_mul_pair(p1_0, p1_1, vb0, vb1,
                                      bp1_lo, bp1_hi, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
-            uint8x16x4_t out;
-            out.val[0] = veorq_u8(p0_0, bp1_lo);
-            out.val[1] = veorq_u8(p0_1, bp1_hi);
-            out.val[2] = veorq_u8(p0_0, p2_0);
-            out.val[3] = veorq_u8(p0_1, p2_1);
+            const uint8x16x4_t out{{veorq_u8(p0_0, bp1_lo), veorq_u8(p0_1, bp1_hi),
+                                    veorq_u8(p0_0, p2_0), veorq_u8(p0_1, p2_1)}};
             vst4q_u8(reinterpret_cast<uint8_t*>(dst + i), out);
         }
         for (; i < count; ++i) {
@@ -3286,6 +3341,9 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
                      (static_cast<uint32_t>(static_cast<uint16_t>(q0 ^ q2)) << 16u);
         }
     }
+#if defined(__GNUC__) && !defined(__clang__)
+    __attribute__((optimize("no-schedule-insns")))
+#endif
     static CHEETAH_NOINLINE void pointwise_mul_gf32_alpha_u(uint32_t* dst,
                                                             const uint32_t* a,
                                                             const uint32_t* b,
@@ -3312,25 +3370,25 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
             neon_pmull_gf16_mul_pair(va.val[2], va.val[3], vb.val[2], vb.val[3],
                                      p1_0, p1_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
 #if defined(__ARM_FEATURE_SHA3) && !defined(CHEETAH_BASELINE_ARMV80_ONLY)
-            const uint8x16_t bp1_lo = neon_gf_mul_vec(p1_1, tbl_alpha2, mask_0f);
+            uint8x16_t bp1_lo = neon_gf_mul_vec(p1_1, tbl_alpha2, mask_0f);
 #else
-            const uint8x16_t bp1_lo = neon_gf_mul_vec(neon_gf_mul_vec(p1_1, tbl_alpha, mask_0f),
+            uint8x16_t bp1_lo = neon_gf_mul_vec(neon_gf_mul_vec(p1_1, tbl_alpha, mask_0f),
                                                       tbl_alpha, mask_0f);
 #endif
-            const uint8x16_t bp1_hi = neon_gf_mul_vec(veorq_u8(p1_0, p1_1), tbl_alpha, mask_0f);
+            uint8x16_t bp1_hi = neon_gf_mul_vec(veorq_u8(p1_0, p1_1), tbl_alpha, mask_0f);
             va.val[2] = veorq_u8(va.val[0], va.val[2]);
             va.val[3] = veorq_u8(va.val[1], va.val[3]);
             vb.val[2] = veorq_u8(vb.val[0], vb.val[2]);
             vb.val[3] = veorq_u8(vb.val[1], vb.val[3]);
+#if defined(__GNUC__) && !defined(__clang__) && defined(__ARM_FEATURE_SHA3)
+            neon_sched_barrier2(bp1_lo, bp1_hi);
+#endif
             neon_pmull_gf16_mul_pair(va.val[0], va.val[1], vb.val[0], vb.val[1],
                                      p0_0, p0_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
             neon_pmull_gf16_mul_pair(va.val[2], va.val[3], vb.val[2], vb.val[3],
                                      p2_0, p2_1, tbl_alpha, red_lo_tbl, red_hi_tbl, mask_0f);
-            uint8x16x4_t out;
-            out.val[0] = veorq_u8(p0_0, bp1_lo);
-            out.val[1] = veorq_u8(p0_1, bp1_hi);
-            out.val[2] = veorq_u8(p0_0, p2_0);
-            out.val[3] = veorq_u8(p0_1, p2_1);
+            const uint8x16x4_t out{{veorq_u8(p0_0, bp1_lo), veorq_u8(p0_1, bp1_hi),
+                                    veorq_u8(p0_0, p2_0), veorq_u8(p0_1, p2_1)}};
             vst4q_u8(reinterpret_cast<uint8_t*>(dst + i), out);
         }
         const uint16_t beta = static_cast<uint16_t>(static_cast<uint16_t>(alpha) << 8u);
@@ -4037,7 +4095,13 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
             return;
         }
         const uint16x8_t all_ones = vdupq_n_u16(0xFFFFu);
-        const uint32_t tile_n = (n < 4096u) ? n : 4096u;
+#if defined(CHEETAH_BASELINE_ARMV80_ONLY) && !defined(CHEETAH_NEON_PMULL64_TIER)
+        // Fit FWHT tile (2048 * 2B = 4 KiB + working regs/tables) comfortably inside Cortex-A53/A72 32 KiB L1d
+        constexpr uint32_t kFwhtTileCap = 2048u;
+#else
+        constexpr uint32_t kFwhtTileCap = 4096u;
+#endif
+        const uint32_t tile_n = (n < kFwhtTileCap) ? n : kFwhtTileCap;
         for (uint32_t t_base = 0u; t_base < n; t_base += tile_n) {
             uint16_t* tile = data + t_base;
             for (uint32_t base = 0u; base < tile_n; base += 16u) {
@@ -5035,6 +5099,94 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
                                    tbl, tw.m2, mask_0f, p2_lo, p2_hi);
         c2 = veorq_u8(p0_lo, p2_lo);
         c3 = veorq_u8(p0_hi, p2_hi);
+    }
+
+    // The Shard-EC interleaved and compare paths construct all three
+    // twiddles, including m2 for subfield constants. Work in 16-symbol
+    // groups so a short final packet never needs padding or a bounce buffer.
+    static void scale_interleaved32(uint8_t* dst, const uint8_t* src, size_t len,
+                                     const cheetah_core::Tower32Twiddle& tw, bool xor_acc) noexcept {
+        for (size_t i = 0; i + 64u <= len; i += 64u) {
+            const uint8x16x4_t a = vld4q_u8(src + i);
+            uint8x16_t c0, c1, c2, c3;
+            neon_tw32_mul_64B(a.val[0], a.val[1], a.val[2], a.val[3], kNibblePairTbl.entry,
+                              tw, vdupq_n_u8(15), c0, c1, c2, c3);
+            if (xor_acc) {
+                const uint8x16x4_t prev = vld4q_u8(dst + i);
+                c0 = veorq_u8(c0, prev.val[0]);
+                c1 = veorq_u8(c1, prev.val[1]);
+                c2 = veorq_u8(c2, prev.val[2]);
+                c3 = veorq_u8(c3, prev.val[3]);
+            }
+            const uint8x16x4_t out{{c0, c1, c2, c3}};
+            vst4q_u8(dst + i, out);
+        }
+    }
+
+    static uint32_t scale_cmp32(const uint8_t* src, const uint8_t* cmp, size_t len,
+                                const cheetah_core::Tower32Twiddle& tw) noexcept {
+        for (size_t i = 0; i + 64u <= len; ) {
+            const size_t step = len - i >= 128u ? 32u : 16u;
+            for (size_t k = i; k < i + step; k += 16u) {
+                uint8x16_t c0, c1, c2, c3;
+                neon_tw32_mul_64B(vld1q_u8(src + k), vld1q_u8(src + k + step),
+                                  vld1q_u8(src + k + 2 * step), vld1q_u8(src + k + 3 * step),
+                                  kNibblePairTbl.entry, tw, vdupq_n_u8(15), c0, c1, c2, c3);
+                const uint8x16_t lo = vorrq_u8(veorq_u8(c0, vld1q_u8(cmp + k)),
+                                               veorq_u8(c1, vld1q_u8(cmp + k + step)));
+                const uint8x16_t hi = vorrq_u8(veorq_u8(c2, vld1q_u8(cmp + k + 2 * step)),
+                                               veorq_u8(c3, vld1q_u8(cmp + k + 3 * step)));
+                if (vmaxvq_u8(vorrq_u8(lo, hi))) return 1u;
+            }
+            i += 4 * step;
+        }
+        return 0u;
+    }
+
+    static void tower16_inv_acc(uint8_t* ax, uint8_t* ay, const uint8_t* tx, const uint8_t* ty,
+                                const cheetah_core::TowerTwiddle& tw, size_t bytes) noexcept {
+        for (size_t off = 0; off + 64u <= bytes; off += 64u) {
+            for (size_t k = off; k < off + 32u; k += 16u) {
+                uint8x16_t x0 = vld1q_u8(tx + k), x1 = vld1q_u8(tx + k + 32u);
+                uint8x16_t y0 = vld1q_u8(ty + k), y1 = vld1q_u8(ty + k + 32u);
+                neon_tower_r2_inv_regs(x0, x1, y0, y1, tw, vdupq_n_u8(15));
+                neon_xor_store(ax + k, x0);
+                neon_xor_store(ax + k + 32u, x1);
+                neon_xor_store(ay + k, y0);
+                neon_xor_store(ay + k + 32u, y1);
+            }
+        }
+    }
+
+    static void tower32_inv_acc(uint8_t* ax, uint8_t* ay, const uint8_t* tx, const uint8_t* ty,
+                                const cheetah_core::Tower32Twiddle& tw, size_t bytes) noexcept {
+        using cheetah_core::Twiddle32Kind;
+        if (tw.kind == Twiddle32Kind::Zero || tw.kind == Twiddle32Kind::One ||
+            tw.kind == Twiddle32Kind::GF256 || tw.kind == Twiddle32Kind::GF65536) {
+            tower16_inv_acc(ax, ay, tx, ty, tw.m0, bytes);
+            return;
+        }
+        for (size_t off = 0; off + 128u <= bytes; off += 128u) {
+            for (size_t k = off; k < off + 32u; k += 16u) {
+                const uint8x16_t x0 = vld1q_u8(tx + k), x1 = vld1q_u8(tx + k + 32u);
+                const uint8x16_t x2 = vld1q_u8(tx + k + 64u), x3 = vld1q_u8(tx + k + 96u);
+                const uint8x16_t y0 = veorq_u8(x0, vld1q_u8(ty + k));
+                const uint8x16_t y1 = veorq_u8(x1, vld1q_u8(ty + k + 32u));
+                const uint8x16_t y2 = veorq_u8(x2, vld1q_u8(ty + k + 64u));
+                const uint8x16_t y3 = veorq_u8(x3, vld1q_u8(ty + k + 96u));
+                neon_xor_store(ay + k, y0);
+                neon_xor_store(ay + k + 32u, y1);
+                neon_xor_store(ay + k + 64u, y2);
+                neon_xor_store(ay + k + 96u, y3);
+                uint8x16_t c0, c1, c2, c3;
+                neon_tw32_mul_64B(y0, y1, y2, y3, kNibblePairTbl.entry, tw, vdupq_n_u8(15),
+                                  c0, c1, c2, c3);
+                neon_xor_store(ax + k, veorq_u8(x0, c0));
+                neon_xor_store(ax + k + 32u, veorq_u8(x1, c1));
+                neon_xor_store(ax + k + 64u, veorq_u8(x2, c2));
+                neon_xor_store(ax + k + 96u, veorq_u8(x3, c3));
+            }
+        }
     }
 
     CHEETAH_NOINLINE static void tower32_scale(uint8_t* dst, const uint8_t* src,

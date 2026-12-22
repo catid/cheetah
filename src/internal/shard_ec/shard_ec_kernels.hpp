@@ -421,10 +421,13 @@ const ShardECKernelTable& get_shard_ec_kernels_avx512_gfni() noexcept;
 # endif
 #endif
 
-#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+#if (defined(CHEETAH_HAS_NEON) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
 const ShardECKernelTable& get_shard_ec_kernels_neon() noexcept;
 const ShardECKernelTable& get_shard_ec_kernels_neon_armv80() noexcept;
-# if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3)) && (defined(__aarch64__) || defined(_M_ARM64))
+# if (defined(CHEETAH_HAS_ARM64_PMULL) || defined(CHEETAH_HAS_NEON_PMULL) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
+const ShardECKernelTable& get_shard_ec_kernels_neon_pmull() noexcept;
+# endif
+# if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_HAS_NEON_SHA3) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
 const ShardECKernelTable& get_shard_ec_kernels_neon_sha3() noexcept;
 # endif
 # if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)

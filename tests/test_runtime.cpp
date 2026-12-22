@@ -204,6 +204,7 @@ inline CheetahResult oneshot_encode_s(size_t s, uint32_t k, uint32_t r,
 #endif
 
 #include "core/codec_api.hpp"
+#include "core/cpu_caps.hpp"
 #include "core/repair_contract.hpp"
 #include "core/topology.hpp"
 #include "optimal_rs_dispatch.hpp"
@@ -220,30 +221,6 @@ inline CheetahResult oneshot_encode_s(size_t s, uint32_t k, uint32_t r,
 
 // Internal non-exported CPUID evaluator helpers from src/cheetah_cpu.cpp (BUG-13 / XFER-05).
 namespace cheetah_internal {
-
-inline constexpr uint32_t kCapScalar     = 1u << 0u;
-inline constexpr uint32_t kCapSsse3      = 1u << 1u;
-inline constexpr uint32_t kCapAvx2       = 1u << 2u;
-inline constexpr uint32_t kCapAvx2Gfni   = 1u << 3u;
-inline constexpr uint32_t kCapNeon       = 1u << 4u;
-inline constexpr uint32_t kCapAvx512Gfni = 1u << 5u;
-inline constexpr uint32_t kCapAvx512     = 1u << 6u;
-inline constexpr uint32_t kCapArm64Sha3  = 1u << 7u;
-inline constexpr uint32_t kCapArm64Sve2  = 1u << 8u;
-
-struct Arm64HwcapFeatures {
-    bool has_asimd = false;
-    bool has_sha3 = false;
-    bool has_sve = false;
-    bool has_sve2 = false;
-};
-
-uint32_t evaluate_arm64_isa_caps(const Arm64HwcapFeatures& f,
-                                 bool compiled_neon,
-                                 bool compiled_arm64_sha3,
-                                 bool compiled_arm64_sve2) noexcept;
-bool arm64_has_sha3() noexcept;
-bool arm64_has_sve2() noexcept;
 
 struct X86CpuidFeatures {
     bool has_ssse3 = false;
@@ -287,12 +264,31 @@ static char* g_runtime_argv0 = nullptr;
         char* argv_direct[] = {g_runtime_argv0, flag, nullptr};
         ::execv(g_runtime_argv0, argv_direct);
         if (errno == ENOEXEC) {
-            // Foreign-ISA user-mode QEMU without binfmt_misc: re-exec via qemu-aarch64
+            // Foreign-ISA user-mode QEMU without binfmt_misc: honor CHEETAH_TEST_QEMU_RUNNER,
+            // then probe 32-bit ARM qemu-arm(-static) or 64-bit ARM qemu-aarch64(-static).
+            if (const char* qrunner = ::getenv("CHEETAH_TEST_QEMU_RUNNER");
+                qrunner != nullptr && qrunner[0] != 0) {
+                char* argv_qr[] = {const_cast<char*>(qrunner), g_runtime_argv0, flag, nullptr};
+                ::execv(qrunner, argv_qr);
+            }
+#if defined(__arm__)
+            char lopt[] = "-L";
+            const char* env_ldir = ::getenv("QEMU_LD_PREFIX");
+            char def_ldir[] = "/usr/arm-linux-gnueabihf";
+            char* ldir = (env_ldir && env_ldir[0] != 0) ? const_cast<char*>(env_ldir) : def_ldir;
+            char qbin_s[] = "/usr/bin/qemu-arm-static";
+            char* argv_qs[] = {qbin_s, lopt, ldir, g_runtime_argv0, flag, nullptr};
+            ::execv(qbin_s, argv_qs);
+            char qbin[] = "/usr/bin/qemu-arm";
+            char* argv_qemu[] = {qbin, lopt, ldir, g_runtime_argv0, flag, nullptr};
+            ::execv(qbin, argv_qemu);
+#else
             char qbin[] = "/usr/bin/qemu-aarch64";
             char lopt[] = "-L";
             char ldir[] = "/usr/aarch64-linux-gnu";
             char* argv_qemu[] = {qbin, lopt, ldir, g_runtime_argv0, flag, nullptr};
             ::execv(qbin, argv_qemu);
+#endif
             char pexe[] = "/proc/self/exe";
             char* argv_pexe[] = {pexe, g_runtime_argv0, flag, nullptr};
             ::execv(pexe, argv_pexe);
@@ -5515,13 +5511,17 @@ struct NonTrivialTemplateCopy {
 void test_arm64_hwcap_tiers_and_64k_pages() {
     std::printf("[15/15] ARM64 3-tier HWCAP evaluator & runtime page-size allocator...\n");
 
-    // Exhaustive 128-case synthetic matrix: 16 HWCAP bitmasks x 8 compile-flag tuples.
-    for (uint32_t hw = 0u; hw < 16u; ++hw) {
+    // Exhaustive 2048-case synthetic matrix: 256 HWCAP bitmasks x 8 compile-flag tuples.
+    for (uint32_t hw = 0u; hw < 256u; ++hw) {
         cheetah_internal::Arm64HwcapFeatures f{};
         f.has_asimd = (hw & 1u) != 0u;
         f.has_sha3  = (hw & 2u) != 0u;
         f.has_sve   = (hw & 4u) != 0u;
         f.has_sve2  = (hw & 8u) != 0u;
+        f.has_pmull = (hw & 16u) != 0u;
+        f.has_aes = (hw & 32u) != 0u;
+        f.has_dotprod = (hw & 64u) != 0u;
+        f.has_i8mm = (hw & 128u) != 0u;
         for (uint32_t cf = 0u; cf < 8u; ++cf) {
             const bool c_neon = (cf & 1u) != 0u;
             const bool c_sha3 = (cf & 2u) != 0u;
@@ -5533,6 +5533,10 @@ void test_arm64_hwcap_tiers_and_64k_pages() {
             const bool exp_sha3 = exp_neon && c_sha3 && f.has_sha3;
             const bool exp_sve2 = exp_neon && c_sve2 && f.has_sha3 && f.has_sve && f.has_sve2;
             CHECK(((caps & cheetah_internal::kCapNeon) != 0u) == exp_neon);
+            CHECK(((caps & cheetah_internal::kCapArm64Pmull) != 0u) == (exp_neon && f.has_pmull));
+            CHECK(((caps & cheetah_internal::kCapArm64Aes) != 0u) == (exp_neon && f.has_aes));
+            CHECK(((caps & cheetah_internal::kCapArm64DotProd) != 0u) == (exp_neon && f.has_dotprod));
+            CHECK(((caps & cheetah_internal::kCapArm64I8mm) != 0u) == (exp_neon && f.has_i8mm));
             CHECK(((caps & cheetah_internal::kCapArm64Sha3) != 0u) == exp_sha3);
             CHECK(((caps & cheetah_internal::kCapArm64Sve2) != 0u) == exp_sve2);
             const CheetahCpuIsa auto_isa =
@@ -5540,6 +5544,47 @@ void test_arm64_hwcap_tiers_and_64k_pages() {
             const CheetahCpuIsa exp_auto = exp_sve2 ? CHEETAH_ISA_SVE2 : (exp_sha3 ? CHEETAH_ISA_NEON_SHA3 : (exp_neon ? CHEETAH_ISA_NEON : CHEETAH_ISA_SCALAR));
             CHECK(auto_isa == exp_auto);
         }
+    }
+
+    // Raspberry Pi 3/4 (Cortex-A53/A72: NEON only), Raspberry Pi 5 (Cortex-A76: PMULL+AES+DotProd, NO SHA3),
+    // and Apple Silicon / iPhone (PMULL+AES+DotProd+SHA3+I8MM, NO SVE2) capability gating.
+    {
+        cheetah_internal::Arm64HwcapFeatures pi4{};
+        pi4.has_asimd = true;
+        const uint32_t c_pi4 = cheetah_internal::evaluate_arm64_isa_caps(pi4, true, true, true, true);
+        CHECK((c_pi4 & cheetah_internal::kCapNeon) != 0u);
+        CHECK((c_pi4 & cheetah_internal::kCapArm64Pmull) == 0u);
+        CHECK((c_pi4 & cheetah_internal::kCapArm64Sha3) == 0u);
+        CHECK((c_pi4 & cheetah_internal::kCapArm64Sve2) == 0u);
+
+        cheetah_internal::Arm64HwcapFeatures pi5{};
+        pi5.has_asimd = true;
+        pi5.has_pmull = true;
+        pi5.has_aes = true;
+        pi5.has_dotprod = true;
+        const uint32_t c_pi5 = cheetah_internal::evaluate_arm64_isa_caps(pi5, true, true, true, true);
+        CHECK((c_pi5 & cheetah_internal::kCapNeon) != 0u);
+        CHECK((c_pi5 & cheetah_internal::kCapArm64Pmull) != 0u);
+        CHECK((c_pi5 & cheetah_internal::kCapArm64Aes) != 0u);
+        CHECK((c_pi5 & cheetah_internal::kCapArm64DotProd) != 0u);
+        CHECK((c_pi5 & cheetah_internal::kCapArm64Sha3) == 0u);
+        CHECK((cheetah_internal::evaluate_arm64_isa_caps(pi5, true, true, true, false) &
+               cheetah_internal::kCapArm64Pmull) == 0u);
+        CHECK(cheetah_internal::resolve_isa_from_caps(CHEETAH_ISA_AUTO, c_pi5) == CHEETAH_ISA_NEON);
+
+        cheetah_internal::Arm64HwcapFeatures apple_m{};
+        apple_m.has_asimd = true;
+        apple_m.has_pmull = true;
+        apple_m.has_aes = true;
+        apple_m.has_dotprod = true;
+        apple_m.has_sha3 = true;
+        apple_m.has_i8mm = true;
+        const uint32_t c_am = cheetah_internal::evaluate_arm64_isa_caps(apple_m, true, true, true, true);
+        CHECK((c_am & cheetah_internal::kCapArm64Pmull) != 0u);
+        CHECK((c_am & cheetah_internal::kCapArm64I8mm) != 0u);
+        CHECK((c_am & cheetah_internal::kCapArm64Sha3) != 0u);
+        CHECK((c_am & cheetah_internal::kCapArm64Sve2) == 0u);
+        CHECK(cheetah_internal::resolve_isa_from_caps(CHEETAH_ISA_AUTO, c_am) == CHEETAH_ISA_NEON_SHA3);
     }
 
     // Verify dynamic page-size prefault + THP-threshold allocator across 4K/64K/2M boundaries.

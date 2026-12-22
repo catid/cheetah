@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
 
+# The NDK chooses its runtime during project(). Avoid embedding libc++abi
+# and libunwind in the Android shared library. Honor explicit toolchain choices.
+if(BUILD_SHARED_LIBS AND NOT DEFINED ANDROID_STL AND NOT DEFINED CMAKE_ANDROID_STL_TYPE
+   AND (ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Android" OR CMAKE_TOOLCHAIN_FILE MATCHES "android[.]toolchain[.]cmake$"))
+    set(ANDROID_STL c++_shared)
+    set(CMAKE_ANDROID_STL_TYPE c++_shared)
+endif()
+
 # Versioning axes:
 #   - Shared-library SONAME / CMake VERSION: 3.0.0 (SOVERSION 3 => libcheetah.so.3, clean-slate CHEETAH_2.0 ABI)
 #   - ELF symbol-version node (cmake/cheetah.map): CHEETAH_2.0 (27 exports)
@@ -15,9 +23,24 @@ include(CheckCXXSourceCompiles)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-option(CHEETAH_BUILD_TESTS "Build Cheetah unit and stress tests" ON)
-option(CHEETAH_BUILD_EXAMPLES "Build Cheetah C and C++20 example programs" ON)
-option(CHEETAH_BUILD_CLI "Build Cheetah command-line utility (cheetah)" ON)
+set(_cheetah_default_host_bins ON)
+if(ANDROID OR CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS|visionOS|watchOS)$")
+    set(_cheetah_default_host_bins OFF)
+endif()
+set(_cheetah_default_16k OFF)
+if(ANDROID)
+    set(_cheetah_default_16k ON)
+endif()
+option(CHEETAH_ANDROID_16K_PAGES "Align ELF LOAD segments to >= 16 KiB for Android 15+ (64 KiB on Linux AArch64)" ${_cheetah_default_16k})
+option(CHEETAH_BUILD_TESTS "Build Cheetah unit and stress tests" ${_cheetah_default_host_bins})
+option(CHEETAH_BUILD_EXAMPLES "Build Cheetah C and C++20 example programs" ${_cheetah_default_host_bins})
+option(CHEETAH_BUILD_CLI "Build Cheetah command-line utility (cheetah)" ${_cheetah_default_host_bins})
+
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND DEFINED CMAKE_OSX_DEPLOYMENT_TARGET
+   AND NOT "${CMAKE_OSX_DEPLOYMENT_TARGET}" STREQUAL ""
+   AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS "14.0")
+    message(FATAL_ERROR "Cheetah requires iOS >= 14.0 (CMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET})")
+endif()
 option(CHEETAH_BUILD_PGO_TRAIN "Build Cheetah multi-ISA PGO training driver (pgo_train_cheetah)" OFF)
 option(CHEETAH_INSTALL "Enable CMake install targets" ON)
 option(CHEETAH_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
@@ -56,6 +79,7 @@ set(CHEETAH_ARCH_ARM32 OFF)
 set(CHEETAH_MACOS_UNIVERSAL OFF)
 set(_cheetah_x86_other OFF)
 set(_cheetah_osx_x86_arches "")
+set(_cheetah_osx_arm_arches "")
 
 if(APPLE AND CMAKE_OSX_ARCHITECTURES)
     foreach(_osx_arch IN LISTS CMAKE_OSX_ARCHITECTURES)
@@ -65,17 +89,22 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
             list(APPEND _cheetah_osx_x86_arches "${_osx_arch}")
         elseif(_osx_arch_lc MATCHES "^(arm64|arm64e)$")
             set(CHEETAH_ARCH_ARM64 ON)
+            list(APPEND _cheetah_osx_arm_arches "${_osx_arch_lc}")
         endif()
     endforeach()
     list(REMOVE_DUPLICATES _cheetah_osx_x86_arches)
     if(CHEETAH_ARCH_X86_64 AND CHEETAH_ARCH_ARM64)
         set(CHEETAH_MACOS_UNIVERSAL ON)
     endif()
+elseif(APPLE AND "${_cheetah_proc}" STREQUAL "" AND CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS|visionOS|watchOS)$")
+    set(CHEETAH_ARCH_ARM64 ON)
 else()
     if(_cheetah_proc MATCHES "^(x86_64|x86_64h|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(CHEETAH_ARCH_X86_64 ON)
     elseif(_cheetah_proc MATCHES "^(aarch64|arm64|arm64e)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(CHEETAH_ARCH_ARM64 ON)
+    elseif(_cheetah_proc MATCHES "^(arm|aarch64|arm64)" AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+        set(CHEETAH_ARCH_ARM32 ON)
     elseif(_cheetah_proc MATCHES "^arm")
         set(CHEETAH_ARCH_ARM32 ON)
     elseif(_cheetah_proc MATCHES "^(i[3-6]86|x86|win32|x86_64|x86_64h|amd64|x64)$")
@@ -305,6 +334,7 @@ set(CHEETAH_AVX512_PORTABLE_LEAF_SOURCES "")
 set(CHEETAH_AVX2_LEAF_SOURCES "")
 set(CHEETAH_SSSE3_LEAF_SOURCES "")
 set(CHEETAH_NEON_LEAF_SOURCES "")
+set(CHEETAH_NEON_PMULL_LEAF_SOURCES "")
 set(CHEETAH_NEON_SHA3_LEAF_SOURCES "")
 set(CHEETAH_SVE2_LEAF_SOURCES "")
 set(CHEETAH_ISA_DEFINES "")
@@ -797,14 +827,14 @@ if(CHEETAH_ARCH_ARM64)
             # Homebrew GCC where combining -march= and -mcpu= triggers a -Werror conflict), fall
             # back to -mcpu=generic+... alone.
             if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-                check_cxx_compiler_flag("-march=armv8-a+simd+nosve+nocrypto+nosha3 -mcpu=generic+nosve+nocrypto+nosha3" _cheetah_has_apple_armv80_pair)
+                check_cxx_compiler_flag("-march=armv8-a+simd+nosve+nocrypto+nosha3+nolse -mcpu=generic+nosve+nocrypto+nosha3+nolse" _cheetah_has_apple_armv80_pair)
             endif()
             if(_cheetah_has_apple_armv80_pair)
-                list(APPEND _cheetah_arm64_base_flags -march=armv8-a+simd+nosve+nocrypto+nosha3 -mcpu=generic+nosve+nocrypto+nosha3)
+                list(APPEND _cheetah_arm64_base_flags -march=armv8-a+simd+nosve+nocrypto+nosha3+nolse -mcpu=generic+nosve+nocrypto+nosha3+nolse)
             else()
-                check_cxx_compiler_flag("-mcpu=generic+nosve+nocrypto+nosha3" _cheetah_has_mcpu_generic_strict)
+                check_cxx_compiler_flag("-mcpu=generic+nosve+nocrypto+nosha3+nolse" _cheetah_has_mcpu_generic_strict)
                 if(_cheetah_has_mcpu_generic_strict)
-                    list(APPEND _cheetah_arm64_base_flags -mcpu=generic+nosve+nocrypto+nosha3)
+                    list(APPEND _cheetah_arm64_base_flags -mcpu=generic+nosve+nocrypto+nosha3+nolse)
                 else()
                     check_cxx_compiler_flag("-mcpu=generic" _cheetah_has_mcpu_generic)
                     if(_cheetah_has_mcpu_generic)
@@ -835,6 +865,52 @@ if(CHEETAH_ARCH_ARM64)
             set(CHEETAH_X86_BASELINE_C_TARGET_FLAGS ${_cheetah_arm64_base_flags})
         endif()
         set_property(SOURCE ${CHEETAH_NEON_LEAF_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
+
+        set(_cheetah_saved_try_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+        set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/portable/kernels_neon_pmull.cpp")
+            set(_cheetah_arm64_pmull_flags "")
+            set(_cheetah_pmull_src "
+                #include <arm_neon.h>
+                int main() { return static_cast<int>(vgetq_lane_u64(vreinterpretq_u64_p128(vmull_p64(1u, 2u)), 0)); }
+            ")
+            set(_cheetah_saved_pm_flags "${CMAKE_REQUIRED_FLAGS}")
+            if(APPLE)
+                if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                    set(CMAKE_REQUIRED_FLAGS "-march=armv8-a+simd+nosve+nosha3+nolse+crypto -mcpu=generic+nosve+nosha3+nolse+crypto")
+                    check_cxx_source_compiles("${_cheetah_pmull_src}" _cheetah_has_apple_pmull_pair)
+                endif()
+                if(_cheetah_has_apple_pmull_pair)
+                    list(APPEND _cheetah_arm64_pmull_flags -march=armv8-a+simd+nosve+nosha3+nolse+crypto -mcpu=generic+nosve+nosha3+nolse+crypto)
+                else()
+                    set(CMAKE_REQUIRED_FLAGS "-mcpu=generic+nosve+nosha3+nolse+crypto")
+                    check_cxx_source_compiles("${_cheetah_pmull_src}" _cheetah_has_mcpu_generic_pmull)
+                    if(_cheetah_has_mcpu_generic_pmull)
+                        list(APPEND _cheetah_arm64_pmull_flags -mcpu=generic+nosve+nosha3+nolse+crypto)
+                    endif()
+                endif()
+            else()
+                set(CMAKE_REQUIRED_FLAGS "-march=armv8-a+simd+crypto+nosve+nosha3")
+                check_cxx_source_compiles("${_cheetah_pmull_src}" _cheetah_has_arm64_pmull)
+                if(_cheetah_has_arm64_pmull)
+                    list(APPEND _cheetah_arm64_pmull_flags -march=armv8-a+simd+crypto+nosve+nosha3)
+                    if(_cheetah_has_mtune_generic)
+                        list(APPEND _cheetah_arm64_pmull_flags -mtune=generic)
+                    endif()
+                endif()
+            endif()
+            set(CMAKE_REQUIRED_FLAGS "${_cheetah_saved_pm_flags}")
+            if(_cheetah_arm64_pmull_flags)
+                list(APPEND _cheetah_arm64_pmull_flags -fno-exceptions)
+                list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_ARM64_PMULL=1 CHEETAH_HAS_NEON_PMULL=1)
+                set(CHEETAH_NEON_PMULL_LEAF_SOURCES src/internal/portable/kernels_neon_pmull.cpp)
+                set_source_files_properties(${CHEETAH_NEON_PMULL_LEAF_SOURCES} PROPERTIES
+                    COMPILE_OPTIONS "${_cheetah_arm64_pmull_flags}"
+                )
+                list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_PMULL_LEAF_SOURCES})
+            endif()
+        endif()
 
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/portable/kernels_neon_sha3.cpp")
             set(_cheetah_arm64_sha3_flags "")
@@ -871,7 +947,7 @@ if(CHEETAH_ARCH_ARM64)
             endif()
         endif()
 
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/portable/kernels_sve2.cpp")
+        if(NOT APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/portable/kernels_sve2.cpp")
             check_cxx_compiler_flag("-march=armv8-a+sve2+sha3 -msve-vector-bits=scalable" _cheetah_has_arm64_sve_scalable)
             set(_cheetah_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
             if(_cheetah_has_arm64_sve_scalable)
@@ -908,73 +984,70 @@ if(CHEETAH_ARCH_ARM64)
                 list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_SVE2_LEAF_SOURCES})
             endif()
         endif()
+        set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_cheetah_saved_try_type}")
     elseif(CHEETAH_MACOS_UNIVERSAL)
-        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            check_cxx_compiler_flag("-Xarch_arm64 -march=armv8-a+simd+nosve+nocrypto+nosha3 -Xarch_arm64 -mcpu=generic+nosve+nocrypto+nosha3" _cheetah_has_xarch_arm64_armv80_pair)
+        # -Xarch_arm64 does not match arm64e. Apply the baseline to every
+        # requested ARM slice and probe the optional SHA3 tier as a unit.
+        set(_cheetah_arm_base_src "")
+        set(_cheetah_arm_base_tgt "")
+        set(_cheetah_arm_pmull_src "")
+        set(_cheetah_arm_sha3_src "")
+        foreach(_arch IN LISTS _cheetah_osx_arm_arches)
+            foreach(_flag IN ITEMS -march=armv8-a+simd -mcpu=generic)
+                set(_base "${_flag}+nosve+nocrypto+nosha3+nolse")
+                list(APPEND _cheetah_arm_base_src "-Xarch_${_arch}" "${_base}")
+                list(APPEND _cheetah_arm_base_tgt "SHELL:-Xarch_${_arch} ${_base}")
+                list(APPEND _cheetah_arm_pmull_src "-Xarch_${_arch}" "${_flag}+nosve+nosha3+nolse+crypto")
+                list(APPEND _cheetah_arm_sha3_src "-Xarch_${_arch}" "${_flag}+nosve+nocrypto+sha3+nolse")
+            endforeach()
+        endforeach()
+        set_property(SOURCE ${CHEETAH_BASELINE_SOURCES} ${CHEETAH_NEON_LEAF_SOURCES}
+            APPEND PROPERTY COMPILE_OPTIONS ${_cheetah_arm_base_src})
+        list(APPEND CHEETAH_X86_BASELINE_TARGET_FLAGS ${_cheetah_arm_base_tgt})
+        list(APPEND CHEETAH_X86_BASELINE_C_TARGET_FLAGS ${_cheetah_arm_base_tgt})
+        set_property(SOURCE ${CHEETAH_NEON_LEAF_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
+        string(JOIN " " _cheetah_pmull_probe ${_cheetah_arm_pmull_src})
+        check_cxx_compiler_flag("${_cheetah_pmull_probe}" _cheetah_has_universal_pmull)
+        if(_cheetah_has_universal_pmull AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/portable/kernels_neon_pmull.cpp")
+            list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_ARM64_PMULL=1 CHEETAH_HAS_NEON_PMULL=1)
+            set(CHEETAH_NEON_PMULL_LEAF_SOURCES src/internal/portable/kernels_neon_pmull.cpp)
+            set_property(SOURCE ${CHEETAH_NEON_PMULL_LEAF_SOURCES}
+                APPEND PROPERTY COMPILE_OPTIONS ${_cheetah_arm_pmull_src} -fno-exceptions)
+            list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_PMULL_LEAF_SOURCES})
         endif()
-        if(_cheetah_has_xarch_arm64_armv80_pair)
-            set(_cheetah_xarch_arm64_base_src
-                "-Xarch_arm64" "-march=armv8-a+simd+nosve+nocrypto+nosha3"
-                "-Xarch_arm64" "-mcpu=generic+nosve+nocrypto+nosha3"
-            )
-            set(_cheetah_xarch_arm64_base_tgt
-                "SHELL:-Xarch_arm64 -march=armv8-a+simd+nosve+nocrypto+nosha3"
-                "SHELL:-Xarch_arm64 -mcpu=generic+nosve+nocrypto+nosha3"
-            )
-            set_property(SOURCE ${CHEETAH_BASELINE_SOURCES} ${CHEETAH_NEON_LEAF_SOURCES}
-                APPEND PROPERTY COMPILE_OPTIONS ${_cheetah_xarch_arm64_base_src}
-            )
-            list(APPEND CHEETAH_X86_BASELINE_TARGET_FLAGS ${_cheetah_xarch_arm64_base_tgt})
-            list(APPEND CHEETAH_X86_BASELINE_C_TARGET_FLAGS ${_cheetah_xarch_arm64_base_tgt})
-        else()
-            check_cxx_compiler_flag("-Xarch_arm64 -mcpu=generic+nosve+nocrypto+nosha3" _cheetah_has_xarch_arm64_armv80)
-            if(_cheetah_has_xarch_arm64_armv80)
-                set(_cheetah_xarch_arm64_base_src "-Xarch_arm64" "-mcpu=generic+nosve+nocrypto+nosha3")
-                set(_cheetah_xarch_arm64_base_tgt "SHELL:-Xarch_arm64 -mcpu=generic+nosve+nocrypto+nosha3")
-                set_property(SOURCE ${CHEETAH_BASELINE_SOURCES} ${CHEETAH_NEON_LEAF_SOURCES}
-                    APPEND PROPERTY COMPILE_OPTIONS ${_cheetah_xarch_arm64_base_src}
-                )
-                list(APPEND CHEETAH_X86_BASELINE_TARGET_FLAGS ${_cheetah_xarch_arm64_base_tgt})
-                list(APPEND CHEETAH_X86_BASELINE_C_TARGET_FLAGS ${_cheetah_xarch_arm64_base_tgt})
-            endif()
-        endif()
-        if(NOT MSVC)
-            set_property(SOURCE ${CHEETAH_NEON_LEAF_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
-        endif()
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/portable/kernels_neon_sha3.cpp")
-            if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-                check_cxx_compiler_flag("-Xarch_arm64 -march=armv8-a+simd+nosve+nocrypto+sha3 -Xarch_arm64 -mcpu=generic+nosve+nocrypto+sha3" _cheetah_has_xarch_arm64_sha3_pair)
-            endif()
-            if(_cheetah_has_xarch_arm64_sha3_pair)
-                list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_ARM64_SHA3=1 CHEETAH_HAS_NEON_SHA3=1)
-                set(CHEETAH_NEON_SHA3_LEAF_SOURCES src/internal/portable/kernels_neon_sha3.cpp)
-                set_property(SOURCE ${CHEETAH_NEON_SHA3_LEAF_SOURCES}
-                    APPEND PROPERTY COMPILE_OPTIONS
-                    "-Xarch_arm64" "-march=armv8-a+simd+nosve+nocrypto+sha3"
-                    "-Xarch_arm64" "-mcpu=generic+nosve+nocrypto+sha3"
-                    "-fno-exceptions"
-                )
-                list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_SHA3_LEAF_SOURCES})
-            else()
-                check_cxx_compiler_flag("-Xarch_arm64 -mcpu=generic+nosve+nocrypto+sha3" _cheetah_has_xarch_arm64_sha3)
-                if(_cheetah_has_xarch_arm64_sha3)
-                    list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_ARM64_SHA3=1 CHEETAH_HAS_NEON_SHA3=1)
-                    set(CHEETAH_NEON_SHA3_LEAF_SOURCES src/internal/portable/kernels_neon_sha3.cpp)
-                    set_property(SOURCE ${CHEETAH_NEON_SHA3_LEAF_SOURCES}
-                        APPEND PROPERTY COMPILE_OPTIONS "-Xarch_arm64" "-mcpu=generic+nosve+nocrypto+sha3" "-fno-exceptions"
-                    )
-                    list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_SHA3_LEAF_SOURCES})
-                endif()
-            endif()
+        string(JOIN " " _cheetah_sha3_probe ${_cheetah_arm_sha3_src})
+        check_cxx_compiler_flag("${_cheetah_sha3_probe}" _cheetah_has_universal_sha3)
+        if(_cheetah_has_universal_sha3 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/portable/kernels_neon_sha3.cpp")
+            list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_ARM64_SHA3=1 CHEETAH_HAS_NEON_SHA3=1)
+            set(CHEETAH_NEON_SHA3_LEAF_SOURCES src/internal/portable/kernels_neon_sha3.cpp)
+            set_property(SOURCE ${CHEETAH_NEON_SHA3_LEAF_SOURCES}
+                APPEND PROPERTY COMPILE_OPTIONS ${_cheetah_arm_sha3_src} -fno-exceptions)
+            list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_SHA3_LEAF_SOURCES})
         endif()
     endif()
 elseif(CHEETAH_ARCH_ARM32)
-    check_cxx_compiler_flag("-mfpu=neon" _cheetah_has_arm32_neon)
-    if(_cheetah_has_arm32_neon)
+    set(_cheetah_saved_try_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    set(_cheetah_arm32_neon_src "
+        #include <arm_neon.h>
+        int main() { return static_cast<int>(vgetq_lane_u8(vdupq_n_u8(0u), 0)); }
+    ")
+    set(_cheetah_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+    set(CMAKE_REQUIRED_FLAGS "${_cheetah_saved_req_flags} -mfpu=neon")
+    check_cxx_source_compiles("${_cheetah_arm32_neon_src}" _cheetah_has_arm32_neon)
+    set(_cheetah_arm32_neon_flags -mfpu=neon)
+    if(NOT _cheetah_has_arm32_neon)
+        set(CMAKE_REQUIRED_FLAGS "${_cheetah_saved_req_flags} -march=armv7-a -mfpu=neon")
+        check_cxx_source_compiles("${_cheetah_arm32_neon_src}" _cheetah_has_arm32_neon_v7)
+        set(_cheetah_arm32_neon_flags -march=armv7-a -mfpu=neon)
+    endif()
+    set(CMAKE_REQUIRED_FLAGS "${_cheetah_saved_req_flags}")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_cheetah_saved_try_type}")
+    if(_cheetah_has_arm32_neon OR _cheetah_has_arm32_neon_v7)
         list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_NEON=1)
         set(CHEETAH_NEON_LEAF_SOURCES src/internal/portable/kernels_neon.cpp)
         set_source_files_properties(${CHEETAH_NEON_LEAF_SOURCES} PROPERTIES
-            COMPILE_OPTIONS "-mfpu=neon"
+            COMPILE_OPTIONS "${_cheetah_arm32_neon_flags}"
         )
         list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_LEAF_SOURCES})
     endif()
@@ -996,6 +1069,7 @@ _cheetah_json_string_array(_ch_man_gfni ${CHEETAH_GFNI_LEAF_SOURCES})
 _cheetah_json_string_array(_ch_man_avx512 ${CHEETAH_AVX512_PORTABLE_LEAF_SOURCES})
 _cheetah_json_string_array(_ch_man_avx512_gfni ${CHEETAH_AVX512_GFNI_LEAF_SOURCES})
 _cheetah_json_string_array(_ch_man_neon ${CHEETAH_NEON_LEAF_SOURCES})
+_cheetah_json_string_array(_ch_man_neon_pmull ${CHEETAH_NEON_PMULL_LEAF_SOURCES})
 _cheetah_json_string_array(_ch_man_neon_sha3 ${CHEETAH_NEON_SHA3_LEAF_SOURCES})
 _cheetah_json_string_array(_ch_man_sve2 ${CHEETAH_SVE2_LEAF_SOURCES})
 set(_ch_man_arch "scalar")
@@ -1008,7 +1082,7 @@ elseif(CHEETAH_ARCH_ARM64)
 elseif(CHEETAH_ARCH_ARM32)
     set(_ch_man_arch "arm32")
 endif()
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cheetah_isa_manifest.json" "{\n  \"arch\": \"${_ch_man_arch}\",\n  \"tiers\": {\n    \"baseline\": ${_ch_man_base},\n    \"ssse3\": ${_ch_man_ssse3},\n    \"avx2\": ${_ch_man_avx2},\n    \"avx2_gfni\": ${_ch_man_gfni},\n    \"avx512\": ${_ch_man_avx512},\n    \"avx512_gfni\": ${_ch_man_avx512_gfni},\n    \"neon\": ${_ch_man_neon},\n    \"neon_sha3\": ${_ch_man_neon_sha3},\n    \"sve2\": ${_ch_man_sve2}\n  }\n}\n")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cheetah_isa_manifest.json" "{\n  \"arch\": \"${_ch_man_arch}\",\n  \"tiers\": {\n    \"baseline\": ${_ch_man_base},\n    \"ssse3\": ${_ch_man_ssse3},\n    \"avx2\": ${_ch_man_avx2},\n    \"avx2_gfni\": ${_ch_man_gfni},\n    \"avx512\": ${_ch_man_avx512},\n    \"avx512_gfni\": ${_ch_man_avx512_gfni},\n    \"neon\": ${_ch_man_neon},\n    \"neon_pmull\": ${_ch_man_neon_pmull},\n    \"neon_sha3\": ${_ch_man_neon_sha3},\n    \"sve2\": ${_ch_man_sve2}\n  }\n}\n")
 
 # ----------------------------------------------------------------------------
 # Deterministic Multi-ISA -fno-lto PGO Configuration (RECONCILED_SPEC.md §5.2)
@@ -1255,6 +1329,27 @@ if(NOT "${_cheetah_hdr_sorted}" STREQUAL "${_cheetah_man_sorted}")
         "_cheetah_exported_symbols manifest (${_man_cnt})")
 endif()
 
+# Align every ELF we ship, including the CLI when linked statically.
+# Keep this directory-local so installed targets impose no flags on clients.
+if(ANDROID)
+    add_link_options("-Wl,-z,max-page-size=16384")
+    if(CHEETAH_ARCH_ARM64)
+        # Outlined atomics pull compiler-rt's LSE helpers and CPU feature
+        # constructor into baseline ELFs even with -march=armv8-a.
+        check_cxx_compiler_flag("-mno-outline-atomics" _cheetah_has_no_outline_atomics)
+        if(_cheetah_has_no_outline_atomics)
+            add_compile_options(-mno-outline-atomics)
+        endif()
+    endif()
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CHEETAH_ARCH_ARM64)
+        # AArch64 Linux can boot with 4, 16 or 64 KiB pages.
+        add_link_options("-Wl,-z,max-page-size=65536")
+    elseif(CHEETAH_ANDROID_16K_PAGES)
+        add_link_options("-Wl,-z,max-page-size=16384")
+    endif()
+endif()
+
 add_library(cheetah
     ${CHEETAH_BASELINE_SOURCES}
     ${CHEETAH_SIMD_LEAF_SOURCES}
@@ -1314,14 +1409,11 @@ _cheetah_disable_ipo_all_configs(cheetah)
 
 if(BUILD_SHARED_LIBS)
     if(APPLE)
-        set(_cheetah_exp_content "")
-        foreach(_sym IN LISTS _cheetah_exported_symbols)
-            string(APPEND _cheetah_exp_content "_${_sym}\n")
-        endforeach()
+        list(JOIN _cheetah_exported_symbols "\n_" _cheetah_exp_content)
         set(_cheetah_exp_file "${CMAKE_CURRENT_BINARY_DIR}/cheetah_exports.exp")
         file(CONFIGURE
             OUTPUT "${_cheetah_exp_file}"
-            CONTENT "@_cheetah_exp_content@"
+            CONTENT "_@_cheetah_exp_content@"
             @ONLY
             NEWLINE_STYLE LF
         )
@@ -1392,6 +1484,24 @@ endif()
 
 target_link_libraries(cheetah PUBLIC Threads::Threads)
 
+# ARMv6/ARMv7 toolchains (32-bit Raspberry Pi OS) may lower 64-bit atomics to libatomic calls.
+set(_cheetah_atomic64_native TRUE)
+if(CHEETAH_ARCH_ARM32)
+    check_cxx_source_compiles("
+        #include <atomic>
+        #include <cstdint>
+        std::atomic<std::uint64_t> v{0};
+        int main() {
+            std::uint64_t e = v.load();
+            v.compare_exchange_strong(e, e + 1u);
+            return static_cast<int>(v.fetch_add(1u));
+        }
+    " _cheetah_atomic64_native)
+    if(NOT _cheetah_atomic64_native)
+        target_link_libraries(cheetah PUBLIC atomic)
+    endif()
+endif()
+
 # BUG-14: Supply per-item C++ runtime link dependencies to pure-C CMake consumers linking
 # the static archive (`NOT BUILD_SHARED_LIBS`) without polluting C++ link lines.
 if(NOT BUILD_SHARED_LIBS AND NOT MSVC)
@@ -1406,7 +1516,7 @@ if(NOT BUILD_SHARED_LIBS AND NOT MSVC)
         endif()
     endforeach()
     if(NOT _cheetah_c_has_cxx_rt)
-        if(APPLE)
+        if(APPLE OR ANDROID)
             list(APPEND _cheetah_c_runtime_libs "c++")
         elseif(UNIX OR MINGW)
             list(APPEND _cheetah_c_runtime_libs "stdc++")
@@ -1444,6 +1554,10 @@ if(CHEETAH_BUILD_CLI)
         CXX_EXTENSIONS OFF
     )
     target_link_libraries(cheetah_cli PRIVATE cheetah::cheetah)
+    if(ANDROID)
+        # The NDK links its unwinder statically for exception-enabled clients.
+        target_compile_options(cheetah_cli PRIVATE -fno-exceptions -fno-rtti)
+    endif()
     if(MSVC)
         target_compile_options(cheetah_cli PRIVATE
             ${CHEETAH_WARN_FLAGS}
@@ -1516,6 +1630,9 @@ if(CHEETAH_BUILD_TESTS OR _cheetah_want_pgo_train)
             endif()
         endif()
         target_link_libraries(cheetah_internal_static PUBLIC Threads::Threads)
+        if(CHEETAH_ARCH_ARM32 AND NOT _cheetah_atomic64_native)
+            target_link_libraries(cheetah_internal_static PUBLIC atomic)
+        endif()
         set(_cheetah_internal_test_lib cheetah_internal_static)
     else()
         set(_cheetah_internal_test_lib cheetah)
@@ -1714,6 +1831,7 @@ if(CHEETAH_INSTALL AND NOT _cheetah_pgo_mode STREQUAL "GENERATE")
     if(CHEETAH_BUILD_CLI)
         install(TARGETS cheetah_cli
             RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+            BUNDLE DESTINATION ${CMAKE_INSTALL_BINDIR}
         )
     endif()
     install(FILES
@@ -1803,7 +1921,7 @@ if(CHEETAH_INSTALL AND NOT _cheetah_pgo_mode STREQUAL "GENERATE")
         # Multi-arch Apple builds clear CMAKE_CXX_IMPLICIT_LINK_LIBRARIES; always
         # ensure a C++ standard library is present before adding thread/math flags.
         if(NOT _cheetah_pc_has_cxx_rt)
-            if(APPLE)
+            if(APPLE OR ANDROID)
                 list(APPEND _cheetah_pc_private_list "-lc++")
             elseif(UNIX OR MINGW)
                 list(APPEND _cheetah_pc_private_list "-lstdc++")
@@ -1811,7 +1929,7 @@ if(CHEETAH_INSTALL AND NOT _cheetah_pgo_mode STREQUAL "GENERATE")
         endif()
         if(CMAKE_THREAD_LIBS_INIT)
             list(APPEND _cheetah_pc_private_list "${CMAKE_THREAD_LIBS_INIT}")
-        elseif(UNIX OR MINGW)
+        elseif((UNIX AND NOT APPLE AND NOT ANDROID) OR MINGW)
             list(APPEND _cheetah_pc_private_list "-lpthread")
         endif()
         if((UNIX AND NOT APPLE) OR MINGW)

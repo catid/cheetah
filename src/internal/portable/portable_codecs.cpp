@@ -21,19 +21,13 @@
 #include <stdexcept>
 #include <vector>
 
+#include "core/cpu_caps.hpp"
 #include "core/gf256.hpp"
 #include "core/gf65536_tower.hpp"
 #include "core/nothrow_vec.hpp"
 #include "core/shard_layout.hpp"
 #include "regime2b/regime2b_tower_lch32.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
-
-#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
-namespace cheetah_internal {
-bool arm64_has_sha3() noexcept;
-bool arm64_has_sve2() noexcept;
-}  // namespace cheetah_internal
-#endif
 
 namespace cheetah_core {
 
@@ -2380,69 +2374,40 @@ private:
             }
             return;
         }
+        // Each batch has exactly one output row. Its coefficients are contiguous
+        // and internal buffers are already full planar packets. Only the wire
+        // boundaries need padding or layout conversion.
         alignas(64) uint8_t src_pkts[4][64];
-        alignas(64) uint8_t dst_pkts[1][64];
-        TowerTwiddle sub_tw[1u * 4u];
-        for (uint32_t r0 = 0u; r0 < num_dst; r0 += 1u) {
-            const uint32_t rcnt = 1u;
-            uint8_t* dp[1];
-            for (uint32_t r = 0u; r < rcnt; ++r) {
-                dp[r] = dst_pkts[r];
-                if (xor_acc) {
-                    if (dst_is_wire) {
-                        if (!dst_planar) {
-                            alignas(64) uint8_t tmp_pkt[64];
-                            stage_tail_in(tmp_pkt, dsts[r0 + r] + dst_tail_off, tl_dst);
-                            kt_->deinterleave_64B(dst_pkts[r], tmp_pkt, size_t{64u});
-                        } else {
-                            stage_tail_in(dst_pkts[r], dsts[r0 + r] + dst_tail_off, tl_dst);
-                        }
-                    } else {
-                        std::memcpy(dst_pkts[r], dsts[r0 + r] + dst_tail_off, size_t{64u});
-                    }
-                } else {
-                    std::memset(dst_pkts[r], 0, size_t{64u});
-                }
+        alignas(64) uint8_t dst_pkt[64];
+        alignas(64) uint8_t interleaved[64];
+        auto load_wire = [&](uint8_t* pkt, const uint8_t* wire, const ShardTailLayout& layout) noexcept {
+            if (layout.planar_altmap) {
+                stage_tail_in(pkt, wire, layout);
+            } else {
+                stage_tail_in(interleaved, wire, layout);
+                kt_->deinterleave_64B(pkt, interleaved, 64u);
             }
-            for (uint32_t j0 = 0u; j0 < num_src; j0 += 4u) {
+        };
+        for (uint32_t r = 0; r < num_dst; ++r) {
+            uint8_t* out = dsts[r] + dst_tail_off;
+            uint8_t* dp = dst_is_wire ? dst_pkt : out;
+            if (dst_is_wire && xor_acc) load_wire(dp, out, tl_dst);
+            const TowerTwiddle* row = row_major_tw + static_cast<size_t>(r) * num_src;
+            for (uint32_t j0 = 0; j0 < num_src; ) {
                 const uint32_t jcnt = std::min<uint32_t>(4u, num_src - j0);
                 const uint8_t* sp[4];
-                for (uint32_t j = 0u; j < jcnt; ++j) {
-                    if (src_is_wire) {
-                        if (!src_planar) {
-                            alignas(64) uint8_t tmp_pkt[64];
-                            stage_tail_in(tmp_pkt, srcs[j0 + j] + src_tail_off, tl_src);
-                            kt_->deinterleave_64B(src_pkts[j], tmp_pkt, size_t{64u});
-                        } else {
-                            stage_tail_in(src_pkts[j], srcs[j0 + j] + src_tail_off, tl_src);
-                        }
-                    } else {
-                        std::memcpy(src_pkts[j], srcs[j0 + j] + src_tail_off, size_t{64u});
-                    }
-                    sp[j] = src_pkts[j];
+                for (uint32_t j = 0; j < jcnt; ++j) {
+                    const uint8_t* in = srcs[j0 + j] + src_tail_off;
+                    if (src_is_wire) load_wire(src_pkts[j], in, tl_src);
+                    sp[j] = src_is_wire ? src_pkts[j] : in;
                 }
-                for (uint32_t r = 0u; r < rcnt; ++r) {
-                    std::memcpy(
-                        sub_tw + static_cast<size_t>(r) * jcnt,
-                        row_major_tw + static_cast<size_t>(r0 + r) * num_src + j0,
-                        static_cast<size_t>(jcnt) * sizeof(TowerTwiddle));
-                }
-                run_gf16_matmul_aligned(dp, rcnt, size_t{0u}, sp, jcnt, size_t{0u},
-                                        sub_tw, size_t{64u}, /*src_planar=*/true, /*dst_planar=*/true,
-                                        /*xor_acc=*/(xor_acc || j0 > 0u));
+                run_gf16_matmul_aligned(&dp, 1u, 0u, sp, jcnt, 0u, row + j0, 64u,
+                                        true, true, xor_acc || j0 != 0u);
+                j0 += jcnt;
             }
-            for (uint32_t r = 0u; r < rcnt; ++r) {
-                if (dst_is_wire) {
-                    if (!dst_planar) {
-                        alignas(64) uint8_t il_pkt[64];
-                        kt_->interleave_64B(il_pkt, dst_pkts[r], size_t{64u});
-                        commit_tail_out(dsts[r0 + r] + dst_tail_off, il_pkt, tl_dst);
-                    } else {
-                        commit_tail_out(dsts[r0 + r] + dst_tail_off, dst_pkts[r], tl_dst);
-                    }
-                } else {
-                    std::memcpy(dsts[r0 + r] + dst_tail_off, dst_pkts[r], size_t{64u});
-                }
+            if (dst_is_wire) {
+                if (!dst_planar) kt_->interleave_64B(interleaved, dp, 64u);
+                commit_tail_out(out, dst_planar ? dp : interleaved, tl_dst);
             }
         }
     }
@@ -7339,10 +7304,15 @@ const PortableKernelTable* get_portable_kernels_for_isa(CheetahCpuIsa isa) noexc
             return &get_portable_kernels_avx512();
 # endif
 #endif
-#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+#if (defined(CHEETAH_HAS_NEON) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON:
+# if (defined(CHEETAH_HAS_ARM64_PMULL) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
+            if (cheetah_internal::arm64_has_pmull()) {
+                return &get_portable_kernels_neon_pmull();
+            }
+# endif
             return &get_portable_kernels_neon_armv80();
-# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
+# if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON_SHA3:
             return cheetah_internal::arm64_has_sha3() ? &get_portable_kernels_neon_sha3() : nullptr;
 # endif

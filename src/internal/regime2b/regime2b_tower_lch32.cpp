@@ -111,7 +111,7 @@ inline uint64_t parse_cache_size_bytes_r2b32(const char* s) noexcept {
 #endif
 
 inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
-    constexpr uint64_t kMinL3 = uint64_t{1u} * 1024u * 1024u;
+    constexpr uint64_t kMinL3 = uint64_t{256u} * 1024u;
     constexpr uint64_t kDefL3 = uint64_t{32u} * 1024u * 1024u;
     // States: 0 = uninitialized, (pid << 2) | 1 = probing in pid, 2 = published.
     // Constant-initialized .bss storage: ZERO .init_array, fork-recoverable if a sibling

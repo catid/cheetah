@@ -11,6 +11,9 @@
 #endif
 
 #include <arm_sve.h>
+#if defined(__ARM_NEON_SVE_BRIDGE)
+# include <arm_neon_sve_bridge.h>
+#endif
 
 #if defined(__ARM_FEATURE_SVE_BITS) && (__ARM_FEATURE_SVE_BITS != 0)
 # error "kernels_sve2.cpp requires scalable VLA SVE (-msve-vector-bits=scalable); fixed __ARM_FEATURE_SVE_BITS breaks 128-bit SVE2 CPUs"
@@ -391,7 +394,11 @@ struct Sve2Ops : NeonSve2BaseOps {
         build_affine_nibble_tables(mat, lo, hi);
         const size_t vl = svcntb();
         const svbool_t pt = svptrue_b8();
+#if defined(__ARM_NEON_SVE_BRIDGE)
+        const svuint8x2_t t = svcreate2_u8(svdup_neonq_u8(vld1q_u8(lo)), svdup_neonq_u8(vld1q_u8(hi)));
+#else
         const svuint8x2_t t = svcreate2_u8(svld1rq_u8(pt, lo), svld1rq_u8(pt, hi));
+#endif
         const svuint8_t m0f = svdup_n_u8(0x0Fu);
         const size_t vl4 = vl * 4u;
         size_t i = 0u;
@@ -746,6 +753,42 @@ struct Sve2Ops : NeonSve2BaseOps {
                 }
             }
             r0 += rcnt;
+        }
+    }
+
+    static void gf8_delta(uint8_t* const* dsts, uint32_t rows, const uint8_t* src,
+                          const uint8_t* other, const uint8_t* coeffs, bool ones, size_t len) noexcept {
+        const svbool_t all = svptrue_b8();
+        const svuint8_t mask = svdup_n_u8(15);
+        for (uint32_t r = 0; r < rows; r += 4u) {
+            const uint32_t n = rows - r;
+            const bool first = ones && r == 0;
+            const svuint8x2_t t0 = sve2_load_lut(all, first ? 1u : coeffs[r]);
+            const svuint8x2_t t1 = n > 1 ? sve2_load_lut(all, coeffs[r + 1]) : t0;
+            const svuint8x2_t t2 = n > 2 ? sve2_load_lut(all, coeffs[r + 2]) : t0;
+            const svuint8x2_t t3 = n > 3 ? sve2_load_lut(all, coeffs[r + 3]) : t0;
+            for (size_t i = 0; i < len; i += svcntb()) {
+                const svbool_t pg = svwhilelt_b8(i, len);
+                svuint8_t v = svld1_u8(pg, src + i);
+                if (other) v = sveor_u8_x(pg, v, svld1_u8(pg, other + i));
+                const svuint8_t lo = svand_u8_x(pg, v, mask);
+                const svuint8_t hi = svlsr_n_u8_x(pg, v, 4);
+                uint8_t* d0 = dsts[r] + i;
+                const svuint8_t a = svld1_u8(pg, d0);
+                svst1_u8(pg, d0, first ? sveor_u8_x(pg, a, v) : sve2_gf8_mac_nibbles(a, lo, hi, t0));
+                if (n > 1) {
+                    uint8_t* d = dsts[r + 1] + i;
+                    svst1_u8(pg, d, sve2_gf8_mac_nibbles(svld1_u8(pg, d), lo, hi, t1));
+                }
+                if (n > 2) {
+                    uint8_t* d = dsts[r + 2] + i;
+                    svst1_u8(pg, d, sve2_gf8_mac_nibbles(svld1_u8(pg, d), lo, hi, t2));
+                }
+                if (n > 3) {
+                    uint8_t* d = dsts[r + 3] + i;
+                    svst1_u8(pg, d, sve2_gf8_mac_nibbles(svld1_u8(pg, d), lo, hi, t3));
+                }
+            }
         }
     }
 
@@ -1279,11 +1322,11 @@ struct Sve2Ops : NeonSve2BaseOps {
         const uint8x16_t zero16 = vdupq_n_u8(0u);
         const svuint8_t c_top = svdup_n_u8(coeffs[len - 1u]);
 
-        auto pack64 = [&](const uint8_t vals[64]) noexcept -> uint64_t {
-            const uint8x16_t m0 = vandq_u8(vceqq_u8(vld1q_u8(vals), zero16), weights);
-            const uint8x16_t m1 = vandq_u8(vceqq_u8(vld1q_u8(vals + 16u), zero16), weights);
-            const uint8x16_t m2 = vandq_u8(vceqq_u8(vld1q_u8(vals + 32u), zero16), weights);
-            const uint8x16_t m3 = vandq_u8(vceqq_u8(vld1q_u8(vals + 48u), zero16), weights);
+        auto pack64 = [&](uint8x16_t v0, uint8x16_t v1, uint8x16_t v2, uint8x16_t v3) noexcept -> uint64_t {
+            const uint8x16_t m0 = vandq_u8(vceqq_u8(v0, zero16), weights);
+            const uint8x16_t m1 = vandq_u8(vceqq_u8(v1, zero16), weights);
+            const uint8x16_t m2 = vandq_u8(vceqq_u8(v2, zero16), weights);
+            const uint8x16_t m3 = vandq_u8(vceqq_u8(v3, zero16), weights);
             const uint8x16_t q0 = vpaddq_u8(vpaddq_u8(m0, m1), vpaddq_u8(m2, m3));
             const uint8x8_t r8 = vpadd_u8(vget_low_u8(q0), vget_high_u8(q0));
             uint8_t b[8];
@@ -1298,20 +1341,25 @@ struct Sve2Ops : NeonSve2BaseOps {
                    (static_cast<uint64_t>(b[7]) << 56u);
         };
 
+#if !defined(__ARM_NEON_SVE_BRIDGE)
         alignas(64) uint8_t vals[64];
+#endif
         for (uint32_t q = 0u; q < 4u; ++q) {
             const uint8_t base = static_cast<uint8_t>(q * 64u);
             if (vl >= 64u) {
-                const svbool_t p64 = svwhilelt_b8_u64(0u, 64u);
                 const svuint8_t x0 = svindex_u8(base, 1u);
                 svuint8_t a0 = c_top;
                 for (size_t j = len - 1u; j-- > 0u;) {
                     const svuint8_t c = svdup_n_u8(coeffs[j]);
                     a0 = sveor_u8_x(pt, sve2_pmull_gf8_mul_vec(pt, a0, x0, red_lo, red_hi, m0f), c);
                 }
-                svst1_u8(p64, vals, a0);
+#if defined(__ARM_NEON_SVE_BRIDGE)
+                root_bits[q] = pack64(svget_neonq_u8(a0), svget_neonq_u8(svext_u8(a0, a0, 16)),
+                                     svget_neonq_u8(svext_u8(a0, a0, 32)), svget_neonq_u8(svext_u8(a0, a0, 48)));
+#else
+                svst1_u8(svwhilelt_b8_u64(0u, 64u), vals, a0);
+#endif
             } else if (vl >= 32u) {
-                const svbool_t p32 = svwhilelt_b8_u64(0u, 32u);
                 const svuint8_t x0 = svindex_u8(base, 1u);
                 const svuint8_t x1 = svindex_u8(static_cast<uint8_t>(base + 32u), 1u);
                 svuint8_t a0 = c_top, a1 = c_top;
@@ -1320,8 +1368,14 @@ struct Sve2Ops : NeonSve2BaseOps {
                     a0 = sveor_u8_x(pt, sve2_pmull_gf8_mul_vec(pt, a0, x0, red_lo, red_hi, m0f), c);
                     a1 = sveor_u8_x(pt, sve2_pmull_gf8_mul_vec(pt, a1, x1, red_lo, red_hi, m0f), c);
                 }
+#if defined(__ARM_NEON_SVE_BRIDGE)
+                root_bits[q] = pack64(svget_neonq_u8(a0), svget_neonq_u8(svext_u8(a0, a0, 16)),
+                                     svget_neonq_u8(a1), svget_neonq_u8(svext_u8(a1, a1, 16)));
+#else
+                const svbool_t p32 = svwhilelt_b8_u64(0u, 32u);
                 svst1_u8(p32, vals, a0);
                 svst1_u8(p32, vals + 32u, a1);
+#endif
             } else {
                 const svuint8_t x0 = svindex_u8(base, 1u);
                 const svuint8_t x1 = svindex_u8(static_cast<uint8_t>(base + 16u), 1u);
@@ -1335,12 +1389,18 @@ struct Sve2Ops : NeonSve2BaseOps {
                     a2 = sveor_u8_x(pt, sve2_pmull_gf8_mul_vec(pt, a2, x2, red_lo, red_hi, m0f), c);
                     a3 = sveor_u8_x(pt, sve2_pmull_gf8_mul_vec(pt, a3, x3, red_lo, red_hi, m0f), c);
                 }
+#if defined(__ARM_NEON_SVE_BRIDGE)
+                root_bits[q] = pack64(svget_neonq_u8(a0), svget_neonq_u8(a1), svget_neonq_u8(a2), svget_neonq_u8(a3));
+#else
                 svst1_u8(pt, vals, a0);
                 svst1_u8(pt, vals + 16u, a1);
                 svst1_u8(pt, vals + 32u, a2);
                 svst1_u8(pt, vals + 48u, a3);
+#endif
             }
-            root_bits[q] = pack64(vals);
+#if !defined(__ARM_NEON_SVE_BRIDGE)
+            root_bits[q] = pack64(vld1q_u8(vals), vld1q_u8(vals + 16), vld1q_u8(vals + 32), vld1q_u8(vals + 48));
+#endif
         }
     }
 #endif
@@ -1354,6 +1414,11 @@ namespace cheetah_core::portable {
 
 const PortableKernelTable& get_portable_kernels_sve2() noexcept {
     return PortableKernelImpl<Sve2Ops>::portable_table();
+}
+
+void gf8_delta_sve2(uint8_t* const* dsts, uint32_t rows, const uint8_t* src,
+                       const uint8_t* other, const uint8_t* coeffs, bool ones, size_t len) noexcept {
+    Sve2Ops::gf8_delta(dsts, rows, src, other, coeffs, ones, len);
 }
 
 void gf8_mac_rmw_4out_sve2(uint8_t* const dsts[4], uint32_t num_dst,

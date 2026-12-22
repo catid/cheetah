@@ -3,6 +3,7 @@
 //     0 non-baseline SIMD instructions, 0 mutable global state, and 100% 5-ISA parity.
 
 #include "shard_ec/shard_ec.hpp"
+#include "core/cpu_caps.hpp"
 #include "core/parity_update.hpp"
 
 #include <algorithm>
@@ -20,13 +21,6 @@
 #include "portable/portable_kernels.hpp"
 #include "regime0/regime0_kernels_gfni.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
-
-#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
-namespace cheetah_internal {
-bool arm64_has_sha3() noexcept;
-bool arm64_has_sve2() noexcept;
-}  // namespace cheetah_internal
-#endif
 
 namespace cheetah_core::shard_ec {
 
@@ -54,10 +48,15 @@ const ShardECKernelTable& get_shard_ec_kernels(uint32_t isa_tier) noexcept {
         case CHEETAH_ISA_SSSE3:
             return get_shard_ec_kernels_ssse3();
 #endif
-#if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+#if (defined(CHEETAH_HAS_NEON) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON:
+# if (defined(CHEETAH_HAS_ARM64_PMULL) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
+            if (cheetah_internal::arm64_has_pmull()) {
+                return get_shard_ec_kernels_neon_pmull();
+            }
+# endif
             return get_shard_ec_kernels_neon_armv80();
-# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
+# if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
         case CHEETAH_ISA_NEON_SHA3:
             return cheetah_internal::arm64_has_sha3()
                        ? get_shard_ec_kernels_neon_sha3()
@@ -3384,24 +3383,66 @@ void mat2_apply(PolyArena& arena,
     out_y1 = arena.compact_to(m1, y1);
 }
 
+template <typename Elem>
+inline size_t hgcd_trim_arr(const Elem* a, size_t len) noexcept {
+    while (len > 0u && a[len - 1u] == 0u) --len;
+    return len;
+}
+
+template <typename Elem>
+inline PolySpan hgcd_emit_poly(PolyArena& arena, const Elem* src, size_t len) noexcept {
+    if (len == 0u) return PolySpan{arena.top, 0u};
+    PolySpan sp = arena.alloc_uninit(len);
+    if (!arena.oom) {
+        std::memcpy(arena.ptr_of(sp.off), src, len * sizeof(Elem));
+    }
+    return sp;
+}
+
+template <uint8_t Bits>
+inline size_t hgcd_add_mul_row(const FastField<Bits>& ff,
+                               const typename FastField<Bits>::Elem* q, size_t l_q,
+                               const typename FastField<Bits>::Elem* ma, size_t l_ma,
+                               const typename FastField<Bits>::Elem* mb, size_t l_mb,
+                               typename FastField<Bits>::Elem* dst) noexcept {
+    using Elem = typename FastField<Bits>::Elem;
+    const size_t prod_len = (l_q > 0u && l_mb > 0u) ? (l_q + l_mb - 1u) : 0u;
+    const size_t out_l = std::max(l_ma, prod_len);
+    for (size_t i = 0u; i < out_l; ++i) dst[i] = (i < l_ma) ? ma[i] : static_cast<Elem>(0u);
+    for (size_t i = 0u; i < l_q; ++i) {
+        const uint32_t qi = q[i];
+        if (qi == 0u) continue;
+        for (size_t j = 0u; j < l_mb; ++j) {
+            const uint32_t mbj = mb[j];
+            if (mbj != 0u) dst[i + j] = static_cast<Elem>(dst[i + j] ^ ff.mul(qi, mbj));
+        }
+    }
+    return hgcd_trim_arr(dst, out_l);
+}
+
 // Concrete degree-64 Half-GCD leaf (100% stack-resident, compile-time FastField!).
 template <uint8_t Bits>
 CHEETAH_NOINLINE Mat2Span hgcd_leaf_64_specialized(PolyArena& arena, PolySpan r0_in, PolySpan r1_in) noexcept {
     using Elem = typename FastField<Bits>::Elem;
     const FastField<Bits> ff = FastField<Bits>::from(arena.f);
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // Only the live prefixes are read. Rotate pointers after each division
+    // instead of swapping all 68 coefficients of every row through the stack.
+    Elem rows[6][68];
+    Elem *b0 = rows[0], *b1 = rows[1], *m00 = rows[2], *m01 = rows[3];
+    Elem *m10 = rows[4], *m11 = rows[5];
+    Elem q[68];
+#else
     std::array<Elem, 68> b0{}, b1{}, m00{}, m01{}, m10{}, m11{};
     std::array<Elem, 68> q{}, n00{}, n01{};
-    auto trim_arr = [](const std::array<Elem, 68>& a, size_t len) noexcept -> size_t {
-        while (len > 0u && a[len - 1u] == 0u) --len;
-        return len;
-    };
+#endif
 
     size_t l_b0 = r0_in.len;
     size_t l_b1 = r1_in.len;
-    if (l_b0 > 0u) std::memcpy(b0.data(), arena.ptr_of(r0_in.off), l_b0 * sizeof(Elem));
-    if (l_b1 > 0u) std::memcpy(b1.data(), arena.ptr_of(r1_in.off), l_b1 * sizeof(Elem));
-    l_b0 = trim_arr(b0, l_b0);
-    l_b1 = trim_arr(b1, l_b1);
+    if (l_b0 > 0u) std::memcpy(&b0[0], arena.ptr_of(r0_in.off), l_b0 * sizeof(Elem));
+    if (l_b1 > 0u) std::memcpy(&b1[0], arena.ptr_of(r1_in.off), l_b1 * sizeof(Elem));
+    l_b0 = hgcd_trim_arr(&b0[0], l_b0);
+    l_b1 = hgcd_trim_arr(&b1[0], l_b1);
     const size_t d0 = l_b0 - 1u;
     const size_t m_deg = (d0 + 1u) >> 1u;
 
@@ -3424,28 +3465,23 @@ CHEETAH_NOINLINE Mat2Span hgcd_leaf_64_specialized(PolyArena& arena, PolySpan r0
                 const uint32_t b1j = b1[j];
                 if (b1j != 0u) b0[sh + j] = static_cast<Elem>(b0[sh + j] ^ ff.mul(coef, b1j));
             }
-            l_b0 = trim_arr(b0, l_b0);
+            l_b0 = hgcd_trim_arr(&b0[0], l_b0);
         }
-        const size_t l_q = trim_arr(q, q_cap);
+        const size_t l_q = hgcd_trim_arr(&q[0], q_cap);
 
-        auto add_mul = [&](const std::array<Elem, 68>& ma, size_t l_ma,
-                           const std::array<Elem, 68>& mb, size_t l_mb,
-                           std::array<Elem, 68>& dst) noexcept -> size_t {
-            const size_t prod_len = (l_q > 0u && l_mb > 0u) ? (l_q + l_mb - 1u) : 0u;
-            const size_t out_l = std::max(l_ma, prod_len);
-            for (size_t i = 0u; i < out_l; ++i) dst[i] = (i < l_ma) ? ma[i] : static_cast<Elem>(0u);
-            for (size_t i = 0u; i < l_q; ++i) {
-                const uint32_t qi = q[i];
-                if (qi == 0u) continue;
-                for (size_t j = 0u; j < l_mb; ++j) {
-                    const uint32_t mbj = mb[j];
-                    if (mbj != 0u) dst[i + j] = static_cast<Elem>(dst[i + j] ^ ff.mul(qi, mbj));
-                }
-            }
-            return trim_arr(dst, out_l);
-        };
-        const size_t l_n00 = add_mul(m00, l_m00, m10, l_m10, n00);
-        const size_t l_n01 = add_mul(m01, l_m01, m11, l_m11, n01);
+#if defined(__aarch64__) || defined(_M_ARM64)
+        // ma += q * mb can overwrite ma once the previous length is known.
+        l_m00 = hgcd_add_mul_row<Bits>(ff, &q[0], l_q, m00, l_m00, m10, l_m10, m00);
+        l_m01 = hgcd_add_mul_row<Bits>(ff, &q[0], l_q, m01, l_m01, m11, l_m11, m01);
+        std::swap(b0, b1);
+        std::swap(l_b0, l_b1);
+        std::swap(m00, m10);
+        std::swap(m01, m11);
+        std::swap(l_m00, l_m10);
+        std::swap(l_m01, l_m11);
+#else
+        const size_t l_n00 = hgcd_add_mul_row<Bits>(ff, &q[0], l_q, &m00[0], l_m00, &m10[0], l_m10, &n00[0]);
+        const size_t l_n01 = hgcd_add_mul_row<Bits>(ff, &q[0], l_q, &m01[0], l_m01, &m11[0], l_m11, &n01[0]);
 
         std::swap(b0, b1);
         std::swap(l_b0, l_b1);
@@ -3453,21 +3489,14 @@ CHEETAH_NOINLINE Mat2Span hgcd_leaf_64_specialized(PolyArena& arena, PolySpan r0
         m01 = m11; l_m01 = l_m11;
         m10 = n00; l_m10 = l_n00;
         m11 = n01; l_m11 = l_n01;
+#endif
     }
 
-    auto emit = [&](const std::array<Elem, 68>& src, size_t len) noexcept -> PolySpan {
-        if (len == 0u) return PolySpan{arena.top, 0u};
-        PolySpan sp = arena.alloc_uninit(len);
-        if (!arena.oom) {
-            std::memcpy(arena.ptr_of(sp.off), src.data(), len * sizeof(Elem));
-        }
-        return sp;
-    };
     Mat2Span out{};
-    out.m00 = emit(m00, l_m00);
-    out.m01 = emit(m01, l_m01);
-    out.m10 = emit(m10, l_m10);
-    out.m11 = emit(m11, l_m11);
+    out.m00 = hgcd_emit_poly(arena, &m00[0], l_m00);
+    out.m01 = hgcd_emit_poly(arena, &m01[0], l_m01);
+    out.m10 = hgcd_emit_poly(arena, &m10[0], l_m10);
+    out.m11 = hgcd_emit_poly(arena, &m11[0], l_m11);
     return out;
 }
 
@@ -4127,8 +4156,19 @@ template <uint8_t Bits>
 struct SmallPoly {
     using Elem = typename FastField<Bits>::Elem;
     static constexpr uint32_t kMaxLen = kCoordGcdMaxDeg + 1u;
-    Elem     c[kMaxLen]{};
+    Elem     c[kMaxLen];
     uint32_t len = 0u;  // Strictly trimmed: len == 0 or c[len - 1] != 0.
+
+    // GCD and exact division only consume c[0..len). Avoid moving two
+    // full 129-element arrays through the AArch64 stack for a small factor.
+    inline void copy_from(const SmallPoly& src) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        len = src.len;
+        std::memcpy(c, src.c, sizeof(Elem) * len);
+#else
+        *this = src;
+#endif
+    }
 
     inline int32_t deg() const noexcept { return static_cast<int32_t>(len) - 1; }
     inline void trim() noexcept {
@@ -4264,8 +4304,9 @@ inline void small_poly_gcd_monic(const FastField<Bits>& ff,
                                  const SmallPoly<Bits>& a_in,
                                  const SmallPoly<Bits>& b_in,
                                  SmallPoly<Bits>& out_g) noexcept {
-    SmallPoly<Bits> r0 = a_in;
-    SmallPoly<Bits> r1 = b_in;
+    SmallPoly<Bits> r0, r1;
+    r0.copy_from(a_in);
+    r1.copy_from(b_in);
     r0.trim();
     r1.trim();
     SmallPoly<Bits>* p0 = &r0;
@@ -4285,7 +4326,7 @@ inline void small_poly_gcd_monic(const FastField<Bits>& ff,
         return;
     }
     small_poly_make_monic(ff, *p0);
-    out_g = *p0;
+    out_g.copy_from(*p0);
 }
 
 // Exact division `out_q = a / b`, where `b` is strictly monic with deg(b) >= 1.
@@ -4297,14 +4338,15 @@ inline bool small_poly_div_exact_monic(const FastField<Bits>& ff,
                                        SmallPoly<Bits>& out_q) noexcept {
     using Elem = typename FastField<Bits>::Elem;
     if (b.len == 0u) return false;
-    SmallPoly<Bits> rem = a_in;
+    SmallPoly<Bits> rem;
+    rem.copy_from(a_in);
     rem.trim();
     if (rem.len == 0u) {
         out_q.len = 0u;
         return true;
     }
     if (b.len == 1u) {
-        out_q = rem;
+        out_q.copy_from(rem);
         return true;
     }
     const uint32_t d = b.len - 1u;
@@ -5294,7 +5336,7 @@ struct ShardECModel {
             SmallPoly<16u> g16{};
             SmallPoly<32u> q_ext{};
             if (p1.len == 0u) {
-                g16 = p0;
+                g16.copy_from(p0);
                 q_ext.len = 0u;
             } else {
                 small_poly_gcd_monic(ff16, p0, p1, g16);
@@ -5334,7 +5376,7 @@ struct ShardECModel {
                         // May contain exterior GF(2^32)/GF(2^16) conjugate pair(s); defer to GF32.
                         out_count = saved_cnt;
                         if (n_dim <= 16u) return false;
-                        g_conj = g16;
+                        g_conj.copy_from(g16);
                     }
                 } else {
                     const uint32_t m16 = std::min<uint32_t>(n_dim, 16u);
@@ -8208,7 +8250,9 @@ bool cauchy_invert_direct(const ShardECModel& model,
     });
 
     parallel_for_u32(n, 16u, static_cast<size_t>(n) * 8u, pool, [&](uint32_t b_lo, uint32_t b_hi) noexcept {
-        std::array<uint32_t, 64> diffs{}, invs{}, scr{};
+        // Each batch fills diffs[0..cnt), then batch_inv writes the same
+        // prefix of invs and scr before any of their elements are read.
+        std::array<uint32_t, 64> diffs, invs, scr;
         for (uint32_t b = b_lo; b < b_hi; ++b) {
             const uint32_t yb = u_data[b];
             const uint32_t ab = f.load_sym(a_sc, b);
@@ -16910,7 +16954,7 @@ struct UpdateParityTinyMeta {
     constexpr uint8_t sym_bytes_val() const noexcept { return static_cast<uint8_t>(bits >> 3u); }
     constexpr uint16_t pkt_val() const noexcept { return (bits == 32u) ? uint16_t{128u} : uint16_t{64u}; }
 };
-static_assert(sizeof(UpdateParityTinyMeta) == size_t{48u}, "UpdateParityTinyMeta must stay 48 B");
+static_assert(sizeof(UpdateParityTinyMeta) == 32u + sizeof(void*) + sizeof(size_t));
 
 static inline uint32_t upd_mini_inv_at(const UpdateParityTinyMeta& meta, uint32_t idx) noexcept {
     if (meta.bits == 8u) {
@@ -17215,13 +17259,14 @@ struct UpdPreflightSlot {
     uint32_t shard_index;
     uint32_t pad0;
 };
-static_assert(sizeof(UpdPreflightSlot) == size_t{48u}, "Matches UpdateParityTinyMeta");
+static_assert(sizeof(UpdPreflightSlot) == 16u + 3u * sizeof(void*) + sizeof(size_t));
 
 union UpdSlot56 {
     UpdPreflightSlot pre;
     UpdateParityTinyMeta meta;
     UpdSlot56() noexcept : pre{} {}
 };
+static_assert(sizeof(UpdSlot56) == sizeof(UpdateParityTinyMeta));
 
 static CHEETAH_NOINLINE void query_upd_gran_and_span(const IErasureCodec* codec,
                                                      size_t& out_gran,
@@ -17395,6 +17440,49 @@ static CHEETAH_NOINLINE void run_upd_tail_pure_4reg(const UpdateParityTinyMeta* 
     const size_t pkt = m->pkt_val();
     const size_t bulk_bytes = m->buffer_bytes & ~(pkt - size_t{1u});
     const size_t tail_bytes = m->buffer_bytes - bulk_bytes;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // Work directly on compact wire planes. A GF32 tail longer than 64 B
+    // has a full quarter-plane packet followed by a shorter four-plane packet.
+    const uint8_t* a = old_u8 + bulk_bytes;
+    const uint8_t* b = new_u8 + bulk_bytes;
+    if (std::memcmp(a, b, tail_bytes) == 0) return;
+    const FieldOps f = FieldOps::make(m->bits, m->alpha, m->beta);
+    for (uint32_t r = 0; r < m->R; ++r) {
+        const uint32_t g = eval_single_g_pure(*m, r);
+        if (g == 0u) continue;
+        auto* dst = static_cast<uint8_t*>(recovery_data[r]) + bulk_bytes;
+        if (m->bits == 8u) {
+            for (size_t k = 0; k < tail_bytes; ++k) {
+                dst[k] ^= gf256_mul(static_cast<uint8_t>(a[k] ^ b[k]), static_cast<uint8_t>(g));
+            }
+        } else if (m->bits == 16u) {
+            const size_t step = m->planar_altmap ? 1u : 2u;
+            const size_t hi = m->planar_altmap ? tail_bytes / 2u : 1u;
+            for (size_t i = 0; i < tail_bytes / 2u; ++i) {
+                const size_t k = i * step;
+                const uint16_t v = tower_pack(a[k] ^ b[k], a[k + hi] ^ b[k + hi]);
+                const uint16_t p = tower_mul(v, static_cast<uint16_t>(g), f.alpha);
+                dst[k] ^= tower_lo(p);
+                dst[k + hi] ^= tower_hi(p);
+            }
+        } else {
+            for (size_t off = 0; off < tail_bytes; off += 64u) {
+                const size_t h = std::min<size_t>(64u, tail_bytes - off) / 4u;
+                for (size_t k = off; k < off + h; ++k) {
+                    uint32_t v = 0;
+                    for (unsigned plane = 0; plane < 4; ++plane) {
+                        const size_t j = k + plane * h;
+                        v |= static_cast<uint32_t>(a[j] ^ b[j]) << (plane * 8u);
+                    }
+                    const uint32_t p = tower32_mul(v, g, f.alpha, f.beta);
+                    for (unsigned plane = 0; plane < 4; ++plane) {
+                        dst[k + plane * h] ^= static_cast<uint8_t>(p >> (plane * 8u));
+                    }
+                }
+            }
+        }
+    }
+#else
     const ShardTailLayout tl = make_shard_tail_layout(
         tail_bytes, m->sym_bytes_val(), static_cast<uint8_t>(pkt), m->planar_altmap);
     alignas(16) uint8_t base_delta[128];
@@ -17446,6 +17534,7 @@ static CHEETAH_NOINLINE void run_upd_tail_pure_4reg(const UpdateParityTinyMeta* 
         }
         xor_tail_out(static_cast<uint8_t*>(recovery_data[r]) + bulk_bytes, scaled_pkt, tl);
     }
+#endif
 }
 
 CheetahResult update_parity_delta(const IErasureCodec* codec,
@@ -17653,6 +17742,40 @@ CHEETAH_NOINLINE void pu_gf8_mac_rmw_1src_8out(uint32_t isa_tier,
             dsts, num_dst, src, src_xor, coeffs, row0_is_ones, len);
         return;
     }
+#elif (defined(CHEETAH_HAS_NEON) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
+# if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
+    if (isa_tier == CHEETAH_ISA_SVE2 && cheetah_internal::arm64_has_sve2()) {
+        portable::gf8_delta_sve2(dsts, num_dst, src, src_xor, coeffs, row0_is_ones, len);
+        return;
+    }
+# endif
+# if defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_SWIFTPM_BUILD)
+    if (isa_tier == CHEETAH_ISA_NEON_SHA3 && cheetah_internal::arm64_has_sha3()) {
+        portable::gf8_delta_neon_sha3(dsts, num_dst, src, src_xor, coeffs, row0_is_ones, len);
+        return;
+    }
+# endif
+# if defined(CHEETAH_HAS_ARM64_PMULL) || defined(CHEETAH_SWIFTPM_BUILD)
+    if ((isa_tier == CHEETAH_ISA_NEON || isa_tier == CHEETAH_ISA_NEON_SHA3 || isa_tier == CHEETAH_ISA_SVE2) &&
+        cheetah_internal::arm64_has_pmull()) {
+        portable::gf8_delta_neon_pmull(dsts, num_dst, src, src_xor, coeffs, row0_is_ones, len);
+        return;
+    }
+# endif
+    if (isa_tier == CHEETAH_ISA_NEON || isa_tier == CHEETAH_ISA_NEON_SHA3 || isa_tier == CHEETAH_ISA_SVE2) {
+        portable::gf8_delta_neon_armv80(dsts, num_dst, src, src_xor, coeffs, row0_is_ones, len);
+        return;
+    }
+    // Explicit scalar selection on AArch64. Keep the delta in a byte
+    // instead of allocating the four-output adapter's XOR packet.
+    for (uint32_t r = 0; r < num_dst; ++r) {
+        const uint8_t c = (row0_is_ones && r == 0) ? uint8_t{1} : coeffs[r];
+        for (size_t i = 0; i < len; ++i) {
+            const uint8_t v = src[i] ^ (src_xor ? src_xor[i] : 0);
+            dsts[r][i] ^= gf256_mul(v, c);
+        }
+    }
+    return;
 #endif
     if (src_xor != nullptr) {
         uint8_t xor_stage[64];
@@ -17751,7 +17874,7 @@ CHEETAH_NOINLINE void pu_gf8_mac_rmw_4out(uint32_t isa_tier,
             dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
         return;
     }
-#elif defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+#elif (defined(CHEETAH_HAS_NEON) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
 # if defined(CHEETAH_HAS_ARM64_SVE2) && defined(__aarch64__)
     if (isa_tier == 9u && cheetah_internal::arm64_has_sve2()) {
         portable::gf8_mac_rmw_4out_sve2(
@@ -17759,9 +17882,16 @@ CHEETAH_NOINLINE void pu_gf8_mac_rmw_4out(uint32_t isa_tier,
         return;
     }
 # endif
-# if defined(CHEETAH_HAS_ARM64_SHA3) && (defined(__aarch64__) || defined(_M_ARM64))
+# if (defined(CHEETAH_HAS_ARM64_SHA3) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
     if (isa_tier == 8u && cheetah_internal::arm64_has_sha3()) {
         portable::gf8_mac_rmw_4out_neon_sha3(
+            dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+        return;
+    }
+# endif
+# if (defined(CHEETAH_HAS_ARM64_PMULL) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(_M_ARM64))
+    if ((isa_tier == 5u || isa_tier == 8u || isa_tier == 9u) && cheetah_internal::arm64_has_pmull()) {
+        portable::gf8_mac_rmw_4out_neon_pmull(
             dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
         return;
     }
