@@ -2404,8 +2404,10 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
         for (uint32_t r = 0; r < num_dst; ++r) std::memset(dsts[r] + offset, 0, len);
         return;
     }
-    const bool aliased = (num_src >= 12u || (!row0_is_ones && num_src > 8u && num_src + num_dst >= 16u)) &&
-                         (len >= 1024u) && matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3]);
+    const bool aliased =
+        ((num_src >= 12u && len >= 1024u) ||
+         (!row0_is_ones && num_src > 8u && num_src + num_dst >= 16u && len >= 16384u)) &&
+        matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3]);
     // For single-pass NT writes with <= 8 dst rows (e.g. 16+4 cold DRAM encode/decode),
     // bypass the aliased helpers completely: NT stores allocate 0 L1D/L2 ways, each source
     // is streamed once with zero cross-tile reuse, and skipping `sp` packing avoids memcpy.
