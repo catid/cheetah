@@ -719,7 +719,7 @@ CHEETAH_NOINLINE bool try_execute_bulk_panel_1src_gf8(const PuPanelExecCtx* c,
         (c->isa_tier == 3u &&
          (static_cast<size_t>(c->r_cnt) + (is_rep ? 2u : 1u)) * worker_bytes > size_t{786432u})
             ? kUpdateTileBytes
-            : ((c->isa_tier == 6u || c->isa_tier == 7u) ? size_t{65536u} : size_t{32768u});
+            : size_t{32768u};
     size_t pos = off_begin;
     while (pos < off_end) {
         const size_t tile4k = std::min<size_t>(kUpdateTileBytes, off_end - pos);
