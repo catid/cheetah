@@ -6,11 +6,11 @@ Cheetah is a zero-allocation Reed–Solomon library scaling up to **16,777,216 (
 
 ### Key Verified Numbers
 
-- **Storage Stripes (`10+6`, `256 KiB`, `8T`):** **`535.3 GB/s`** warm encode (**`1.41×`** vs. 512-bit Intel ISA-L; **`437.3 GB/s`**, **`1.72×`** at `64 KiB`) and **`1,204.8 GB/s`** (`1.20 TB/s`, **`2.16×`**) 1-loss repair ([cheetah_10plus6_shootout_9980x.csv](../results/cheetah_10plus6_shootout_9980x.csv)).
-- **Delta Parity Updates (`0 B` workspace for `U <= 4, R <= 64`) & Wide-Stripe Cantor Batch Schedules (caller workspace):** **`1,637.2 GB/s`** (`8.24×` vs. full encode, `10+6` `1 MiB` `8T`, `0 B` workspace) and **`1,420.0 GB/s`** (`63.0×`, `1,000+64` `4 KiB` `1T`, `0 B` workspace) in [results/](../results/); standalone idle-pinned 9980X `AVX-512+GFNI` HighRate `PhiLCH16` Cantor microbenchmarks (`T == R`, power-of-two `R >= 64`) reach **`1,820.55 GB/s`** `1T` (`8,192+64`, `U = 61`, `1,408 B`, `204,800 B` workspace) and **`150.70 GB/s`** `1T` (`8,192+1,024`, `U = 32`, `64 KiB`, `2,187,264 B` workspace).
+- **Storage Stripes (`10+6`, `256 KiB`, `8T`):** **`524.6 GB/s`** warm encode (**`1.38×`** vs. 512-bit Intel ISA-L; **`441.4 GB/s`**, **`1.74×`** at `64 KiB`) and **`1,199.3 GB/s`** (`1.20 TB/s`, **`2.15×`**) 1-loss repair ([cheetah_10plus6_shootout_9980x.csv](../results/cheetah_10plus6_shootout_9980x.csv)).
+- **Delta Parity Updates (`0 B` workspace for `U <= 4, R <= 64`) & Wide-Stripe Cantor Batch Schedules (caller workspace):** **`1,854.7 GB/s`** (`5.71×` vs. full encode, `10+6` `1 MiB` `8T`, `0 B` workspace) and **`1,543.3 GB/s`** (`57.22×`, `1,000+64` `4 KiB` `1T`, `0 B` workspace) in [results/](../results/); standalone idle-pinned 9980X `AVX-512+GFNI` HighRate `PhiLCH16` Cantor microbenchmarks (`T == R`, power-of-two `R >= 64`) reach **`1,820.55 GB/s`** `1T` (`8,192+64`, `U = 61`, `1,408 B`, `204,800 B` workspace) and **`150.70 GB/s`** `1T` (`8,192+1,024`, `U = 32`, `64 KiB`, `2,187,264 B` workspace).
 - **Silent-Corruption Scrub & Repair (`10+4`, `1 MiB`, `64T`):** **`1,883.61 GB/s`** 1-erasure repair, **`1,360.14 GB/s`** `0 B`-workspace clean scrub, and **`1,320.29 GB/s`** `0e` self-heal ([shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv)).
-- **Large & Ultra-Wide Scaling (`64T` / `63T`):** **`553.60 GB/s`** encode (`256+64`, `64 KiB`), **`637.68 GB/s`** 4-loss decode (`192+64`, `64 KiB`), **`332.99 GB/s`** encode (`1M+64`, `64 B`, `16T`), **`158.04 GB/s`** encode at `16.7M` (`64 B`, `63T`; `155.00` at `64T`), and **`98.24 / 93.79 GB/s`** wide `PhiLCH32` repair (`94,208+4,096`, `e = 1,056 / 2,048`).
-- **Small Stripes & ARM64:** **`156.08 GB/s`** `1T` encode (`12+4`, `1,408 B`; `157.47 GB/s` on `16+4`), **`90.53 / 71.37 GB/s`** `8T` encode / 4-loss decode on Linux `ARM Neoverse-V2` (`16+4`, `1 MiB`), and **`90.69 / 80.19 GB/s`** on Apple `M4 Max` (`10+6`, `1 MiB`, `8T`).
+- **Large & Ultra-Wide Scaling (`64T` / `63T`):** **`553.60 GB/s`** encode (`256+64`, `64 KiB`), **`637.68 GB/s`** 4-loss decode (`192+64`, `64 KiB`), **`419.24 GB/s`** encode (`1M+64`, `64 B`, `16T`), **`158.15 GB/s`** encode at `16.7M` (`64 B`, `63T`; `155.00` at `64T`), and **`98.86 / 94.47 GB/s`** wide `PhiLCH32` repair (`94,208+4,096`, `e = 1,056 / 2,048`).
+- **Small Stripes & ARM64:** **`158.83 GB/s`** `1T` encode (`12+4`, `1,408 B`; `157.47 GB/s` on `16+4`), **`90.53 / 71.37 GB/s`** `8T` encode / 4-loss decode on Linux `ARM Neoverse-V2` (`16+4`, `1 MiB`), and **`90.69 / 80.19 GB/s`** on Apple `M4 Max` (`10+6`, `1 MiB`, `8T`).
 
 ### Measurement Methodology
 
@@ -35,7 +35,7 @@ Cheetah is a zero-allocation Reed–Solomon library scaling up to **16,777,216 (
 
 ## RS(10+6) Shootout vs. 512-Bit Intel ISA-L
 
-Idle pinned 9980X shootout (`1T = CPU 2`, `8T = CCD0`, `1,320` rows in [cheetah_10plus6_shootout_9980x.csv](../results/cheetah_10plus6_shootout_9980x.csv)). Each ISA-L cell credits `max(unchunked, best_chunked)` across `4 KiB..32 KiB`, timing full per-stripe recovery end-to-end (`cheetah_plan_recover` vs. `gf_invert_matrix` + `ec_init_tables` + `ec_encode_data`; historical CSV `op` labels retain `decode_*` / `update_parity_*`). Below compares `CHEETAH_ENGINE_DIRECT` against 512-bit ISA-L (`CHEETAH_ENGINE_AUTO` uses `GF256_LCH` on `10+6`, evaluating its precomputed `60 B` `10×6` LCH matrix via `Direct`'s 1-pass pretransposed GFNI kernel on cache-temporal `AVX-512+GFNI` and `AVX2+GFNI` calls while preserving exact `GF256_LCH` wire parity; both engines are in the CSV).
+Idle pinned 9980X shootout (`1T = CPU 2`, `8T = CCD0`, `1,320` rows in [cheetah_10plus6_shootout_9980x.csv](../results/cheetah_10plus6_shootout_9980x.csv)). Each ISA-L cell credits `max(unchunked, best_chunked)` across `4 KiB..32 KiB`, timing full per-stripe recovery end-to-end (`cheetah_plan_recover` vs. `gf_invert_matrix` + `ec_init_tables` + `ec_encode_data`; historical CSV `op` labels retain `decode_*` / `update_parity_*`). Below compares `CHEETAH_ENGINE_DIRECT` against 512-bit ISA-L (`CHEETAH_ENGINE_AUTO` uses `GF256_LCH` on `10+6`, evaluating its precomputed `60 B` `10×6` LCH matrix via `Direct`'s 1-pass pretransposed GFNI kernel on cache-temporal `AVX-512+GFNI` and `AVX2+GFNI` calls while preserving exact `GF256_LCH` wire parity; both engines are in the CSV). In `v3.0.0`, `tests/bench_10plus6_isal.cpp` resets the cold-ring `slot_cursor` to `0` after the pre-op stripe-restore pass so cold-DRAM operations (`cold 1T 256 KiB 6-loss decode`, etc.) never overlap L3-warm slots left behind by the restore loop.
 
 ![Cheetah vs 512-Bit Intel ISA-L RS(10+6) Shootout](charts/cheetah_10plus6_vs_isal.png)
 
@@ -43,25 +43,25 @@ Idle pinned 9980X shootout (`1T = CPU 2`, `8T = CCD0`, `1,320` rows in [cheetah_
 
 | Mode & Threads | Operation | `32 KiB` | `64 KiB` | `256 KiB` | `1 MiB` | `4 MiB` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Warm `1T`** | Encode | **62.5** / 46.6 (`1.34×`) | **70.3** / 43.9 (`1.60×`) | **71.2** / 38.3 (`1.86×`) | **71.7** / 38.4 (`1.87×`) | **44.3** / 16.8 (`2.64×`) |
-| **Warm `1T`** | 6-Loss Decode | **64.4** / 31.1 (`2.07×`) | **70.4** / 32.9 (`2.14×`) | **71.2** / 33.1 (`2.15×`) | **58.7** / 26.2 (`2.24×`) | **44.4** / 15.1 (`2.93×`) |
-| **Warm `8T`** | Encode | 229.0 / **280.5** (`0.82×`) | **437.3** / 254.4 (`1.72×`) | **535.3** / 379.5 (`1.41×`) | **408.7** / 301.2 (`1.36×`) | **58.3** / 41.2 (`1.42×`) |
-| **Warm `8T`** | 6-Loss Decode | **267.7** / 91.6 (`2.92×`) | **374.5** / 140.8 (`2.66×`) | **412.5** / 283.0 (`1.46×`) | 281.5 / **301.2** (`0.93×`) | **58.7** / 42.4 (`1.39×`) |
-| **Cold `1T`** | Encode | **14.3** / 13.7 (`1.04×`) | **22.5** / 13.0 (`1.74×`) | **22.2** / 14.0 (`1.59×`) | **19.9** / 12.0 (`1.66×`) | **32.3** / 11.8 (`2.75×`) |
-| **Cold `1T`** | 6-Loss Decode | **13.4** / 12.6 (`1.06×`) | **16.9** / 12.1 (`1.40×`) | **20.2** / 12.3 (`1.65×`) | **16.4** / 11.6 (`1.41×`) | **33.1** / 11.4 (`2.90×`) |
-| **Cold `8T`** | Encode | 24.1 / **24.7** (`0.98×`) | 24.4 / **24.5** (`1.00×`) | **24.6** / 24.3 (`1.01×`) | **24.5** / 24.3 (`1.01×`) | **37.9** / 23.9 (`1.58×`) |
-| **Cold `8T`** | 6-Loss Decode | **23.5** / 21.6 (`1.09×`) | **25.5** / 24.3 (`1.05×`) | **23.7** / 23.5 (`1.01×`) | **23.8** / 23.7 (`1.01×`) | **37.6** / 23.5 (`1.60×`) |
+| **Warm `1T`** | Encode | **61.4** / 46.6 (`1.32×`) | **70.7** / 43.9 (`1.61×`) | **70.4** / 38.3 (`1.84×`) | **70.0** / 38.4 (`1.83×`) | **44.2** / 16.8 (`2.63×`) |
+| **Warm `1T`** | 6-Loss Decode | **67.5** / 31.1 (`2.17×`) | **69.4** / 32.9 (`2.11×`) | **70.6** / 33.1 (`2.13×`) | **70.9** / 26.2 (`2.71×`) | **44.9** / 15.1 (`2.97×`) |
+| **Warm `8T`** | Encode | 229.2 / **280.5** (`0.82×`) | **441.4** / 254.4 (`1.74×`) | **524.6** / 379.5 (`1.38×`) | **433.0** / 301.2 (`1.44×`) | **58.9** / 41.2 (`1.43×`) |
+| **Warm `8T`** | 6-Loss Decode | **270.4** / 91.6 (`2.95×`) | **374.5** / 140.8 (`2.66×`) | **399.3** / 283.0 (`1.41×`) | **323.0** / 301.2 (`1.07×`) | **58.9** / 42.4 (`1.39×`) |
+| **Cold `1T`** | Encode | **14.1** / 13.7 (`1.03×`) | **22.0** / 13.0 (`1.70×`) | **21.9** / 14.0 (`1.56×`) | **20.2** / 12.0 (`1.68×`) | **33.0** / 11.8 (`2.81×`) |
+| **Cold `1T`** | 6-Loss Decode | **14.8** / 12.6 (`1.17×`) | **16.8** / 12.1 (`1.39×`) | **17.0** / 12.3 (`1.39×`) | **16.5** / 11.6 (`1.42×`) | **31.1** / 11.4 (`2.72×`) |
+| **Cold `8T`** | Encode | 24.5 / **24.7** (`0.99×`) | **24.6** / 24.5 (`1.01×`) | **24.8** / 24.3 (`1.02×`) | **24.5** / 24.3 (`1.01×`) | **37.4** / 23.9 (`1.56×`) |
+| **Cold `8T`** | 6-Loss Decode | **23.8** / 21.6 (`1.11×`) | **25.6** / 24.3 (`1.05×`) | **24.8** / 23.5 (`1.06×`) | **24.6** / 23.7 (`1.04×`) | **37.5** / 23.5 (`1.60×`) |
 
-- **1-Loss Repair & Random Decode (`8T` warm):** Cheetah reaches **`1,204.8 GB/s`** (`2.16×` vs. ISA-L `559.0`) on `256 KiB` 1-loss repair (`1,054.4` `AUTO`), **`978.5 GB/s`** (`1.62×` vs. `603.8`) at `1 MiB`, **`528.8 GB/s`** (`4.29×` vs. `123.2`, `AUTO`; `312.0` `DIRECT`) at `32 KiB`, and **`637.3 GB/s`** (`1.66×` vs. `384.7`) on `256 KiB` random decode.
-- **Non-GFNI `AVX2` (`10+6` & Wide-`K`):** Cheetah beats ISA-L `AVX2` encode by **`1.48×–1.62×`** warm `1T` (`DIRECT` `22.0–23.1`, `AUTO` `23.3–24.4` vs. `14.2–14.8 GB/s`), **`1.40×–1.56×`** warm `8T` (`167.2–168.3` vs. `107.0–119.8`), and **`1.07×–1.47×`** cold `8T` (`1.28×–1.38×` 6-loss decode). Cold-DRAM wide-`K` `AVX2` 4-loss decode sustains **`12.02–12.96 GB/s`** `1T` (`12+4`/`16+4`) and **`30.11 GB/s`** `8T` (`16+4` `256 KiB`), with `10+6` `1T` 6-loss at **`8.33 GB/s`**.
-- **Where ISA-L Leads (Plotted `8T` Points):** Warm `32 KiB 8T` encode (`280.5` vs. `229.0` `DIRECT` / `250.0` `AUTO`), warm `1 MiB 8T` 6-loss decode (`301.2` vs. `281.5`), and warm `4 MiB 8T` 1-loss vs. `DIRECT` (`151.7` vs. `137.1`, where `AUTO` leads at **`180.5 GB/s`**).
-- **Where ISA-L Leads (Single-Shard Delta Updates):** ISA-L's `ec_encode_data_update` leads 6/10 warm `10+6` `DIRECT` `update_parity_delta` cells (e.g., `333.2` vs. `308.3` `AUTO` / `284.2` `DIRECT` at `64 KiB 1T`; `1,927.9` vs. `1,739.2` at `1 MiB 8T`). Cheetah `DIRECT` leads warm `1T` at `256 KiB`–`4 MiB` (`204.5`, `214.3`, `134.5` vs. `198.2`, `212.1`, `114.7`), warm `4 MiB 8T` (`940.9` vs. `922.7`), cold `64 KiB 8T` (`54.8` vs. `47.7`), and warm `1 MiB 8T` `update_parity` (`1,694.0` vs. `1,468.6`).
+- **1-Loss Repair & Random Decode (`8T` warm):** Cheetah reaches **`1,199.3 GB/s`** (`2.15×` vs. ISA-L `559.0`) on `256 KiB` 1-loss repair (`1,078.2` `AUTO`), **`989.6 GB/s`** (`1.64×` vs. `603.8`) at `1 MiB`, **`621.8 GB/s`** (`5.05×` vs. `123.2`, `AUTO`; `322.7` `DIRECT`) at `32 KiB`, and **`677.7 GB/s`** (`1.76×` vs. `384.7`) on `256 KiB` random decode.
+- **Non-GFNI `AVX2` (`10+6` & Wide-`K`):** Cheetah beats ISA-L `AVX2` encode by **`1.51×–1.59×`** warm `1T` across `32 KiB–1 MiB` (`DIRECT` `22.4–22.7`, `AUTO` `22.6–24.4` vs. `14.2–14.8 GB/s`), up to **`1.56×`** warm `8T` (`DIRECT` `169.7`, `AUTO` `173.3` vs. `107.0–119.8`), and **`1.27×–1.34×`** cold `8T` 6-loss decode across `32 KiB–1 MiB`. Cold-DRAM wide-`K` `AVX2` 4-loss decode sustains **`12.02–12.96 GB/s`** `1T` (`12+4`/`16+4`) and **`30.11 GB/s`** `8T` (`16+4` `256 KiB`), with `10+6` `1T` 6-loss at **`8.33 GB/s`**.
+- **Where ISA-L Leads (Plotted `8T` Points):** Warm `32 KiB 8T` encode against `DIRECT` (`280.5` vs. `229.2` `DIRECT`, where `AUTO` leads at **`344.4 GB/s`**) and cold `32 KiB 8T` encode by `0.8%` (`24.7` vs. `24.5`). Cheetah `DIRECT` beats ISA-L on all `5/5` warm `8T` 6-loss decode cells (including **`323.0`** vs. `301.2` at `1 MiB`) and all `5/5` warm `8T` 1-loss repair cells (including **`164.6`** `DIRECT` / **`191.5`** `AUTO` vs. `151.7` at `4 MiB`).
+- **Where ISA-L Leads (Single-Shard Delta Updates):** ISA-L's `ec_encode_data_update` leads 7/10 warm `10+6` `DIRECT` `update_parity_delta` cells (e.g., `333.2` vs. `325.4` `AUTO` / `299.6` `DIRECT` at `64 KiB 1T`; `1,927.9` vs. `1,739.2` at `1 MiB 8T`). Cheetah `DIRECT` leads warm `1T` at `1 MiB`–`4 MiB` (`216.2`, `137.2` vs. `212.1`, `114.7`; `AUTO` leads `256 KiB 1T` at `204.4` vs. `198.2` and `64 KiB 8T` at `863.9` vs. `849.9`), cold `32–64 KiB 8T` (`55.5`, `54.3` vs. `50.0`, `47.7`), and warm `64 KiB–4 MiB 8T` `update_parity` (`852.6`, `1,555.8`, `1,675.3`, `584.1` vs. `766.5`, `1,352.7`, `1,468.6`, `493.1`).
 
 ---
 
 ## Incremental Parity Updates & Unpadded Shard Lengths (`1 / 2 / 4 B`)
 
-All `U = 1..4` rows below run with **`0 B` caller workspace** (`AVX-512+GFNI`, [results/](../results/); historical CSV operation columns `update_parity` [`old_data != NULL`], `update_parity_delta` [`old_data == NULL`], and `update_parity_batch` all route through unified `cheetah_plan_update_parity` across each row's engine (`CHEETAH_ENGINE_DIRECT`, `CHEETAH_ENGINE_GF256_LCH`, `CHEETAH_ENGINE_PHILCH16`, or `CHEETAH_ENGINE_PHILCH32`), while historical `TOWER_LCH` maps by `(K, R)` regime to `CHEETAH_ENGINE_PHILCH16` for `257 <= K + R <= 65,536` [such as `300+40` and `1,000+64` below] and `CHEETAH_ENGINE_PHILCH32` for `K + R >= 65,537` in `CHEETAH_2.0`), showing effective stripe goodput `K * S / t` and speedup over full encode (`2.49×–62.99×` for `U = 1`). Byte-field (`GF(2^8)`) codecs accept any length down to `1 B`, while `GF(2^16)` and `GF(2^32)` require only `2 B` and `4 B` alignment—eliminating 64-byte padding.
+All `U = 1..4` rows below run with **`0 B` caller workspace** (`AVX-512+GFNI`, [results/](../results/); historical CSV operation columns `update_parity` [`old_data != NULL`], `update_parity_delta` [`old_data == NULL`], and `update_parity_batch` all route through unified `cheetah_plan_update_parity` across each row's engine (`CHEETAH_ENGINE_DIRECT`, `CHEETAH_ENGINE_GF256_LCH`, `CHEETAH_ENGINE_PHILCH16`, or `CHEETAH_ENGINE_PHILCH32`), while historical `TOWER_LCH` maps by `(K, R)` regime to `CHEETAH_ENGINE_PHILCH16` for `257 <= K + R <= 65,536` [such as `300+40` and `1,000+64` below] and `CHEETAH_ENGINE_PHILCH32` for `K + R >= 65,537` in `CHEETAH_2.0`), showing effective stripe goodput `K * S / t` and speedup over full encode (`2.91×–57.22×` for `U = 1`). Byte-field (`GF(2^8)`) codecs accept any length down to `1 B`, while `GF(2^16)` and `GF(2^32)` require only `2 B` and `4 B` alignment—eliminating 64-byte padding.
 
 ![Cheetah Incremental Parity Updates & Unpadded Shard-Length Support](charts/cheetah_v11_update_odd_s.png)
 
@@ -69,17 +69,17 @@ All `U = 1..4` rows below run with **`0 B` caller workspace** (`AVX-512+GFNI`, [
 
 | Shape (`K+R`, `S`, Threads) | Engine | `update_parity` (`U=1`) | `update_parity_delta` (`U=1`) | `update_parity_batch` (`U=2`) | `update_parity_batch` (`U=4`) |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| `16+4` (`64 KiB`, `1T`) | `DIRECT` | **621.8** (`9.87×`) | **697.4** (`11.15×`) | **451.0** (`6.91×`) | **230.6** (`3.46×`) |
-| `16+4` (`923 B`, `1T`) | `DIRECT` | **214.4** (`2.75×`) | **200.8** (`2.49×`) | **195.0** (`2.41×`) | **143.5** (`1.80×`) |
-| `10+6` (`64 KiB`, `1T`) | `GF256_LCH` | **275.8** (`5.49×`) | **309.8** (`6.16×`) | **222.7** (`4.60×`) | **108.5** (`2.27×`) |
-| `10+6` (`1 MiB`, `1T`) | `GF256_LCH` | **181.1** (`5.18×`) | **202.9** (`5.63×`) | **118.1** (`3.73×`) | **63.0** (`2.07×`) |
-| `10+6` (`1 MiB`, `8T`) | `GF256_LCH` | **1,457.3** (`5.84×`) | **1,637.2** (`8.24×`) | **912.0** (`2.99×`) | **460.0** (`1.42×`) |
-| `32+32` (`923 B`, `1T`) | `GF256_LCH` | **127.2** (`5.61×`) | **134.4** (`5.91×`) | **110.5** (`4.93×`) | **65.4** (`2.87×`) |
-| `32+32` (`987 B`, `1T`) | `GF256_LCH` | **129.7** (`5.73×`) | **137.1** (`6.05×`) | **112.0** (`4.91×`) | **65.2** (`2.85×`) |
-| `32+32` (`1,228 B`, `1T`) | `GF256_LCH` | **145.2** (`6.23×`) | **151.1** (`6.55×`) | **115.2** (`4.88×`) | **69.1** (`2.97×`) |
-| `300+40` (`4 KiB`, `1T`) | `TOWER_LCH` | **615.8** (`20.37×`) | **676.5** (`21.88×`) | **329.1** (`10.78×`) | **154.9** (`4.93×`) |
-| `300+40` (`1,228 B`, `1T`) | `TOWER_LCH` | **235.6** (`9.47×`) | **240.2** (`9.69×`) | **133.0** (`5.38×`) | **64.5** (`2.61×`) |
-| `1,000+64` (`4 KiB`, `1T`) | `TOWER_LCH` | **1,325.8** (`57.72×`) | **1,420.0** (`62.99×`) | **702.8** (`30.35×`) | **330.5** (`14.35×`) |
+| `16+4` (`64 KiB`, `1T`) | `DIRECT` | **654.4** (`10.12×`) | **724.6** (`11.08×`) | **490.4** (`7.27×`) | **310.2** (`4.57×`) |
+| `16+4` (`923 B`, `1T`) | `DIRECT` | **269.6** (`3.26×`) | **248.5** (`3.00×`) | **233.6** (`2.82×`) | **174.1** (`2.10×`) |
+| `10+6` (`64 KiB`, `1T`) | `GF256_LCH` | **296.9** (`4.25×`) | **324.4** (`8.35×`) | **244.4** (`5.85×`) | **115.7** (`2.92×`) |
+| `10+6` (`1 MiB`, `1T`) | `GF256_LCH` | **173.9** (`2.91×`) | **218.6** (`7.05×`) | **125.2** (`4.02×`) | **69.9** (`2.27×`) |
+| `10+6` (`1 MiB`, `8T`) | `GF256_LCH` | **1,587.5** (`5.05×`) | **1,854.7** (`5.71×`) | **946.7** (`2.94×`) | **499.8** (`1.50×`) |
+| `32+32` (`923 B`, `1T`) | `GF256_LCH` | **149.8** (`6.18×`) | **154.5** (`6.37×`) | **124.7** (`5.21×`) | **67.2** (`2.82×`) |
+| `32+32` (`987 B`, `1T`) | `GF256_LCH` | **155.7** (`6.50×`) | **159.7** (`6.64×`) | **119.6** (`4.98×`) | **68.8** (`2.86×`) |
+| `32+32` (`1,228 B`, `1T`) | `GF256_LCH` | **164.5** (`6.69×`) | **170.1** (`6.89×`) | **117.7** (`4.77×`) | **73.4** (`2.98×`) |
+| `300+40` (`4 KiB`, `1T`) | `TOWER_LCH` | **683.1** (`20.36×`) | **723.4** (`21.80×`) | **373.8** (`11.21×`) | **171.4** (`5.09×`) |
+| `300+40` (`1,228 B`, `1T`) | `TOWER_LCH` | **284.1** (`10.81×`) | **296.3** (`11.31×`) | **158.0** (`6.03×`) | **73.8** (`2.82×`) |
+| `1,000+64` (`4 KiB`, `1T`) | `TOWER_LCH` | **1,460.8** (`54.19×`) | **1,543.3** (`57.22×`) | **864.6** (`32.08×`) | **413.5** (`15.29×`) |
 
 ### Wide-Stripe Cantor `GF(2^16)` Batch Updates (`K = 8,192`, Caller Workspace)
 
@@ -96,15 +96,15 @@ While `cheetah_plan_update_parity` supports all `0 <= U <= K` and any shard leng
 
 | Profile & Shape | Granularity | Encode | Decode (Burst) | Verify (Clean) | Correct (`1e`) |
 | :--- | :---: | ---: | ---: | ---: | ---: |
-| Packet Shred `32+32` (`923 B` odd, unpadded) | `1 B` | **22.91** | **19.64** | **17.60** | **7.97** |
-| Packet Shred `32+32` (`960 B` padded-64) | `1 B` | 27.86 | 25.19 | 25.03 | 10.32 |
-| Packet Shred `32+32` (`987 B` odd, unpadded) | `1 B` | **23.05** | **20.00** | **17.93** | **8.27** |
-| Packet Shred `32+32` (`1,024 B` padded-64) | `1 B` | 27.79 | 25.22 | 25.10 | 10.66 |
-| Packet Shred `32+32` (`1,228 B` unpadded) | `1 B` | **23.54** | **20.68** | **20.15** | **9.34** |
-| Packet Shred `32+32` (`1,280 B` padded-64) | `1 B` | 27.78 | 25.72 | 25.61 | 11.85 |
-| Direct `16+4` (`923 B` odd, unpadded) | `1 B` | **79.84** | **36.61** | **65.54** | **10.59** |
-| Direct `10+4` (`1,408 B` MTU) | `1 B` | **141.02** | **52.74** | **110.54** | **13.51** |
-| Tower `300+40` (`1,228 B` unpadded, `2 B`-aligned) | `2 B` | **24.69** | **18.36** | **24.19** | **18.77** |
+| Packet Shred `32+32` (`923 B` odd, unpadded) | `1 B` | **24.07** | **21.71** | **19.10** | **8.33** |
+| Packet Shred `32+32` (`960 B` padded-64) | `1 B` | 29.53 | 26.98 | 27.52 | 10.72 |
+| Packet Shred `32+32` (`987 B` odd, unpadded) | `1 B` | **23.85** | **21.81** | **19.29** | **8.57** |
+| Packet Shred `32+32` (`1,024 B` padded-64) | `1 B` | 29.59 | 27.17 | 27.34 | 11.07 |
+| Packet Shred `32+32` (`1,228 B` unpadded) | `1 B` | **24.59** | **22.51** | **21.54** | **9.67** |
+| Packet Shred `32+32` (`1,280 B` padded-64) | `1 B` | 29.18 | 27.76 | 27.65 | 12.30 |
+| Direct `16+4` (`923 B` odd, unpadded) | `1 B` | **82.06** | **50.47** | **70.32** | **11.39** |
+| Direct `10+4` (`1,408 B` MTU) | `1 B` | **147.00** | **69.96** | **112.19** | **13.71** |
+| Tower `300+40` (`1,228 B` unpadded, `2 B`-aligned) | `2 B` | **26.37** | **19.77** | **25.70** | **20.09** |
 
 ---
 
@@ -181,16 +181,16 @@ Additional certified 9980X highlights ([results/](../results/)):
 
 | Mechanism & Path | Shape (`K + R`, `S`, Threads) | Active ISA | Goodput (GB/s) | Notes |
 | :--- | :--- | :--- | ---: | :--- |
-| **Prepacked `1T` Direct (`DIRECT`)** | `12+4` (`1,408 B`, `1T`) | `AVX-512+GFNI` / `AVX2` | **156.08** / **36.98** | 4-loss `DIRECT` decode (`1T`, `AVX-512+GFNI`): **62.93 GB/s** |
-| **Multi-Core `GF256_LCH` (`T=16`)** | `64+16` (`1,408 B`, `63T`) | `AVX-512+GFNI` | **94.71** enc / **60.69** dec | 16-loss `GF256_LCH` decode (`48,832 B` workspace) |
-| **Single-Pass `T=64` `GF256_LCH`** | `192+64` (`4 KiB`, `8T` / `1T`) | `AVX-512+GFNI` | **144.15** enc / **120.00** dec (`8T`) | 64-loss decode (`1T`: **27.58 GB/s**); `8T` `verify` / `1e`: **221.91 / 86.94 GB/s** |
-| **L1D-Stack `PreparedRepairPlan`** *(internal codec hook)* | `65,537+16` (`4 KiB`, `1T`, `e=16`) | `AVX-512+GFNI` / `AVX2+GFNI` / `AVX2` | **16.03** / **17.04** / **17.94** | Internal `IErasureCodec` multi-stripe hook (`<= 12 KiB` stack, `0 B` WS; public C11 uses `cheetah_plan_recover`) |
-| **Wide `PhiLCH32` (`q=2048`, L2-Tiled)** | `94,208+4,096` (`64 KiB`, `63T`) | `AVX-512+GFNI` | **98.24** (`e=1,056`) / **93.79** (`e=2,048`) | `8 KiB 8T`: **44.34** (`e=1,056`) / **42.07 GB/s** (`e=2,048`) |
-| **Wide `PhiLCH16` (`q=1024`)** | `12,288+4,096` (`64 KiB`, `1T`, `e=1,024`) | `AVX-512+GFNI` | **6.22** | Single-core `PhiLCH16` `1,024`-erasure recovery |
-| **Packed-64B Deferred Shear** | `1,048,512+64` (`64 B`, `16T`) | `AVX-512+GFNI` | **332.99** | `65,536+64` (`64 B`, `1T`): **27.83** (`AVX-512+GFNI`) / **16.35** (`AVX2+GFNI`) |
-| **Packed-64B Deferred Shear** | `16,777,152+64` (`64 B` / `192 B`, `63T`) | `AVX-512+GFNI` | **158.04** / **107.99** | `16,777,152+64` (`64 B`, `64T` in `full_range_16m.csv`): **155.00 GB/s** |
-| **Incremental Residual Shard-EC** | `1,024+512` (`64 KiB`, `63T` / `1T`, `256e`) | `AVX-512+GFNI` | **39.39** (`63T`) / **7.36** (`1T`) | Live parity-locator extension + verified-prefix retention |
-| **Bit-Sliced Non-GFNI `AVX2` Shard-EC** | `10+4` (`64 KiB`, `1T`) | `AVX2` (No GFNI) | **32.60** ver / **28.17** `1e` | `0 B` verify WS; bit-sliced projection & evaluation |
+| **Prepacked `1T` Direct (`DIRECT`)** | `12+4` (`1,408 B`, `1T`) | `AVX-512+GFNI` / `AVX2` | **158.83** / **38.02** | 4-loss `DIRECT` decode (`1T`, `AVX-512+GFNI`): **74.37 GB/s** |
+| **Multi-Core `GF256_LCH` (`T=16`)** | `64+16` (`1,408 B`, `63T`) | `AVX-512+GFNI` | **107.36** enc / **69.72** dec | 16-loss `GF256_LCH` decode (`48,320 B` workspace) |
+| **Single-Pass `T=64` `GF256_LCH`** | `192+64` (`4 KiB`, `8T` / `1T`) | `AVX-512+GFNI` | **154.01** enc / **119.80** dec (`8T`) | 64-loss decode (`1T`: **27.38 GB/s**); `8T` `verify` / `1e`: **191.99 / 85.49 GB/s** |
+| **L1D-Stack `PreparedRepairPlan`** *(internal codec hook)* | `65,537+16` (`4 KiB`, `1T`, `e=16`) | `AVX-512+GFNI` / `AVX2+GFNI` / `AVX2` | **16.21** / **17.28** / **18.16** | Internal `IErasureCodec` multi-stripe hook (`<= 12 KiB` stack, `0 B` WS; public C11 uses `cheetah_plan_recover`) |
+| **Wide `PhiLCH32` (`q=2048`, L2-Tiled)** | `94,208+4,096` (`64 KiB`, `63T`) | `AVX-512+GFNI` | **98.86** (`e=1,056`) / **94.47** (`e=2,048`) | `8 KiB 8T`: **46.15** (`e=1,056`) / **43.09 GB/s** (`e=2,048`) |
+| **Wide `PhiLCH16` (`q=1024`)** | `12,288+4,096` (`64 KiB`, `1T`, `e=1,024`) | `AVX-512+GFNI` | **6.21** | Single-core `PhiLCH16` `1,024`-erasure recovery |
+| **Packed-64B Deferred Shear** | `1,048,512+64` (`64 B`, `16T`) | `AVX-512+GFNI` | **419.24** | `65,536+64` (`64 B`, `1T`): **34.95** (`AVX-512+GFNI`) / **18.18** (`AVX2+GFNI`) |
+| **Packed-64B Deferred Shear** | `16,777,152+64` (`64 B` / `192 B`, `63T`) | `AVX-512+GFNI` | **158.15** / **107.28** | `16,777,152+64` (`64 B`, `64T` in `full_range_16m.csv`): **155.00 GB/s** |
+| **Incremental Residual Shard-EC** | `1,024+512` (`64 KiB`, `63T` / `1T`, `256e`) | `AVX-512+GFNI` | **38.05** (`63T`) / **7.37** (`1T`) | Live parity-locator extension + verified-prefix retention |
+| **Bit-Sliced Non-GFNI `AVX2` Shard-EC** | `10+4` (`64 KiB`, `1T`) | `AVX2` (No GFNI) | **32.52** ver / **28.31** `1e` | `0 B` verify WS; bit-sliced projection & evaluation |
 
 ---
 
