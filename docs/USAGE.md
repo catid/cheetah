@@ -1,8 +1,8 @@
 # Cheetah — Build, API, Language Bindings & CLI Guide
 
-> **Navigation:** [Overview](../README.md) · [Benchmarks](BENCHMARKS.md) · [Detailed Tables](benchmark_tables.md) · [Math in 5 Minutes](../math.md) · [Full Proofs](../math_details.md) · [Implementation & 9-ISA SIMD Details](../code_details.md) · [Security](../SECURITY.md)
+> **Navigation:** [Overview](../README.md) · [Benchmarks](BENCHMARKS.md) · [Detailed Tables](benchmark_tables.md) · [Math in 5 Minutes](../math.md) · [Full Proofs](../math_details.md) · [Implementation & 10-ISA SIMD Details](../code_details.md) · [Security](../SECURITY.md)
 
-Complete build, C11/C++20 API (`CHEETAH_2.0`), Python (`cheetah-rs`), Rust, Go, CLI, and fuzzing reference for Cheetah (`v3.0.0`).
+Complete build, C11/C++20 API (`CHEETAH_2.0`), Edge ARM64 (iOS/SwiftPM, Android NDK, Raspberry Pi), WebAssembly SIMD128, Python (`cheetah-rs`), Rust, Go, CLI, and fuzzing reference for Cheetah (`v3.0.0`).
 
 ### Contents
 
@@ -35,7 +35,7 @@ Complete build, C11/C++20 API (`CHEETAH_2.0`), Python (`cheetah-rs`), Rust, Go, 
 ### Requirements
 
 - CMake >= 3.20 and a C++20 compiler (GCC 11+, Clang 15+, Apple Clang 15+, or MSVC 2022)
-- Any supported CPU architecture (x86-64, ARM64, ARM32, RISC-V, PowerPC, etc.)
+- Any supported CPU architecture (x86-64, ARM64 — server, Apple Silicon/iOS, Android NDK, Raspberry Pi — ARM32, WebAssembly `wasm32` SIMD128/Scalar, RISC-V, PowerPC, etc.)
 
 ### Build, Test, and Run Examples
 
@@ -64,6 +64,23 @@ cc app.c $(pkg-config --cflags --libs --static cheetah) -o app
 ```
 
 Downstream targets only include `cheetah.h` or `cheetah.hpp` and do **not** require special CPU architecture or SIMD compiler flags.
+
+### Edge ARM64 (iOS / SwiftPM, Android NDK `16 KiB` Pages, Raspberry Pi)
+
+On `ARM64`, a single binary automatically dispatches across 4 isolated tiers (`ARMv8.0-A` NEON, NEON+`PMULL`, NEON+`FEAT_SHA3`, and `SVE2`) while querying runtime page sizes (`4 KiB`, `16 KiB`, `64 KiB`) and big.LITTLE topology cleanly:
+
+- **iOS / macOS (SwiftPM & XCFramework):** Add the repository directly via [`Package.swift`](../Package.swift) (imports C module [`include/module.modulemap`](../include/module.modulemap), iOS 14+ / macOS 11+), or build a universal Apple XCFramework with [`scripts/build_ios_xcframework.sh`](../scripts/build_ios_xcframework.sh) and [`cmake/ios.toolchain.cmake`](../cmake/ios.toolchain.cmake).
+- **Android NDK (`arm64-v8a` / `armeabi-v7a`, Android 15+ `16 KiB` page alignment):** Run [`scripts/build_android.sh`](../scripts/build_android.sh) (enables `-DCHEETAH_ANDROID_16K_PAGES=ON` and links `c++_shared` by default for shared libraries).
+- **Raspberry Pi & Linux `ARM64`:** Build with standard CMake (`cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`); baseline `ARMv8.0-A` NEON runs out of the box on Cortex-A72 (RPi 4) and automatically engages NEON+`PMULL` on Cortex-A76 (RPi 5) and NEON+`SHA3`/`SVE2` on newer cores.
+
+### WebAssembly SIMD128 (Zero-Import ESM / TypeScript)
+
+[`bindings/wasm/`](../bindings/wasm/) ships zero-copy ESM + TypeScript bindings ([`cheetah.mjs`](../bindings/wasm/cheetah.mjs), [`cheetah.d.ts`](../bindings/wasm/cheetah.d.ts)) backed by freestanding, **0-import** `wasm32` reactor modules (`cheetah_simd128.wasm` with `i8x16.swizzle` SIMD128 kernels and `cheetah_scalar.wasm` fallback, hardened with `--stack-first` `256 KiB` stack guard):
+
+```bash
+WASI_SYSROOT=/path/to/wasi-sysroot ./scripts/build_wasm.sh
+node bindings/wasm/test_node.mjs
+```
 
 ---
 
@@ -107,6 +124,7 @@ All cross-language bindings and examples are optional and localized inside [`bin
 - **Python:** [`bindings/python/examples/codec.py`](../bindings/python/examples/codec.py) & [`bindings/python/examples/file_protect.py`](../bindings/python/examples/file_protect.py) ([README](../bindings/python/README.md)).
 - **Rust (zero external crates):** [`bindings/rust/`](../bindings/rust/README.md) — `cheetah-ec` / `cheetah-sys` safe FFI workspace with `Arc<ThreadPool>`, reusable `Scratch`, and zero-allocation `locate_into` (`cargo test --workspace`, `cargo run --example codec`).
 - **Go (zero external modules, `GOEXPERIMENT=cgocheck2` & `0 allocs/op`):** [`bindings/go/`](../bindings/go/README.md) — `bindings/go/cheetah` cgo package with reusable C-allocated `Scratch`, `AlignedBuf`, `ThreadPool`, and GC finalizer safety nets (`go test -race ./...`, `go run ./cmd/demo`).
+- **WebAssembly SIMD128 (zero-import ESM/TS):** [`bindings/wasm/cheetah.mjs`](../bindings/wasm/cheetah.mjs), [`bindings/wasm/cheetah.d.ts`](../bindings/wasm/cheetah.d.ts), and [`bindings/wasm/test_node.mjs`](../bindings/wasm/test_node.mjs).
 - **C11 / C++20:** [`examples/basic_c_api.cpp`](../examples/basic_c_api.cpp), [`examples/cpp_example.cpp`](../examples/cpp_example.cpp), and [`examples/multithreaded_example.cpp`](../examples/multithreaded_example.cpp).
 
 ---

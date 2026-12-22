@@ -2,7 +2,7 @@
 
 Traditional `GF(256)` Reed–Solomon libraries cap stripes at `255` shards, slow down quadratically (`O(K·R)`) as block counts grow, force `64`-byte padding onto odd packet payloads, and rely on external checksums to catch silent bit-rot.
 
-**Cheetah** reconstructs any `(K + R)`-shard stripe bit-for-bit from *any* `K` surviving shards across **`2` to `16,777,216` (`2²⁴`) shards**. It handles unpadded shard sizes (`1`-, `2`-, or `4`-byte granularity), updates parity in place from deltas, and detects plus self-heals silent data corruption with zero extra parity bytes — written in zero-allocation C99/C++20 (`SIMD`-accelerated across `9` x86-64 and ARM64 backends) with Rust, Go, Python (`pip install cheetah-rs`), and CLI support.
+**Cheetah** reconstructs any `(K + R)`-shard stripe bit-for-bit from *any* `K` surviving shards across **`2` to `16,777,216` (`2²⁴`) shards**. It handles unpadded shard sizes (`1`-, `2`-, or `4`-byte granularity), updates parity in place from deltas, and detects plus self-heals silent data corruption with zero extra parity bytes — written in zero-allocation C99/C++20 (`SIMD`-accelerated across `10` x86-64, ARM64, and WebAssembly SIMD128 backends — including iOS/SwiftPM, Android NDK, and Raspberry Pi) with Rust, Go, Python (`pip install cheetah-rs`), WebAssembly (`bindings/wasm/`), and CLI support.
 
 ![Cheetah Reed-Solomon animation: 5+3 stripe suffers an erased shard D2 and silent bit-rot on D5, then single-pass verify and parity P1-P3 rebuild and heal both](docs/charts/cheetah_rs_demo.gif)
 
@@ -22,7 +22,7 @@ Measured on an `AMD Ryzen Threadripper 9980X` (`ARM64` scaling measured on `Neov
 | **In-Place Delta Parity Update** | `10+6` (`1 MiB`) · `1000+64` (`4 KiB`) | **`1,854.7 GB/s`** (`8T`) · **`1,543.3 GB/s`** (`1T`) | **`5.7×`–`57.2×` faster** than full re-encoding (`0 B` workspace for `1`–`4` updates) |
 | **Unpadded Shreds & Wide DA** | `32+32` (`923–1,228 B`) · `16M+64` (`64 B`) | **`23.9–24.6 GB/s`** (`1T`) · **`158.1 GB/s`** (`63T` at `16M`) | Zero `64`-byte wire padding; scales cleanly to **`16,777,216`** shards |
 | **Silent Bit-Rot Scrub & Heal** | `10+4` (`1 MiB`) · `16.7M+64` (`4 KiB`) | **`1,360.1 GB/s`** scrub · **`73.0 GB/s`** `16`-error heal (`64T`) | `0 B` verify workspace on Direct `GF(2⁸)` / RAID-5; atomic Verify-Then-Commit |
-| **ARM64 Server Scaling** | `16+4` (`1 MiB`, `Neoverse-V2` `8T`) | **`90.5 GB/s`** encode · **`71.4 GB/s`** `4`-loss decode | Single binary across `9` `x86-64`/`ARM64` `SIMD` tiers (`≤ 12 KiB` worker stacks) |
+| **ARM64 & Edge / WASM** | `16+4` (`1 MiB`, `Neoverse-V2` `8T`) | **`90.5 GB/s`** encode · **`71.4 GB/s`** `4`-loss decode | `10` `x86-64`/`ARM64`/`WASM SIMD128` tiers (iOS, Android `16 KiB` pages, RPi; `≤ 12 KiB` stacks) |
 
 ![Cheetah vs 512-Bit Intel ISA-L RS(10+6) Shootout](docs/charts/cheetah_10plus6_vs_isal.png)
 
@@ -103,11 +103,11 @@ done:
 ```
 
 - **Reuse plans and workspaces:** Build one immutable `CheetahPlan` and share it lock-free across threads, giving each worker thread its own reusable `64`-byte-aligned scratch workspace so hot paths never allocate.
-- **Stick to `CHEETAH_ENGINE_AUTO`:** It picks the fastest regime automatically from `(K, R)` and produces bit-identical parity across all `9` CPU backends and thread counts.
+- **Stick to `CHEETAH_ENGINE_AUTO`:** It picks the fastest regime automatically from `(K, R)` and produces bit-identical parity across all `10` CPU and WebAssembly backends and thread counts.
 
 ## Documentation, Proofs & Whitepaper
 
-- **[docs/USAGE.md](docs/USAGE.md)** & **[examples/](examples/)** — C99/C11, C++20 (`include/cheetah.hpp`), **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, **[Python](bindings/python/README.md)** (`pip install cheetah-rs`), CMake/`pkg-config`, and CLI.
+- **[docs/USAGE.md](docs/USAGE.md)** & **[examples/](examples/)** — C99/C11, C++20 (`include/cheetah.hpp`), **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, **[Python](bindings/python/README.md)** (`pip install cheetah-rs`), **[WebAssembly SIMD128](bindings/wasm/cheetah.mjs)**, SwiftPM/iOS ([`Package.swift`](Package.swift)), Android NDK, CMake/`pkg-config`, and CLI.
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** & **[docs/benchmark_tables.md](docs/benchmark_tables.md)** — `13`-chart suite, `RS(10+6)` ISA-L shootout, parity updates, unpadded shard lengths, Leopard comparisons, `16.7M` scaling, and `ARM64`.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)**, **[code_details.md](code_details.md)** & **[proofs/](proofs/tower_lch_shard_ec/README.md)** — 5-minute overview, [`docs/math/`](docs/math/01-reed-solomon-and-towers.md) derivations, `SIMD` internals, and `35` machine-checked Lean 4 theorems.
 - **[Technical Whitepaper](docs/papers/01_block_tower_storage_fec.pdf)** ([Zenodo DOI 10.5281/zenodo.25497474](https://doi.org/10.5281/zenodo.25497474), [LaTeX](docs/papers/01_block_tower_storage_fec.tex)) — Block fountain, tower-FFT, and distributed storage erasure-coding paper.
