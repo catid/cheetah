@@ -816,8 +816,12 @@ def load_and_validate_results_dir(
                 update_rows_seen += 1
                 u_raw = r.get("U", r.get("update_count", "0"))
                 u_cnt = _parse_nonneg_int(u_raw, f"{ctx}.U", errors)
-                if "workspace_bytes" in r or "update_ws_bytes" in r:
-                    ws_col = "update_ws_bytes" if "update_ws_bytes" in r else "workspace_bytes"
+                ws_cols_present = [c for c in ("workspace_bytes", "update_ws_bytes") if c in r and r[c] != ""]
+                if not ws_cols_present and rv <= 64 and 1 <= u_cnt <= 4 and pf.name != "cheetah_10plus6_shootout_9980x.csv":
+                    errors.append(
+                        f"{ctx}: CHEETAH_1.1 zero-workspace contract missing workspace column for R={rv}<=64, U={u_cnt}<=4"
+                    )
+                for ws_col in ws_cols_present:
                     ws_b = _parse_nonneg_int(r[ws_col], f"{ctx}.{ws_col}", errors)
                     if rv <= 64 and 1 <= u_cnt <= 4 and ws_b != 0:
                         errors.append(
@@ -852,10 +856,16 @@ def load_and_validate_results_dir(
                     "p90_us",
                     "median_us",
                     "speedup_vs_encode",
+                    "workspace_bytes",
+                    "update_ws_bytes",
                 )
             )
             if tp > 0.0:
                 record_cell(pf.name, key, tp_col or "throughput_gbs", sb, tp, True)
+            for ws_col in ("workspace_bytes", "update_ws_bytes"):
+                if ws_col in r and r[ws_col] != "":
+                    ws_val = _parse_nonneg_int(r[ws_col], f"{ctx}.{ws_col}", errors)
+                    record_cell(pf.name, key, ws_col, sb, float(ws_val), False)
 
     if require_v11_rows:
         missing_agave = sorted(set(AGAVE_REQUIRED_SHARD_BYTES) - agave_sizes_seen)
@@ -951,6 +961,24 @@ def compare_baseline_vs_candidate(
                     f"candidate={ccell.value:.4f} vs baseline={bcell.value:.4f} ({delta_pct:+.2f}%, "
                     f"allowed >= -{tol_pct:.2f}%) on key={bcell.key}"
                 )
+        elif bcell.metric_name in ("workspace_bytes", "update_ws_bytes"):
+            base_i = int(round(bcell.value))
+            cand_i = int(round(ccell.value))
+            if base_i == 0:
+                if cand_i != 0:
+                    errors.append(
+                        f"Zero-workspace regression in {bcell.csv_name} ({bcell.metric_name}, S={bcell.shard_bytes} B): "
+                        f"candidate={cand_i} B vs baseline=0 B on key={bcell.key}"
+                    )
+            else:
+                if cand_i * 100 > base_i * 115 and cand_i > base_i + 4096:
+                    ws_ceil = max((base_i * 115) // 100, base_i + 4096)
+                    delta_pct = ((cand_i / base_i) - 1.0) * 100.0
+                    errors.append(
+                        f"Workspace explosion in {bcell.csv_name} ({bcell.metric_name}, S={bcell.shard_bytes} B): "
+                        f"candidate={cand_i} B vs baseline={base_i} B ({delta_pct:+.2f}%, "
+                        f"allowed <= {ws_ceil} B) on key={bcell.key}"
+                    )
         else:
             ceil_val = bcell.value * (1.0 + tol_pct / 100.0)
             if ccell.value - 1e-12 > ceil_val:
@@ -1418,9 +1446,62 @@ def run_self_test() -> int:
                 f"Self-test #18 failed to reject missing shootout p50_us column: ok={ok_sm}, errs={errs_sm}"
             )
 
+        # 19. Workspace-bytes key decoupling + explicit non-explosion & zero-ws guards (QA)
+        ws_base = td / "ws_base"
+        ws_ok = td / "ws_ok"
+        ws_boom = td / "ws_boom"
+        ws_zreg = td / "ws_zreg"
+        for d in (ws_base, ws_ok, ws_boom, ws_zreg):
+            _populate_minimal_valid_results(d)
+        ws_hdr = (
+            "suite,shape,K,R,shard_bytes,engine,isa,threads,op,U,median_ms,p10_ms,p90_ms,"
+            "throughput_gbs,speedup_vs_encode,workspace_bytes,verified,hot_alloc\n"
+        )
+        (ws_base / "cheetah_v11_odd_s_update.csv").write_text(
+            ws_hdr
+            + "agave_odd_s,32+32_923B,32,32,923,GF256_LCH,AVX512_GFNI,1,encode,0,0.001,0.001,0.001,22.9,1.0,65024,1,0\n"
+            + "odd_s_direct,16+4_923B,16,4,923,DIRECT,AVX512_GFNI,1,encode,0,0.001,0.001,0.001,79.8,1.0,5120,1,0\n"
+            + "odd_s_direct,16+4_923B,16,4,923,DIRECT,AVX512_GFNI,1,verify_clean,0,0.001,0.001,0.001,65.5,0.8,0,1,0\n",
+            encoding="utf-8",
+        )
+        (ws_ok / "cheetah_v11_odd_s_update.csv").write_text(
+            ws_hdr
+            + "agave_odd_s,32+32_923B,32,32,923,GF256_LCH,AVX512_GFNI,1,encode,0,0.001,0.001,0.001,23.5,1.0,65216,1,0\n"
+            + "odd_s_direct,16+4_923B,16,4,923,DIRECT,AVX512_GFNI,1,encode,0,0.001,0.001,0.001,85.0,1.0,4864,1,0\n"
+            + "odd_s_direct,16+4_923B,16,4,923,DIRECT,AVX512_GFNI,1,verify_clean,0,0.001,0.001,0.001,66.0,0.8,0,1,0\n",
+            encoding="utf-8",
+        )
+        (ws_boom / "cheetah_v11_odd_s_update.csv").write_text(
+            ws_hdr
+            + "agave_odd_s,32+32_923B,32,32,923,GF256_LCH,AVX512_GFNI,1,encode,0,0.001,0.001,0.001,23.5,1.0,90000,1,0\n"
+            + "odd_s_direct,16+4_923B,16,4,923,DIRECT,AVX512_GFNI,1,encode,0,0.001,0.001,0.001,85.0,1.0,4864,1,0\n"
+            + "odd_s_direct,16+4_923B,16,4,923,DIRECT,AVX512_GFNI,1,verify_clean,0,0.001,0.001,0.001,66.0,0.8,0,1,0\n",
+            encoding="utf-8",
+        )
+        (ws_zreg / "cheetah_v11_odd_s_update.csv").write_text(
+            ws_hdr
+            + "agave_odd_s,32+32_923B,32,32,923,GF256_LCH,AVX512_GFNI,1,encode,0,0.001,0.001,0.001,23.5,1.0,65216,1,0\n"
+            + "odd_s_direct,16+4_923B,16,4,923,DIRECT,AVX512_GFNI,1,encode,0,0.001,0.001,0.001,85.0,1.0,4864,1,0\n"
+            + "odd_s_direct,16+4_923B,16,4,923,DIRECT,AVX512_GFNI,1,verify_clean,0,0.001,0.001,0.001,66.0,0.8,64,1,0\n",
+            encoding="utf-8",
+        )
+        _, wb_cells, _, _ = load_and_validate_results_dir(ws_base, require_v11_rows=False)
+        _, wok_cells, _, _ = load_and_validate_results_dir(ws_ok, require_v11_rows=False)
+        _, wbm_cells, _, _ = load_and_validate_results_dir(ws_boom, require_v11_rows=False)
+        _, wzr_cells, _, _ = load_and_validate_results_dir(ws_zreg, require_v11_rows=False)
+        errs_wok = compare_baseline_vs_candidate(wb_cells, wok_cells)
+        if errs_wok:
+            raise AssertionError(f"Self-test #19a failed valid bounded/shrinking workspace delta: {errs_wok}")
+        errs_wbm = compare_baseline_vs_candidate(wb_cells, wbm_cells)
+        if not any("Workspace explosion" in e for e in errs_wbm):
+            raise AssertionError(f"Self-test #19b failed to reject workspace explosion: {errs_wbm}")
+        errs_wzr = compare_baseline_vs_candidate(wb_cells, wzr_cells)
+        if not any("Zero-workspace regression" in e for e in errs_wzr):
+            raise AssertionError(f"Self-test #19c failed to reject 0->64 B workspace regression: {errs_wzr}")
+
     print(
-        "[PASS] verify_perf_gates.py --self-test: all 18 positive & negative Spec-Anchor, "
-        "3-table dead-slot, incumbent, regression, NaN/ratchet, cliff, Agave odd-S, update_parity, and shootout self-tests passed!"
+        "[PASS] verify_perf_gates.py --self-test: all 19 positive & negative Spec-Anchor, "
+        "3-table dead-slot, incumbent, regression, NaN/ratchet, cliff, Agave odd-S, update_parity, shootout, and workspace-cap self-tests passed!"
     )
     return 0
 
@@ -1432,7 +1513,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument(
         "--self-test",
         action="store_true",
-        help="Run 18 deterministic in-memory positive and negative self-tests",
+        help="Run 19 deterministic in-memory positive and negative self-tests",
     )
     ap.add_argument(
         "--check-source",
