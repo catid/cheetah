@@ -281,30 +281,35 @@ CHEETAH_NOINLINE_NOVEC void gf256_matmul_dispatch_range_tail(uint8_t* const* dst
         }
         return;
     }
-    alignas(64) uint8_t src_pkts[2][64]{};
-    alignas(64) uint8_t dst_pkt[64];
-    alignas(64) uint8_t tmp_pkt[64];
-    uint8_t sub_mat[2];
-    const uint8_t* sp[2] = {src_pkts[0], src_pkts[1]};
-    uint8_t* dp[1] = {dst_pkt};
-    uint8_t* tp[1] = {tmp_pkt};
-    for (uint32_t r0 = 0u; r0 < num_dst; ++r0) {
-        for (uint32_t jb = 0u; jb < num_src; jb += 2u) {
-            const uint32_t jcnt = std::min<uint32_t>(2u, num_src - jb);
+    alignas(64) uint8_t src_pkts[8][64]{};
+    alignas(64) uint8_t dst_pkts[8][64];
+    uint8_t col_mat[8 * 8];
+    const uint8_t* sp[8];
+    uint8_t* dp[8];
+    for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
+    for (uint32_t r = 0u; r < 8u; ++r) dp[r] = dst_pkts[r];
+    for (uint32_t r0 = 0u; r0 < num_dst; r0 += 8u) {
+        const uint32_t rcnt = std::min<uint32_t>(8u, num_dst - r0);
+        for (uint32_t jb = 0u; jb < num_src; jb += 8u) {
+            const uint32_t jcnt = std::min<uint32_t>(8u, num_src - jb);
             for (uint32_t u = 0u; u < jcnt; ++u) {
                 std::memcpy(src_pkts[u], srcs[jb + u] + tail_off, tail);
             }
-            std::memcpy(sub_mat, row_major_mat + static_cast<size_t>(r0) * num_src + jb, jcnt);
-            r0_kns::gf256_matmul_dispatch_range(
-                (jb == 0u) ? dp : tp, 1u, sp, jcnt, sub_mat, 0u, 64u, 64u,
-                /*row0_is_ones=*/(r0 == 0u && row0_is_ones),
-                /*col0_is_ones=*/(jb == 0u && col0_is_ones),
-                /*nt_store=*/false);
-            if (jb > 0u) {
-                for (size_t b = 0u; b < tail; ++b) dst_pkt[b] ^= tmp_pkt[b];
+            for (uint32_t u = 0u; u < jcnt; ++u) {
+                for (uint32_t r = 0u; r < rcnt; ++r) {
+                    col_mat[u * rcnt + r] =
+                        row_major_mat[static_cast<size_t>(r0 + r) * num_src + jb + u];
+                }
             }
+            r0_kns::gf256_matmul_pkt64_acc(
+                dp, rcnt, sp, jcnt, col_mat,
+                /*first_batch=*/(jb == 0u),
+                /*row0_is_ones=*/(r0 == 0u && row0_is_ones),
+                /*col0_is_ones=*/(jb == 0u && col0_is_ones));
         }
-        std::memcpy(dsts[r0] + tail_off, dst_pkt, tail);
+        for (uint32_t r = 0u; r < rcnt; ++r) {
+            std::memcpy(dsts[r0 + r] + tail_off, dst_pkts[r], tail);
+        }
     }
 }
 
@@ -2732,22 +2737,18 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
         return CodecStatus::Ok;
     }
 
-    // Single parallel dispatch over full shard_bytes (OPT-1): 100% stack-resident (0B WS!),
-    // single-pass pretransposed across ALL K <= 255 (0 tmp, 0 sub_mat memcpy, 0 scalar byte-XOR!).
+    // Single parallel dispatch over full shard_bytes (OPT-1): 100% stack-resident (0B WS!);
+    // the 64B-aligned bulk path runs single-pass pretransposed across ALL K <= 255 with zero
+    // temporary packet buffers, while any trailing < 64B tail uses `verify_tail_lt64`.
     auto verify_tail_lt64 = [&](uint32_t r0, uint32_t rcnt, size_t tail_off,
                                 size_t tail) CHEETAH_NOINLINE_NOVEC {
         alignas(64) uint8_t src_pkts[8][64]{};
         alignas(64) uint8_t dst_pkts[4][64];
-        alignas(64) uint8_t tmp_pkts[4][64];
-        uint8_t sub_mat[4 * 8];
+        uint8_t col_mat[4 * 8];
         const uint8_t* sp[8];
         uint8_t* dp[4];
-        uint8_t* tp[4];
         for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            dp[r] = dst_pkts[r];
-            tp[r] = tmp_pkts[r];
-        }
+        for (uint32_t r = 0u; r < 4u; ++r) dp[r] = dst_pkts[r];
         for (uint32_t dr = 0u; dr < rcnt; dr += 4u) {
             if (mismatch.load(std::memory_order_relaxed) != 0u) return;
             const uint32_t rows = std::min<uint32_t>(4u, rcnt - dr);
@@ -2759,21 +2760,17 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
                                 static_cast<const uint8_t*>(original_data[jb + u]) + tail_off,
                                 tail);
                 }
-                for (uint32_t r = 0u; r < rows; ++r) {
-                    std::memcpy(sub_mat + static_cast<size_t>(r) * jcnt,
-                                parity_mat_.data() + static_cast<size_t>(r_abs + r) * cfg_.K + jb,
-                                jcnt);
-                }
-                r0_kns::gf256_matmul_dispatch_range(
-                    (jb == 0u) ? dp : tp, rows, sp, jcnt, sub_mat, 0u, 64u, 64u,
-                    /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
-                    /*col0_is_ones=*/(jb == 0u && col0_ones_),
-                    /*nt_store=*/false);
-                if (jb > 0u) {
+                for (uint32_t u = 0u; u < jcnt; ++u) {
                     for (uint32_t r = 0u; r < rows; ++r) {
-                        for (size_t b = 0u; b < tail; ++b) dst_pkts[r][b] ^= tmp_pkts[r][b];
+                        col_mat[u * rows + r] =
+                            parity_mat_[static_cast<size_t>(r_abs + r) * cfg_.K + jb + u];
                     }
                 }
+                r0_kns::gf256_matmul_pkt64_acc(
+                    dp, rows, sp, jcnt, col_mat,
+                    /*first_batch=*/(jb == 0u),
+                    /*row0_is_ones=*/(r_abs == 0u && row0_ones_),
+                    /*col0_is_ones=*/(jb == 0u && col0_ones_));
             }
             for (uint32_t r = 0u; r < rows; ++r) {
                 const auto* rec_u =
@@ -5016,9 +5013,8 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
                         bool first = true;
                         for (uint32_t jb = 0u; jb < ea; ) {
                             const uint32_t jcnt = std::min<uint32_t>(kSourceBatch, ea - jb);
-                            const bool is_last = (tail_cnt == 0u) && (jb + jcnt == ea);
                             raid5_xor_stripe(shards[ea], shards + jb, jcnt, off + sub, slen, first,
-                                             use_nt_d && is_last);
+                                             /*nt_store=*/false);
                             first = false;
                             jb += jcnt;
                         }

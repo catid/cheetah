@@ -386,6 +386,11 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_verify(const CheetahPlan* plan,
                                                  size_t workspace_bytes);
 
 /* Read-only bounded-distance errors-and-erasures locator (`2*e + s <= R`):
+   Let `s` be the number of caller-declared erased shards (`erased != NULL && erased[i] != 0`;
+   `s = 0` when `erased == NULL`) and `e` be the number of unknown corrupted non-erased shards
+   (`erased == NULL || erased[i] == 0` whose bytes differ from the encoded codeword).
+   Whenever `2*e + s <= R` (with valid arguments and workspace), `cheetah_plan_locate` is
+   guaranteed to return `CHEETAH_SUCCESS` and uniquely locate all `e` corrupted shard indices.
    - shards:     required array of N = K + R read-only pointers; surviving slots must be
                  non-NULL (erased slots `erased[i] != 0` are ignored and may be NULL).
    - erased:     optional array of N bytes (`0` = present, non-zero = known erasure; pass
@@ -405,6 +410,11 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
                                                  size_t workspace_bytes);
 
 /* In-place errors-and-erasures self-healing across N = K + R shards:
+   Let `s` be the number of caller-declared erased shards (`erased != NULL && erased[i] != 0`;
+   `s = 0` when `erased == NULL`) and `e` be the number of unknown corrupted non-erased shards.
+   Whenever `2*e + s <= R` (with valid arguments and workspace), `cheetah_plan_correct` is
+   guaranteed to return `CHEETAH_SUCCESS` and reconstruct the exact codeword bytes on every
+   healed shard (`[0, K)` under `CHEETAH_CORRECT_DATA_ONLY`; `[0, N)` under `CHEETAH_CORRECT_ALL`).
    - shards:        required array of N pointers. Under CHEETAH_CORRECT_DATA_ONLY, surviving
                     shards are read, corrupted/erased data shards in [0, K) are healed in place
                     (must be writable), and erased parity slots in [K, N) may be NULL. Under
@@ -417,7 +427,8 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
                         column rank and full-stripe syndrome verification before committing any write
                         (returns CHEETAH_UNCORRECTABLE with 0 shard mutations whenever ambiguous).
                         Without this flag, decoding enforces bounded-distance `2*e + s <= R`
-                        (returning CHEETAH_UNCORRECTABLE whenever no codeword lies within distance
+                        (guaranteed exact recovery whenever `2*e + s <= R`, and returning
+                        CHEETAH_UNCORRECTABLE whenever no codeword lies within distance
                         `floor((R - s)/2)` of the surviving stripe; as with any MDS RS code,
                         beyond-radius corruptions that fall within decoding radius of another valid
                         codeword can miscorrect to that codeword).

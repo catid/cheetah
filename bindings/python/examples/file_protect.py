@@ -271,22 +271,31 @@ def _path_traverses_through_dir(raw_path: Path, forbidden_dirs: List[Path]) -> b
 def cmd_heal(shard_dir: Path, output_file: Path) -> None:
     if shard_dir.is_symlink() or not shard_dir.is_dir():
         raise ValueError(f"invalid shard directory: {shard_dir}")
+    if ".." in output_file.parts:
+        raise ValueError(f"refusing parent-traversal '..' in output_file: {output_file}")
     resolved_dir = shard_dir.resolve()
     abs_dir = Path(os.path.abspath(shard_dir))
-    canonical_out = output_file.resolve(strict=False)
     abs_out = Path(os.path.abspath(output_file))
+    for anc in (abs_out, *abs_out.parents):
+        if anc.is_symlink():
+            raise ValueError(f"refusing symlink component in output_file: {output_file}")
+    canonical_parent = abs_out.parent.resolve(strict=False)
+    publish_out = canonical_parent / abs_out.name
     if (
         output_file.is_symlink()
         or output_file.exists()
-        or canonical_out.is_symlink()
-        or canonical_out.exists()
+        or abs_out.is_symlink()
+        or abs_out.exists()
+        or publish_out.is_symlink()
+        or publish_out.exists()
     ):
         raise ValueError(
             f"refusing to overwrite existing or symlink output_file: {output_file}"
         )
     if (
-        canonical_out == resolved_dir
-        or resolved_dir in canonical_out.parents
+        publish_out == resolved_dir
+        or resolved_dir in publish_out.parents
+        or publish_out in resolved_dir.parents
         or abs_out == abs_dir
         or abs_dir in abs_out.parents
         or _path_traverses_through_dir(output_file, [abs_dir, resolved_dir])
@@ -305,15 +314,24 @@ def cmd_heal(shard_dir: Path, output_file: Path) -> None:
         repaired_data.append(s_i)
     restored = cheetah.join_bytes(repaired_data, orig_len)
 
-    canonical_out.parent.mkdir(parents=True, exist_ok=True)
-    resolved_out = canonical_out.parent.resolve() / canonical_out.name
-    if resolved_out == resolved_dir or resolved_dir in resolved_out.parents:
+    canonical_parent.mkdir(parents=True, exist_ok=True)
+    resolved_parent = canonical_parent.resolve(strict=True)
+    publish_out = resolved_parent / abs_out.name
+    if (
+        publish_out == resolved_dir
+        or resolved_dir in publish_out.parents
+        or publish_out in resolved_dir.parents
+    ):
         raise ValueError(
             f"output_file ({output_file}) must not collide with shard directory ({shard_dir})"
         )
+    if publish_out.is_symlink() or publish_out.exists():
+        raise ValueError(
+            f"refusing to overwrite existing or symlink output_file: {output_file}"
+        )
 
-    # Write canonical output file exclusively first so an output path collision never mutates shard_dir.
-    _atomic_write_bytes(canonical_out, restored, allow_replace=False)
+    # Write output file exclusively (without resolving final component) so dangling symlinks cannot be followed.
+    _atomic_write_bytes(publish_out, restored, allow_replace=False)
 
     for i in range(k):
         if erased[i] or i in rep.error_indices:

@@ -1227,26 +1227,26 @@ struct PuBatchEntryArgs {
     uint8_t granularity;
 };
 
-// Extract the next strictly-ascending unique wave into `arr[0..out_wave)` and stably compact
-// remaining duplicates into `arr[out_wave..n)` in O(n) without re-sorting (`<= 63` stack items).
-CHEETAH_NOINLINE uint32_t compact_sorted_wave_64(CheetahParityUpdate* arr, uint32_t n) noexcept {
-    if (n <= 1u) return n;
-    CheetahParityUpdate dup_tmp[64];
-    uint32_t w_cnt = 1u;
-    uint32_t dup_cnt = 0u;
-    uint32_t last_idx = arr[0].original_index;
+// Stably sort `<= 64` 8-bit descriptor indices by `(updates[ord].original_index, ord)` so
+// duplicate-index updates execute in exact caller order with 0 extra descriptor copies.
+inline void sort_parity_update_indices_64(const CheetahParityUpdate* updates,
+                                          uint8_t* ord,
+                                          uint32_t n) noexcept {
     for (uint32_t i = 1u; i < n; ++i) {
-        if (arr[i].original_index != last_idx) {
-            last_idx = arr[i].original_index;
-            arr[w_cnt++] = arr[i];
-        } else {
-            dup_tmp[dup_cnt++] = arr[i];
+        const uint8_t cur = ord[i];
+        const uint32_t cur_orig = updates[cur].original_index;
+        uint32_t j = i;
+        while (j > 0u) {
+            const uint8_t prev = ord[j - 1u];
+            const uint32_t prev_orig = updates[prev].original_index;
+            if (prev_orig < cur_orig || (prev_orig == cur_orig && prev < cur)) {
+                break;
+            }
+            ord[j] = prev;
+            --j;
         }
+        ord[j] = cur;
     }
-    for (uint32_t i = 0u; i < dup_cnt; ++i) {
-        arr[w_cnt + i] = dup_tmp[i];
-    }
-    return w_cnt;
 }
 
 inline void heapsort_parity_updates(CheetahParityUpdate* arr, uint32_t n) noexcept {
@@ -1383,23 +1383,52 @@ CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e
     }
 
     if (e->num_updates <= 64u) {
-        CheetahParityUpdate stack_sorted[64];
+        uint8_t ord[64];
         uint32_t rem = 0u;
         for (uint32_t u = 0u; u < e->num_updates; ++u) {
             const CheetahParityUpdate& d = e->updates[u];
             if ((d.old_data != nullptr) && d.old_data == d.new_data) {
                 continue;
             }
-            stack_sorted[rem++] = d;
+            ord[rem++] = static_cast<uint8_t>(u);
         }
-        heapsort_parity_updates(stack_sorted, rem);
-        uint32_t head = 0u;
-        while (rem > 0u) {
-            const uint32_t w_cnt = compact_sorted_wave_64(stack_sorted + head, rem);
+        if (rem == 0u) {
+            return CHEETAH_SUCCESS;
+        }
+        sort_parity_update_indices_64(e->updates, ord, rem);
+        uint8_t run_pos[64];
+        uint8_t run_end[64];
+        uint8_t active_runs[64];
+        uint32_t n_runs = 0u;
+        for (uint32_t i = 0u; i < rem;) {
+            const uint32_t orig_idx = e->updates[ord[i]].original_index;
+            uint32_t j = i + 1u;
+            while (j < rem && e->updates[ord[j]].original_index == orig_idx) {
+                ++j;
+            }
+            run_pos[n_runs] = static_cast<uint8_t>(i);
+            run_end[n_runs] = static_cast<uint8_t>(j);
+            active_runs[n_runs] = static_cast<uint8_t>(n_runs);
+            ++n_runs;
+            i = j;
+        }
+        CheetahParityUpdate wave_buf[64];
+        uint32_t n_active = n_runs;
+        while (n_active > 0u) {
+            uint32_t w_cnt = 0u;
+            uint32_t next_active = 0u;
+            for (uint32_t r = 0u; r < n_active; ++r) {
+                const uint8_t rid = active_runs[r];
+                const uint8_t p = run_pos[rid];
+                wave_buf[w_cnt++] = e->updates[ord[p]];
+                if (static_cast<uint8_t>(p + 1u) < run_end[rid]) {
+                    run_pos[rid] = static_cast<uint8_t>(p + 1u);
+                    active_runs[next_active++] = rid;
+                }
+            }
             exec_sorted_unique_wave(
-                e, desc, kt, L, num_bulk_tiles, ws_view, stack_sorted + head, w_cnt, w_cnt);
-            head += w_cnt;
-            rem -= w_cnt;
+                e, desc, kt, L, num_bulk_tiles, ws_view, wave_buf, w_cnt, w_cnt);
+            n_active = next_active;
         }
         return CHEETAH_SUCCESS;
     }

@@ -281,79 +281,85 @@ CHEETAH_NOINLINE void portable_invoke_1t_range(Fn& fn, size_t off, size_t len) {
 }
 
 template <typename Fn>
-void run_stripe_parallel(size_t shard_bytes, PinnedThreadPool* pool, Fn&& fn) {
-    if (shard_bytes == 0u) return;
+[[nodiscard]] bool run_stripe_parallel(size_t shard_bytes, PinnedThreadPool* pool, Fn&& fn) {
+    if (shard_bytes == 0u) return true;
     const size_t num_stripes = shard_bytes / 64u;
-    if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u) {
+    if (!pool || !pool->init_valid() || pool->num_threads() <= 1u || num_stripes <= 1u) {
         portable_invoke_1t_range(fn, size_t{0}, shard_bytes);
-        return;
+        return true;
     }
     if (!pool->dispatch_shard_chunk_parallel(
             num_stripes, [&](const ThreadContext&, size_t sb, size_t se) noexcept {
                 if (sb < se) fn(sb * 64u, (se - sb) * 64u);
             })) {
-        portable_invoke_1t_range(fn, size_t{0}, num_stripes * 64u);
+        return false;
     }
     if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
         portable_invoke_1t_range(fn, num_stripes * 64u, tail);
     }
+    return true;
 }
 
 template <typename Fn>
-void run_direct_matmul_parallel(uint32_t K,
-                                uint32_t num_dst,
-                                size_t shard_bytes,
-                                PinnedThreadPool* pool,
-                                Fn&& fn) {
-    if (shard_bytes == 0u) return;
+[[nodiscard]] bool run_direct_matmul_parallel(uint32_t K,
+                                              uint32_t num_dst,
+                                              size_t shard_bytes,
+                                              PinnedThreadPool* pool,
+                                              Fn&& fn) {
+    if (shard_bytes == 0u) return true;
     const size_t num_stripes = shard_bytes / 64u;
     const uint32_t active_t = compute_direct_active_threads(K, shard_bytes, pool, num_dst);
-    if (!pool || active_t <= 1u || num_stripes <= 1u) {
+    if (!pool || !pool->init_valid() || active_t <= 1u || num_stripes <= 1u) {
         portable_invoke_1t_range(fn, size_t{0}, shard_bytes);
-        return;
+        return true;
     }
     if (!pool->dispatch_subset_chunks(
             num_stripes, active_t, [&](uint32_t, size_t sb, size_t se) noexcept {
                 if (sb < se) fn(sb * 64u, (se - sb) * 64u);
             })) {
-        portable_invoke_1t_range(fn, size_t{0}, num_stripes * 64u);
+        return false;
     }
     if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
         portable_invoke_1t_range(fn, num_stripes * 64u, tail);
     }
+    return true;
 }
 
 template <typename Fn>
-void run_direct_stripe_parallel(uint32_t K, size_t shard_bytes, PinnedThreadPool* pool, Fn&& fn) {
-    run_direct_matmul_parallel(K, 1u, shard_bytes, pool, std::forward<Fn>(fn));
+[[nodiscard]] bool run_direct_stripe_parallel(uint32_t K,
+                                              size_t shard_bytes,
+                                              PinnedThreadPool* pool,
+                                              Fn&& fn) {
+    return run_direct_matmul_parallel(K, 1u, shard_bytes, pool, std::forward<Fn>(fn));
 }
 
 template <typename Fn>
-void run_direct_stripe_parallel_tid(uint32_t K,
-                                    uint32_t num_dst,
-                                    size_t shard_bytes,
-                                    size_t max_slots,
-                                    PinnedThreadPool* pool,
-                                    Fn&& fn) {
-    if (shard_bytes == 0u) return;
+[[nodiscard]] bool run_direct_stripe_parallel_tid(uint32_t K,
+                                                  uint32_t num_dst,
+                                                  size_t shard_bytes,
+                                                  size_t max_slots,
+                                                  PinnedThreadPool* pool,
+                                                  Fn&& fn) {
+    if (shard_bytes == 0u) return true;
     const size_t num_stripes = shard_bytes / 64u;
     const uint32_t active_t = compute_direct_active_threads(K, shard_bytes, pool, num_dst);
     const uint32_t nt = static_cast<uint32_t>(
         std::min<size_t>(static_cast<size_t>(active_t),
                          std::min<size_t>(max_slots, num_stripes)));
-    if (!pool || nt <= 1u || num_stripes <= 1u) {
+    if (!pool || !pool->init_valid() || nt <= 1u || num_stripes <= 1u) {
         fn(size_t{0}, size_t{0}, shard_bytes);
-        return;
+        return true;
     }
     if (!pool->dispatch_subset_chunks(
             num_stripes, nt, [&](uint32_t rank, size_t sb, size_t se) noexcept {
                 if (sb < se) fn(static_cast<size_t>(rank), sb * 64u, (se - sb) * 64u);
             })) {
-        fn(size_t{0}, size_t{0}, num_stripes * 64u);
+        return false;
     }
     if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
         fn(size_t{0}, num_stripes * 64u, tail);
     }
+    return true;
 }
 
 bool gf256_invert_matrix(uint8_t* mat, uint8_t* inv, uint32_t dim) noexcept {
@@ -597,7 +603,7 @@ public:
             target_cb = size_t{4608u};
         }
         const size_t cb = std::max<size_t>(static_cast<size_t>(cfg_.chunk_bytes), target_cb);
-        run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
+        if (!run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 const size_t cur = off + sub;
@@ -607,7 +613,9 @@ public:
                                      parity_mat_.data(), /*row0_is_ones=*/true,
                                      /*col0_is_ones=*/true, cur, slen);
             }
-        });
+        })) {
+            return CodecStatus::InternalError;
+        }
         return CodecStatus::Ok;
     }
 
@@ -767,9 +775,13 @@ public:
                     }
                 };
                 if (fuse_ep) {
-                    run_direct_matmul_parallel(cfg_.K, 1u + ep, shard_bytes, pool, e1_xor_fn);
+                    if (!run_direct_matmul_parallel(cfg_.K, 1u + ep, shard_bytes, pool, e1_xor_fn)) {
+                        return CodecStatus::InternalError;
+                    }
                 } else {
-                    run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, e1_xor_fn);
+                    if (!run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, e1_xor_fn)) {
+                        return CodecStatus::InternalError;
+                    }
                 }
             } else {
                 const uint8_t inv_b = gf256_inv(parity_mat_[static_cast<size_t>(p) * cfg_.K + ea]);
@@ -797,9 +809,13 @@ public:
                     }
                 };
                 if (fuse_ep) {
-                    run_direct_matmul_parallel(cfg_.K, 1u + ep, shard_bytes, pool, e1_mul_fn);
+                    if (!run_direct_matmul_parallel(cfg_.K, 1u + ep, shard_bytes, pool, e1_mul_fn)) {
+                        return CodecStatus::InternalError;
+                    }
                 } else {
-                    run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, e1_mul_fn);
+                    if (!run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, e1_mul_fn)) {
+                        return CodecStatus::InternalError;
+                    }
                 }
             }
         } else if (ed > 1u) {
@@ -841,7 +857,7 @@ public:
                     }
                 }
                 const size_t syn_tile = (ed <= 6u) ? size_t{1024u} : size_t{768u};
-                run_direct_matmul_parallel(cfg_.K, par_rows, shard_bytes, pool, [&](size_t off, size_t len) {
+                if (!run_direct_matmul_parallel(cfg_.K, par_rows, shard_bytes, pool, [&](size_t off, size_t len) {
                     alignas(64) uint8_t stack_syn_raw[6144];
                     uint8_t* syn_ptrs[8];
                     const uint8_t* syn_cptrs[8];
@@ -893,7 +909,9 @@ public:
                                                  pos, slen);
                         }
                     }
-                });
+                })) {
+                    return CodecStatus::InternalError;
+                }
             } else {
                 // Single-pass merged repair matrix M = B^{-1} * [C_surv | I_{ed}] (+0 B workspace:
                 // sd_srcs holds sd + ed == K pointers; syn_mat holds ed * K <= max_ed * K bytes).
@@ -934,7 +952,7 @@ public:
                      (static_cast<size_t>(nsrc + par_rows) * cb > size_t{40960u}))
                         ? std::min<size_t>(cb, size_t{2048u})
                         : cb;
-                run_direct_matmul_parallel(cfg_.K, par_rows, shard_bytes, pool, [&](size_t off, size_t len) {
+                if (!run_direct_matmul_parallel(cfg_.K, par_rows, shard_bytes, pool, [&](size_t off, size_t len) {
                     for (size_t sub = 0; sub < len; sub += step_cb) {
                         const size_t slen = std::min(step_cb, len - sub);
                         const size_t pos = off + sub;
@@ -959,7 +977,9 @@ public:
                                                  pos, slen);
                         }
                     }
-                });
+                })) {
+                    return CodecStatus::InternalError;
+                }
             }
         }
 
@@ -974,16 +994,18 @@ public:
                                 cfg_.K);
                 }
                 const bool ep_row0_ones = (erased_par[0] == 0u);
-                run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
+                if (!run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
                     for (size_t sub = 0; sub < len; sub += cb) {
                         const size_t slen = std::min(cb, len - sub);
                         kt_->gf8_matmul_4out(dst_ptrs, ep, shards, cfg_.K, syn_mat,
                                              ep_row0_ones, /*col0_is_ones=*/true,
                                              off + sub, slen);
                     }
-                });
+                })) {
+                    return CodecStatus::InternalError;
+                }
             } else {
-                run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
+                if (!run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
                     uint8_t row_mat[4u * 256u];
                     uint8_t* row_dst[8];
                     const uint32_t batch_rows = (cfg_.K <= 128u) ? 8u : 4u;
@@ -1015,7 +1037,9 @@ public:
                             }
                         }
                     }
-                });
+                })) {
+                    return CodecStatus::InternalError;
+                }
             }
         }
         return CodecStatus::Ok;
@@ -1078,7 +1102,7 @@ public:
 
         if (cfg_.M == 1u) {
             const auto* rec0 = static_cast<const uint8_t*>(recovery_data[0]);
-            run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
                 if (cfg_.K == 1u) {
                     const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
                     for (size_t sub = 0u; sub < len; ) {
@@ -1108,14 +1132,16 @@ public:
                     }
                     sub += slen;
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
             return CodecStatus::Ok;
         }
 
         if (cfg_.K <= 32u) {
             const size_t vcb = std::min<size_t>(cb, size_t{512u});
-            run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
                 alignas(64) uint8_t acc[8][512];
                 uint8_t* dst_acc[8] = {
                     acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]
@@ -1146,10 +1172,12 @@ public:
                     }
                     sub += slen;
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
         } else {
             const size_t vcb = std::min<size_t>(cb, size_t{512u});
-            run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
                 alignas(64) uint8_t acc[4][512];
                 alignas(64) uint8_t part[4][512];
                 uint8_t* dst_acc[4] = {acc[0], acc[1], acc[2], acc[3]};
@@ -1195,7 +1223,9 @@ public:
                     }
                     sub += slen;
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
         }
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
         return CodecStatus::Ok;
@@ -1244,7 +1274,7 @@ public:
                 if (data_shards[j] != nullptr) live_idx[bcnt++] = j;
             }
             const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{4096u});
-            run_direct_matmul_parallel(live_cnt, cfg_.M, slice_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_direct_matmul_parallel(live_cnt, cfg_.M, slice_bytes, pool, [&](size_t off, size_t len) {
                 uint8_t row4_mat[4u * 32u];
                 const uint8_t* batch_srcs[32];
                 for (size_t sub = 0u; sub < len; sub += cb) {
@@ -1267,10 +1297,12 @@ public:
                                              (r0 == 0u), (live_idx[0] == 0u), 0u, slen);
                     }
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
         } else {
             const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{512u});
-            run_direct_matmul_parallel(live_cnt, cfg_.M, slice_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_direct_matmul_parallel(live_cnt, cfg_.M, slice_bytes, pool, [&](size_t off, size_t len) {
                 uint8_t row4_mat[4u * 32u];
                 uint8_t* row4_dst[4];
                 alignas(64) uint8_t tmp_part[4][512];
@@ -1317,7 +1349,9 @@ public:
                         }
                     }
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
         }
         return CodecStatus::Ok;
     }
@@ -1516,7 +1550,7 @@ public:
         size_t cb = std::min<size_t>(cfg_.chunk_bytes, 4096u);
         static constexpr uint8_t kOne = 1u;
         if (cfg_.M == 1u) {
-            run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
                 uint8_t* dst0[1] = {parity_shards[0]};
                 for (size_t sub = 0u; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
@@ -1524,7 +1558,9 @@ public:
                                          /*row0_is_ones=*/true, /*col0_is_ones=*/true,
                                          off + sub, slen);
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
             return CodecStatus::Ok;
         }
         // Bound (K + M) * cb to 512 KiB (multiple of 512 B, min 512 B) so data shards touched by
@@ -1532,7 +1568,7 @@ public:
         const size_t n_tot = std::max<size_t>(1u, static_cast<size_t>(cfg_.K) + cfg_.M);
         const size_t l2_cb = std::max<size_t>(512u, (size_t{512u * 1024u} / n_tot) & ~size_t{511u});
         cb = std::min<size_t>(cb, l2_cb);
-        run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
+        if (!run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
             uint8_t* dst0[1] = {parity_shards[0]};
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
@@ -1547,7 +1583,9 @@ public:
                                 parity_tw_.data() + cfg_.K, slen,
                                 planar_, planar_, /*xor_acc=*/false);
             }
-        });
+        })) {
+            return CodecStatus::InternalError;
+        }
         return CodecStatus::Ok;
     }
 
@@ -1630,7 +1668,7 @@ public:
                 sd_srcs[sd] = shards[cfg_.K];
                 const uint32_t nsrc = sd + 1u;
                 static constexpr uint8_t kOne = 1u;
-                run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                if (!run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
                     uint8_t* dst1[1] = {dst_ea};
                     for (size_t sub = 0; sub < len; sub += cb) {
                         const size_t slen = std::min(cb, len - sub);
@@ -1638,7 +1676,9 @@ public:
                                              /*row0_is_ones=*/true, /*col0_is_ones=*/true,
                                              off + sub, slen);
                     }
-                });
+                })) {
+                    return CodecStatus::InternalError;
+                }
             } else {
                 const uint32_t nsrc = sd + 1u;
                 TowerTwiddle* syn_tw = start_lifetime_array<TowerTwiddle>(s.raw_syn_tw, nsrc);
@@ -1654,14 +1694,16 @@ public:
                 }
                 sd_srcs[sd] = shards[cfg_.K + p];
                 syn_tw[sd] = make_tower_twiddle(inv_b, alpha_);
-                run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+                if (!run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
                     uint8_t* dst1[1] = {dst_ea};
                     for (size_t sub = 0; sub < len; sub += cb) {
                         const size_t slen = std::min(cb, len - sub);
                         run_gf16_matmul(dst1, 1u, off + sub, sd_srcs, nsrc, off + sub,
                                         syn_tw, slen, planar_, planar_, /*xor_acc=*/false);
                     }
-                });
+                })) {
+                    return CodecStatus::InternalError;
+                }
             }
         } else if (ed > 1u && (ed <= 4u || static_cast<size_t>(ed) * ed <= shard_bytes)) {
             // Single-pass merged GF(2^16) repair matrix M = B^{-1} * [C_surv | I_{ed}] (+0 B WS).
@@ -1712,7 +1754,7 @@ public:
                 const auto& sec = get_shard_ec_for_portable(kt_);
                 const size_t fuse_cb = std::min<size_t>(cb, size_t{2048u});
                 const uint32_t mul_rows = ed - 1u;
-                run_direct_matmul_parallel(cfg_.K, ed, shard_bytes, pool, [&](size_t off, size_t len) {
+                if (!run_direct_matmul_parallel(cfg_.K, ed, shard_bytes, pool, [&](size_t off, size_t len) {
                     for (size_t sub = 0; sub < len; sub += fuse_cb) {
                         const size_t slen = std::min(fuse_cb, len - sub);
                         const size_t pos = off + sub;
@@ -1758,12 +1800,14 @@ public:
                             kt_->xor_buf(dst0, dst_ptrs[r] + pos, slen);
                         }
                     }
-                });
+                })) {
+                    return CodecStatus::InternalError;
+                }
             } else {
                 const size_t n_tot = std::max<size_t>(1u, static_cast<size_t>(nsrc) + ed);
                 const size_t l2_cb = std::max<size_t>(512u, (size_t{512u * 1024u} / n_tot) & ~size_t{511u});
                 const size_t eff_cb = p0_survives ? std::min<size_t>(cb, l2_cb) : cb;
-                run_direct_matmul_parallel(cfg_.K, ed, shard_bytes, pool, [&](size_t off, size_t len) {
+                if (!run_direct_matmul_parallel(cfg_.K, ed, shard_bytes, pool, [&](size_t off, size_t len) {
                     for (size_t sub = 0; sub < len; sub += eff_cb) {
                         const size_t slen = std::min(eff_cb, len - sub);
                         const size_t pos = off + sub;
@@ -1781,7 +1825,9 @@ public:
                                             syn_tw, slen, planar_, planar_, /*xor_acc=*/false);
                         }
                     }
-                });
+                })) {
+                    return CodecStatus::InternalError;
+                }
             }
         } else if (ed > 1u) {
             TowerTwiddle* b_inv_tw = start_lifetime_array<TowerTwiddle>(
@@ -1805,7 +1851,7 @@ public:
             if (!gf65536_invert_matrix(b_mat, b_inv, ed, alpha_)) return CodecStatus::InternalError;
             for (uint32_t i = 0; i < ed * ed; ++i) b_inv_tw[i] = make_tower_twiddle(b_inv[i], alpha_);
 
-            run_direct_stripe_parallel_tid(cfg_.K, ed, shard_bytes, s.num_slots, pool,
+            if (!run_direct_stripe_parallel_tid(cfg_.K, ed, shard_bytes, s.num_slots, pool,
                                            [&](size_t tid, size_t off, size_t len) {
                 uint8_t* slot_syn = syn_buf + tid * s.slot_stride;
                 for (size_t sub = 0; sub < len; sub += cb) {
@@ -1886,7 +1932,9 @@ public:
                         }
                     }
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
         }
 
         if (mode == DecodeMode::RecoverAllErased && ep > 0u) {
@@ -1898,7 +1946,7 @@ public:
                     break;
                 }
             }
-            run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_direct_matmul_parallel(cfg_.K, ep, shard_bytes, pool, [&](size_t off, size_t len) {
                 for (size_t sub = 0; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
                     const size_t pos = off + sub;
@@ -1944,7 +1992,9 @@ public:
                         }
                     }
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
         }
         return CodecStatus::Ok;
     }
@@ -2002,7 +2052,7 @@ public:
 
         if (cfg_.M == 1u) {
             const auto* rec0 = static_cast<const uint8_t*>(recovery_data[0]);
-            run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_direct_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
                 if (cfg_.K == 1u) {
                     const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
                     for (size_t sub = 0u; sub < len; ) {
@@ -2032,13 +2082,15 @@ public:
                     }
                     sub += slen;
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
             return CodecStatus::Ok;
         }
 
         const size_t vcb = std::min<size_t>(cfg_.chunk_bytes, size_t{512u});
-        run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
+        if (!run_direct_matmul_parallel(cfg_.K, cfg_.M, shard_bytes, pool, [&](size_t off, size_t len) {
             alignas(64) uint8_t tmp[2][512];
             alignas(64) uint8_t wire_tmp[512];
             uint8_t* dst8[2] = {tmp[0], tmp[1]};
@@ -2109,7 +2161,9 @@ public:
                 }
                 sub += slen;
             }
-        });
+        })) {
+            return CodecStatus::InternalError;
+        }
         out_match = (mismatch.load(std::memory_order_acquire) == 0u);
         return CodecStatus::Ok;
     }
@@ -2133,7 +2187,7 @@ public:
 
         const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{4096u});
         if (cfg_.M == 1u) {
-            run_direct_stripe_parallel(cfg_.K, slice_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_direct_stripe_parallel(cfg_.K, slice_bytes, pool, [&](size_t off, size_t len) {
                 for (size_t sub = 0u; sub < len; sub += cb) {
                     const size_t slen = std::min(cb, len - sub);
                     const size_t out_pos = off + sub;
@@ -2151,11 +2205,13 @@ public:
                     }
                     if (first) std::memset(parity_out[0] + out_pos, 0, slen);
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
             return CodecStatus::Ok;
         }
 
-        run_direct_matmul_parallel(cfg_.K, cfg_.M, slice_bytes, pool, [&](size_t off, size_t len) {
+        if (!run_direct_matmul_parallel(cfg_.K, cfg_.M, slice_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0u; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 const size_t out_pos = off + sub;
@@ -2211,7 +2267,9 @@ public:
                     }
                 }
             }
-        });
+        })) {
+            return CodecStatus::InternalError;
+        }
         return CodecStatus::Ok;
     }
 
@@ -2826,14 +2884,16 @@ public:
         if (has_zero_punctured_ && tot == 1u) {
             uint32_t eidx = 0u;
             for (uint32_t i = 0; i < N_; ++i) if (erased_mask[i] != 0) { eidx = i; break; }
-            run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
                 bool first = true;
                 for (uint32_t i = 0; i < N_; ++i) {
                     if (i == eidx) continue;
                     if (first) { std::memcpy(shards[eidx] + off, shards[i] + off, len); first = false; }
                     else kt_->xor_buf(shards[eidx] + off, shards[i] + off, len);
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
             return CodecStatus::Ok;
         }
         if (ed_cnt == 0u) {
@@ -2914,7 +2974,7 @@ public:
         if (profile_ == PortableProfile::HighRate && M_ == 1u) {
             const auto* rec0 = static_cast<const uint8_t*>(recovery_data[0]);
             const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{4096u});
-            run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
                 if (K_ == 1u) {
                     const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
                     for (size_t sub = 0u; sub < len; ) {
@@ -2944,7 +3004,9 @@ public:
                     }
                     sub += slen;
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
             return CodecStatus::Ok;
         }
@@ -3181,11 +3243,10 @@ public:
         }
         if (block_ <= 1u || stride == 0u) return true;
         const uint32_t shift = block_idx * block_;
-        run_stripe_parallel(stride, pool, [&](size_t off, size_t len) {
+        return run_stripe_parallel(stride, pool, [&](size_t off, size_t len) {
             if (inverse) ifft_rec_sub(slab + off, block_dim_, shift, stride, len, block_);
             else fft_rec_sub(slab + off, block_dim_, shift, stride, len, block_);
         });
-        return true;
     }
 
     bool lch_subblock_fft(uint8_t* slab,
@@ -3216,10 +3277,9 @@ public:
             std::memset(slab, 0, stride);
             return true;
         }
-        run_stripe_parallel(stride, pool, [&](size_t off, size_t len) {
+        return run_stripe_parallel(stride, pool, [&](size_t off, size_t len) {
             formal_deriv_sub(slab + off, block_, stride, len);
         });
-        return true;
     }
 
 private:
@@ -3910,7 +3970,7 @@ private:
                                   PinnedThreadPool* pool) const {
         if (profile_ == PortableProfile::HighRate && M_ == 1u) {
             if (write_mask && write_mask[0] == 0) return CodecStatus::Ok;
-            run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
                 const size_t src_off = data_base_off + off;
                 bool first = true;
                 for (uint32_t j = 0u; j < K_; ++j) {
@@ -3924,7 +3984,9 @@ private:
                     }
                 }
                 if (first) std::memset(parity_shards[0] + off, 0, len);
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
             return CodecStatus::Ok;
         }
         if (profile_ == PortableProfile::HighRate) {
@@ -5247,14 +5309,16 @@ public:
         if (has_zero_punctured_ && tot == 1u) {
             uint32_t eidx = 0u;
             for (uint32_t i = 0; i < N_; ++i) if (erased_mask[i] != 0) { eidx = i; break; }
-            run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
                 bool first = true;
                 for (uint32_t i = 0; i < N_; ++i) {
                     if (i == eidx) continue;
                     if (first) { std::memcpy(shards[eidx] + off, shards[i] + off, len); first = false; }
                     else kt_->xor_buf(shards[eidx] + off, shards[i] + off, len);
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
             return CodecStatus::Ok;
         }
         if (ed_cnt == 0u) {
@@ -5352,7 +5416,7 @@ public:
         if (profile_ == PortableProfile::HighRate && M_ == 1u) {
             const auto* rec0 = static_cast<const uint8_t*>(recovery_data[0]);
             const size_t cb = std::min<size_t>(cfg_.chunk_bytes, size_t{4096u});
-            run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
                 if (K_ == 1u) {
                     const auto* d0 = static_cast<const uint8_t*>(original_data[0]);
                     for (size_t sub = 0u; sub < len; ) {
@@ -5382,7 +5446,9 @@ public:
                     }
                     sub += slen;
                 }
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
             out_match = (mismatch.load(std::memory_order_acquire) == 0u);
             return CodecStatus::Ok;
         }
@@ -5613,11 +5679,10 @@ public:
         }
         if (block_ <= 1u || stride == 0u) return true;
         const uint32_t shift = block_idx * block_;
-        run_stripe_parallel(stride, pool, [&](size_t off, size_t len) {
+        return run_stripe_parallel(stride, pool, [&](size_t off, size_t len) {
             if (inverse) ifft_rec_sub(slab + off, block_dim_, shift, stride, len, block_);
             else fft_rec_sub(slab + off, block_dim_, shift, stride, len, block_);
         });
-        return true;
     }
 
     bool lch_subblock_fft(uint8_t* slab,
@@ -5648,10 +5713,9 @@ public:
             std::memset(slab, 0, stride);
             return true;
         }
-        run_stripe_parallel(stride, pool, [&](size_t off, size_t len) {
+        return run_stripe_parallel(stride, pool, [&](size_t off, size_t len) {
             formal_deriv_sub(slab + off, block_, stride, len);
         });
-        return true;
     }
 
 private:
@@ -6418,7 +6482,7 @@ private:
                                   PinnedThreadPool* pool) const {
         if (profile_ == PortableProfile::HighRate && M_ == 1u) {
             if (write_mask && write_mask[0] == 0) return CodecStatus::Ok;
-            run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
+            if (!run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
                 const size_t src_off = data_base_off + off;
                 bool first = true;
                 for (uint32_t j = 0u; j < K_; ++j) {
@@ -6432,7 +6496,9 @@ private:
                     }
                 }
                 if (first) std::memset(parity_shards[0] + off, 0, len);
-            });
+            })) {
+                return CodecStatus::InternalError;
+            }
             return CodecStatus::Ok;
         }
         if (profile_ == PortableProfile::HighRate) {

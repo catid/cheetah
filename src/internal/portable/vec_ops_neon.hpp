@@ -2988,7 +2988,7 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
                 const bool is_first_cb = (cb == 0u);
                 const bool load_dst = xor_acc || !is_first_cb;
                 // Keep dst in its requested layout across all cb batches (vld2q/vst2q is a single
-                // native AArch64 instruction, avoiding lane=0/16 in-place layout clobber for K > 16).
+                // native AArch64 instruction, avoiding lane=0/16 in-place layout clobber for num_src > kSrcBatch).
                 const bool load_interleaved = load_dst && !dst_planar;
                 const bool store_interleaved = !dst_planar;
 

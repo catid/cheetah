@@ -195,9 +195,11 @@ _WorkspaceArg = Optional[Union[WritableBuffer, Scratch]]
 #   they require non-None `WritableBuffer`s across all `K + R` elements (and `Optional[WritableBuffer]`
 #   under `DATA_ONLY`, strictly excluding immutable `bytes` from writable destination slots).
 # - At runtime, native `recover_into` accepts read-only buffers in surviving non-erased slots and
-#   only requires writable buffers in erased destination slots (while `correct_into` requires writable
-#   buffers for erased destinations and any slot modified in place, allowing `None` in unrecovered
-#   erased parity slots under `DATA_ONLY`).
+#   only requires writable buffers in erased destination slots. Because `correct_into` may heal
+#   unknown corruptions in any surviving shard in place, it requires writable buffers for all
+#   surviving data slots (plus all surviving parity slots under `ALL`) as well as all reconstructed
+#   erased destination slots, allowing read-only buffers or `None` only in unrecovered parity slots
+#   under `DATA_ONLY`.
 _RecoverAllShard = WritableBuffer
 _RecoverDataOnlyShard = Optional[WritableBuffer]
 _CorrectAllShard = WritableBuffer

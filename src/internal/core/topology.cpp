@@ -2586,6 +2586,22 @@ void PinnedThreadPool::reset_barriers() noexcept {
     }
 }
 
+bool PinnedThreadPool::consume_aborted_barriers() noexcept {
+    bool any_aborted = (global_barrier_ && global_barrier_->is_aborted());
+    if (!any_aborted && ccd_barriers_) {
+        for (uint32_t i = 0u; i < num_active_ccds_; ++i) {
+            if (ccd_barriers_[i] && ccd_barriers_[i]->is_aborted()) {
+                any_aborted = true;
+                break;
+            }
+        }
+    }
+    if (any_aborted) {
+        reset_barriers();
+    }
+    return any_aborted;
+}
+
 PinnedThreadPool::~PinnedThreadPool() {
     if (launched_workers_ > 0u) {
         if (!is_forked_child_cold()) {
@@ -2831,10 +2847,12 @@ bool PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
         return false;
     }
     if (is_forked_child()) {
+        (void)consume_aborted_barriers();
         ThreadContext local_ctx = make_single_thread_context();
-        fn(user_data, 0u, 1u, local_ctx);
-        return true;
+        fn(user_data, 0u, 1u, std::as_const(local_ctx));
+        return !consume_aborted_barriers();
     }
+    (void)consume_aborted_barriers();
     const uint32_t nt = std::max<uint32_t>(1u, std::min<uint32_t>(active_t, num_threads_));
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
     g_pool_diag.dispatch_calls.fetch_add(1u, std::memory_order_relaxed);
@@ -3047,20 +3065,7 @@ bool PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
         g_pool_last_trace = std::move(local_trace);
     }
 #endif
-    bool any_aborted = (global_barrier_ && global_barrier_->is_aborted());
-    if (!any_aborted && ccd_barriers_) {
-        for (uint32_t i = 0u; i < num_active_ccds_; ++i) {
-            if (ccd_barriers_[i] && ccd_barriers_[i]->is_aborted()) {
-                any_aborted = true;
-                break;
-            }
-        }
-    }
-    if (any_aborted) {
-        reset_barriers();
-        return false;
-    }
-    return true;
+    return !consume_aborted_barriers();
 }
 
 }  // namespace cheetah_core

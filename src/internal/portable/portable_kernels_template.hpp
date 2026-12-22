@@ -120,7 +120,7 @@ inline bool pk_toom7_decode_eval_tw32(const Tower32Twiddle& tw, uint8_t out7[7])
 }
 
 constexpr uint32_t kPkToom7JB = 8u;
-constexpr uint32_t kPkToom7Avx512JB = 1u;
+constexpr uint32_t kPkToom7Avx512JB = 4u;
 constexpr uint32_t kPkToom7Chunk = 8u;    // 448 B stack w7, <= 12 KiB worker chain
 
 CHEETAH_FORCE_INLINE __m128i pk_toom7_mul128(__m128i x, uint8_t c, __m128i mask0f) noexcept {
@@ -742,6 +742,18 @@ CHEETAH_NOINLINE void pk_avx512_accum_plane512(
 }
 
 template <uint32_t NR>
+CHEETAH_NOINLINE void pk_toom7_avx512_accum_all7_256(
+    __m512i (*__restrict acc)[NR],
+    const __m512i (*__restrict ev)[kPkToom7Avx512JB],
+    const uint8_t* const w7_planes[7],
+    uint32_t j0, uint32_t jb, bool zero_init) noexcept {
+    for (uint32_t p = 0u; p < 7u; ++p) {
+        const uint8_t* wp = w7_planes[p] + static_cast<size_t>(j0) * 8u;
+        pk_toom7_avx512_accum_plane256<NR>(acc[p], ev[p], wp, jb, zero_init);
+    }
+}
+
+template <uint32_t NR>
 CHEETAH_NOINLINE void pk_toom7_avx512_precomp_256s(
     uint8_t* const* __restrict dsts,
     const uint8_t* const* __restrict srcs,
@@ -755,10 +767,7 @@ CHEETAH_NOINLINE void pk_toom7_avx512_precomp_256s(
             const uint32_t jb = (rem_j < kPkToom7Avx512JB) ? rem_j : kPkToom7Avx512JB;
             pk_toom7_avx512_eval_strip256(ev, srcs + j0, jb, off + pos);
             const bool zi = (j0 == 0u);
-            for (uint32_t p = 0u; p < 7u; ++p) {
-                const uint8_t* wp = w7_planes[p] + static_cast<size_t>(j0) * 8u;
-                pk_toom7_avx512_accum_plane256<NR>(acc[p], ev[p], wp, jb, zi);
-            }
+            pk_toom7_avx512_accum_all7_256<NR>(acc, ev, w7_planes, j0, jb, zi);
             j0 += jb;
         }
         for (uint32_t r = 0u; r < NR; ++r) {

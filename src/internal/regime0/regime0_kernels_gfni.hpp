@@ -54,6 +54,15 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                                  bool col0_is_ones = false,
                                  bool nt_store = false) noexcept;
 
+void gf256_matmul_pkt64_acc(uint8_t* const* dsts,
+                            uint32_t num_dst,
+                            const uint8_t* const* srcs,
+                            uint32_t num_src,
+                            const uint8_t* col_mat,
+                            bool first_batch,
+                            bool row0_is_ones,
+                            bool col0_is_ones) noexcept;
+
 void gf256_encode_1pass_pretransposed(uint8_t* const* __restrict dsts,
                                       uint32_t num_dst,
                                       const uint8_t* const* __restrict srcs,
@@ -159,6 +168,15 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                                  bool row0_is_ones = false,
                                  bool col0_is_ones = false,
                                  bool nt_store = false) noexcept;
+
+void gf256_matmul_pkt64_acc(uint8_t* const* dsts,
+                            uint32_t num_dst,
+                            const uint8_t* const* srcs,
+                            uint32_t num_src,
+                            const uint8_t* col_mat,
+                            bool first_batch,
+                            bool row0_is_ones,
+                            bool col0_is_ones) noexcept;
 
 void gf256_encode_1pass_pretransposed(uint8_t* const* __restrict dsts,
                                       uint32_t num_dst,

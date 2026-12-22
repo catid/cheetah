@@ -695,11 +695,6 @@ BANNED_EXC_RTTI_NORM_SYM_RE = re.compile(
     r"call_unexpected|bad_cast|bad_typeid)|__gxx_personality_[^\s@]+|__dynamic_cast|"
     r"_ZT[IS][^\s@]+)$"
 )
-BANNED_EXC_RTTI_SYM_RE = re.compile(
-    r"^_?(?:__cxa_(?:throw|rethrow|begin_catch|end_catch|allocate_exception|free_exception|"
-    r"call_unexpected|bad_cast|bad_typeid)|__gxx_personality_[^\s@]+|__dynamic_cast|"
-    r"_ZT[IS][^\s@]+)(?:@.*)?$"
-)
 
 
 def normalize_platform_exc_rtti_symbol(sym: str, is_macho: bool = False) -> str:
@@ -708,6 +703,8 @@ def normalize_platform_exc_rtti_symbol(sym: str, is_macho: bool = False) -> str:
     if is_macho and base.startswith("_"):
         return base[1:]
     return base
+
+
 BANNED_EXC_SECTION_RE = re.compile(r"(?:__gcc_except_tab|\.gcc_except_table(?:\.\S*)?)\b")
 
 
@@ -2219,29 +2216,207 @@ cheetah_avx512.o:     file format elf64-x86-64
     if len(verify_simd_spills.analyze_disassembly_text(evex_vcompresspd_spill_asm, "cheetah_avx512.o")) < 2:
         failures.append("SPILL FALSE NEGATIVE (vcompresspd + vpxorq %zmm spill loop)")
 
+    # Unconditional platform-independent exception/RTTI symbol & raw-object negative/positive checks
+    import tempfile
+
+    def _mk_macho64(cputype: int, cpusub: int, code: bytes, sym: bytes) -> bytes:
+        hdr_sz, seg_sz, sym_sz = 32, 152, 24
+        text_off = (hdr_sz + seg_sz + sym_sz + 15) & ~15
+        sym_off = (text_off + len(code) + 7) & ~7
+        strtab = b"\x00" + sym + b"\x00"
+        str_off = sym_off + 16
+        hdr = struct.pack("<IIIIIIII", MACHO_MH_MAGIC_64, cputype, cpusub, 1, 2, seg_sz + sym_sz, 0, 0)
+        seg = struct.pack("<II16sQQQQIIII", 0x19, seg_sz, b"\x00" * 16, 0, len(code), text_off, len(code), 7, 7, 1, 0)
+        sect = struct.pack("<16s16sQQIIIIIIII", b"__text".ljust(16, b"\x00"), b"__TEXT".ljust(16, b"\x00"), 0, len(code), text_off, 4, 0, 0, 0x80000400, 0, 0, 0)
+        symc = struct.pack("<IIIIII", 0x02, sym_sz, sym_off, 1, str_off, len(strtab))
+        nl = struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0)
+        b_arr = bytearray(hdr + seg + sect + symc)
+        b_arr.extend(b"\x00" * (text_off - len(b_arr)))
+        b_arr.extend(code)
+        b_arr.extend(b"\x00" * (sym_off - len(b_arr)))
+        b_arr.extend(nl + strtab)
+        return bytes(b_arr)
+
+    def _mk_elf64_rel(
+        e_machine: int, global_syms: Sequence[bytes], extra_sec_name: Optional[bytes] = None
+    ) -> bytes:
+        shstr = bytearray(b"\x00")
+        def _add_sh_name(nm: bytes) -> int:
+            off = len(shstr)
+            shstr.extend(nm + b"\x00")
+            return off
+
+        nm_shstr = _add_sh_name(b".shstrtab")
+        nm_rodata = _add_sh_name(b".rodata")
+        nm_extra = _add_sh_name(extra_sec_name) if extra_sec_name else 0
+        nm_symtab = _add_sh_name(b".symtab")
+        nm_strtab = _add_sh_name(b".strtab")
+
+        strtab = bytearray(b"\x00")
+        sym_entries = bytearray(struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0))
+        for gsym in global_syms:
+            s_off = len(strtab)
+            strtab.extend(gsym + b"\x00")
+            sym_entries.extend(struct.pack("<IBBHQQ", s_off, (1 << 4) | 1, 0, 2, 0, 8))
+
+        buf = bytearray(64)  # placeholder for Elf64_Ehdr
+        def _append_aligned(payload: bytes, align: int) -> Tuple[int, int]:
+            if align > 1:
+                pad = (-len(buf)) & (align - 1)
+                if pad:
+                    buf.extend(b"\x00" * pad)
+            off = len(buf)
+            buf.extend(payload)
+            return off, len(payload)
+
+        off_shstr, sz_shstr = _append_aligned(bytes(shstr), 1)
+        off_rodata, sz_rodata = _append_aligned(b"\x00" * 8, 8)
+        off_extra, sz_extra = (0, 0)
+        if extra_sec_name:
+            off_extra, sz_extra = _append_aligned(b"\x00" * 8, 4)
+        off_symtab, sz_symtab = _append_aligned(bytes(sym_entries), 8)
+        off_strtab, sz_strtab = _append_aligned(bytes(strtab), 1)
+        shoff, _ = _append_aligned(b"", 8)
+
+        shdrs: List[bytes] = [
+            struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            struct.pack("<IIQQQQIIQQ", nm_shstr, 3, 0, 0, off_shstr, sz_shstr, 0, 0, 1, 0),
+            struct.pack("<IIQQQQIIQQ", nm_rodata, 1, 2, 0, off_rodata, sz_rodata, 0, 0, 8, 0),
+        ]
+        if extra_sec_name:
+            shdrs.append(struct.pack("<IIQQQQIIQQ", nm_extra, 1, 2, 0, off_extra, sz_extra, 0, 0, 4, 0))
+        strtab_shndx = len(shdrs) + 1
+        shdrs.append(
+            struct.pack("<IIQQQQIIQQ", nm_symtab, 2, 0, 0, off_symtab, sz_symtab, strtab_shndx, 1, 8, 24)
+        )
+        shdrs.append(struct.pack("<IIQQQQIIQQ", nm_strtab, 3, 0, 0, off_strtab, sz_strtab, 0, 0, 1, 0))
+        for sh in shdrs:
+            buf.extend(sh)
+
+        e_ident = b"\x7fELF\x02\x01\x01" + (b"\x00" * 9)
+        buf[:64] = struct.pack(
+            "<16sHHIQQQIHHHHHH",
+            e_ident,
+            1,
+            e_machine,
+            1,
+            0,
+            0,
+            shoff,
+            0,
+            64,
+            0,
+            0,
+            64,
+            len(shdrs),
+            1,
+        )
+        return bytes(buf)
+
+    for elf_bad_sym in (
+        "_ZTIZ3foovE3$_0",
+        "_ZTSZ3foovE3$_0.llvm.42",
+        "_ZTSZ3foovE3$_0.part.0",
+        "_ZTIN12_GLOBAL__N_14ImplE.0@CXXABI_1.3",
+        "__cxa_throw@CXXABI_1.3",
+        "__gxx_personality_v0",
+        "__dynamic_cast",
+    ):
+        if not BANNED_EXC_RTTI_NORM_SYM_RE.match(
+            normalize_platform_exc_rtti_symbol(elf_bad_sym, is_macho=False)
+        ):
+            failures.append(f"EXC/RTTI REGEX FALSE NEGATIVE (ELF symbol {elf_bad_sym!r} missed)")
+    for macho_bad_sym in (
+        "___cxa_throw",
+        "__ZTI3Foo",
+        "__ZTIZ3foovE3$_0",
+        "__ZTSZ3foovE3$_0.llvm.12345",
+        "__ZTIN12_GLOBAL__N_17AnonClsE.0",
+    ):
+        if not BANNED_EXC_RTTI_NORM_SYM_RE.match(
+            normalize_platform_exc_rtti_symbol(macho_bad_sym, is_macho=True)
+        ):
+            failures.append(f"EXC/RTTI REGEX FALSE NEGATIVE (Mach-O symbol {macho_bad_sym!r} missed)")
+    if BANNED_EXC_RTTI_NORM_SYM_RE.match(
+        normalize_platform_exc_rtti_symbol("_ZTI_c_ident", is_macho=True)
+    ):
+        failures.append("EXC/RTTI REGEX FALSE POSITIVE (Mach-O C symbol _ZTI_c_ident falsely flagged as RTTI)")
+    if BANNED_EXC_RTTI_NORM_SYM_RE.match(
+        normalize_platform_exc_rtti_symbol("cheetah_plan_encode", is_macho=False)
+    ):
+        failures.append("EXC/RTTI REGEX FALSE POSITIVE (ELF C symbol cheetah_plan_encode falsely flagged)")
+
+    host_mach = platform.machine().lower()
+    host_arch = "arm64" if host_mach in ("aarch64", "arm64") else "x86_64"
+    host_elf_machine = 183 if host_arch == "arm64" else 62
+    has_elf_rtti_tools = True
+    try:
+        _ = find_readelf_tool(host_arch)
+        _ = find_nm_tool(host_arch, is_macho=False)
+    except RuntimeError:
+        has_elf_rtti_tools = False
+        if sys.platform.startswith("linux"):
+            failures.append(f"Required ELF readelf/nm tools missing on Linux ({host_arch})")
+
+    with tempfile.TemporaryDirectory() as td_rtti:
+        if has_elf_rtti_tools:
+            clean_elf_p = Path(td_rtti) / "rtti_clean.o"
+            clean_elf_p.write_bytes(_mk_elf64_rel(host_elf_machine, [b"cheetah_clean_sym"]))
+            clean_elf_errs: List[str] = []
+            audit_no_exceptions_rtti_artifact(clean_elf_p, "rtti_clean.o", clean_elf_errs, arch=host_arch)
+            if clean_elf_errs:
+                failures.append(f"ELF RTTI FALSE POSITIVE (clean synthetic ELF64 failed): {clean_elf_errs}")
+
+            bad_elf_p = Path(td_rtti) / "rtti_lambda_bad.o"
+            bad_elf_p.write_bytes(
+                _mk_elf64_rel(
+                    host_elf_machine,
+                    [
+                        b"_ZTIZ3foovE3$_0",
+                        b"_ZTSZ3foovE3$_0.part.0",
+                        b"_ZTIN12_GLOBAL__N_14ImplE.0",
+                    ],
+                )
+            )
+            bad_elf_errs: List[str] = []
+            audit_no_exceptions_rtti_artifact(bad_elf_p, "rtti_lambda_bad.o", bad_elf_errs, arch=host_arch)
+            if (
+                not bad_elf_errs
+                or "_ZTIZ3foovE3$_0" not in bad_elf_errs[0]
+                or "_ZTSZ3foovE3$_0.part.0" not in bad_elf_errs[0]
+                or "_ZTIN12_GLOBAL__N_14ImplE.0" not in bad_elf_errs[0]
+            ):
+                failures.append(
+                    f"ELF RTTI FALSE NEGATIVE (synthetic ELF64 lambda/dotted RTTI escaped): {bad_elf_errs}"
+                )
+
+            exc_sec_elf_p = Path(td_rtti) / "exc_table_bad.o"
+            exc_sec_elf_p.write_bytes(
+                _mk_elf64_rel(host_elf_machine, [b"cheetah_clean_sym"], extra_sec_name=b".gcc_except_table")
+            )
+            exc_sec_errs: List[str] = []
+            audit_no_exceptions_rtti_artifact(exc_sec_elf_p, "exc_table_bad.o", exc_sec_errs, arch=host_arch)
+            if not exc_sec_errs or ".gcc_except_table" not in exc_sec_errs[0]:
+                failures.append(
+                    f"ELF EXC TABLE FALSE NEGATIVE (synthetic ELF64 .gcc_except_table escaped): {exc_sec_errs}"
+                )
+        elif sys.platform == "darwin":
+            macho_cputype = MACHO_CPU_TYPE_ARM64 if host_arch == "arm64" else MACHO_CPU_TYPE_X86_64
+            macho_code = struct.pack("<I", 0xD65F03C0) if host_arch == "arm64" else b"\xc3"
+            bad_macho_p = Path(td_rtti) / "rtti_lambda_macho.o"
+            bad_macho_p.write_bytes(_mk_macho64(macho_cputype, 0, macho_code, b"__ZTIZ3foovE3$_0"))
+            bad_macho_errs: List[str] = []
+            audit_no_exceptions_rtti_artifact(bad_macho_p, "rtti_lambda_macho.o", bad_macho_errs, arch=host_arch)
+            if not bad_macho_errs or "__ZTIZ3foovE3$_0" not in bad_macho_errs[0]:
+                failures.append(
+                    f"MACHO RTTI FALSE NEGATIVE (synthetic Mach-O lambda RTTI escaped): {bad_macho_errs}"
+                )
+
     # Universal Mach-O 2-slice object-map test (clean x86_64 slice + spilling/leaking ARM64 slice)
     has_llvm_objdump = any(
         shutil.which(c) for c in ("llvm-objdump-20", "llvm-objdump-19", "llvm-objdump-18", "llvm-objdump-17", "llvm-objdump")
     )
     if has_llvm_objdump:
-        import tempfile
-        def _mk_macho64(cputype: int, cpusub: int, code: bytes, sym: bytes) -> bytes:
-            hdr_sz, seg_sz, sym_sz = 32, 152, 24
-            text_off = (hdr_sz + seg_sz + sym_sz + 15) & ~15
-            sym_off = (text_off + len(code) + 7) & ~7
-            strtab = b"\x00" + sym + b"\x00"
-            str_off = sym_off + 16
-            hdr = struct.pack("<IIIIIIII", MACHO_MH_MAGIC_64, cputype, cpusub, 1, 2, seg_sz + sym_sz, 0, 0)
-            seg = struct.pack("<II16sQQQQIIII", 0x19, seg_sz, b"\x00" * 16, 0, len(code), text_off, len(code), 7, 7, 1, 0)
-            sect = struct.pack("<16s16sQQIIIIIIII", b"__text".ljust(16, b"\x00"), b"__TEXT".ljust(16, b"\x00"), 0, len(code), text_off, 4, 0, 0, 0x80000400, 0, 0, 0)
-            symc = struct.pack("<IIIIII", 0x02, sym_sz, sym_off, 1, str_off, len(strtab))
-            nl = struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0)
-            b_arr = bytearray(hdr + seg + sect + symc)
-            b_arr.extend(b"\x00" * (text_off - len(b_arr)))
-            b_arr.extend(code)
-            b_arr.extend(b"\x00" * (sym_off - len(b_arr)))
-            b_arr.extend(nl + strtab)
-            return bytes(b_arr)
 
         x86_sl = _mk_macho64(MACHO_CPU_TYPE_X86_64, 3, b"\xc3", b"_x86_ok")
         arm_spill_code = struct.pack("<6I", 0xD2800008, 0x3D8003E0, 0x3DC003E0, 0x91000508, 0x54FFFFA1, 0xD65F03C0)
@@ -2459,42 +2634,6 @@ cheetah_avx512.o:     file format elf64-x86-64
                         f"R2-P0-06 FALSE NEGATIVE (banned symbol {bad_sym_b!r} escaped audit_isa.py)"
                     )
             (obj_root / "src/cheetah.cpp.o").write_bytes(clean_fat)
-            for elf_bad_sym in (
-                "_ZTIZ3foovE3$_0",
-                "_ZTSZ3foovE3$_0.llvm.42",
-                "_ZTIN12_GLOBAL__N_14ImplE.0@CXXABI_1.3",
-            ):
-                if not BANNED_EXC_RTTI_NORM_SYM_RE.match(
-                    normalize_platform_exc_rtti_symbol(elf_bad_sym, is_macho=False)
-                ):
-                    failures.append(f"R3-P0-15 FALSE NEGATIVE (ELF RTTI symbol {elf_bad_sym!r} missed)")
-            if BANNED_EXC_RTTI_NORM_SYM_RE.match(
-                normalize_platform_exc_rtti_symbol("_ZTI_c_ident", is_macho=True)
-            ):
-                failures.append("R3-P0-15 FALSE POSITIVE (Mach-O C symbol _ZTI_c_ident falsely flagged as RTTI)")
-            elf_asm_p = Path(td) / "rtti_lambda_bad.s"
-            elf_obj_p = Path(td) / "rtti_lambda_bad.o"
-            elf_asm_p.write_text(
-                ".section .rodata\n"
-                ".globl _ZTIZ3foovE3$_0\n"
-                "_ZTIZ3foovE3$_0:\n"
-                "  .quad 0\n"
-                ".globl _ZTSZ3foovE3$_0.part.0\n"
-                "_ZTSZ3foovE3$_0.part.0:\n"
-                '  .asciz "Z3foovE3$_0"\n',
-                encoding="utf-8",
-            )
-            subprocess.run(["gcc", "-c", str(elf_asm_p), "-o", str(elf_obj_p)], check=True)
-            elf_rtti_errs: List[str] = []
-            audit_no_exceptions_rtti_artifact(elf_obj_p, "rtti_lambda_bad.o", elf_rtti_errs, arch="x86_64")
-            if (
-                not elf_rtti_errs
-                or "_ZTIZ3foovE3$_0" not in elf_rtti_errs[0]
-                or "_ZTSZ3foovE3$_0.part.0" not in elf_rtti_errs[0]
-            ):
-                failures.append(
-                    f"R3-P0-15 FALSE NEGATIVE (compiled ELF lambda/dotted RTTI escaped): {elf_rtti_errs}"
-                )
 
             # (b) Violation inside CMakeFiles/cheetah_internal_static.dir when cheetah.dir is clean -> FAIL CLOSED
             int_obj_root = ub_dir / "CMakeFiles" / "cheetah_internal_static.dir"

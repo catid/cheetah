@@ -344,29 +344,46 @@ fn unwrap_clang_cl_prefix(raw: &str) -> Result<&str, ()> {
     }
 }
 
+fn extract_leading_macro_ident(s: &str) -> (&str, &str) {
+    let end = s
+        .char_indices()
+        .find(|&(idx, c)| {
+            if idx == 0 {
+                !(c.is_ascii_alphabetic() || c == '_')
+            } else {
+                !(c.is_ascii_alphanumeric() || c == '_')
+            }
+        })
+        .map(|(idx, _)| idx)
+        .unwrap_or(s.len());
+    (&s[..end], &s[end..])
+}
+
 fn is_unsafe_macro_define_body(raw_body: &str) -> bool {
     let deq = raw_body.replace('"', "");
     let body = strip_outer_quotes(&deq).trim().to_ascii_lowercase();
     if body.is_empty() {
         return true;
     }
-    let (name, val_opt) = match body.split_once(['=', '#']) {
-        Some((n, v)) => (n.trim(), Some(v.trim())),
-        None => (body.as_str(), None),
-    };
-    if name == "_has_exceptions" {
-        return val_opt != Some("0");
+    let (ident, rest) = extract_leading_macro_ident(&body);
+    if ident.is_empty() {
+        return true;
     }
-    name.starts_with("__avx")
-        || name.starts_with("__sse3")
-        || name.starts_with("__ssse3")
-        || name.starts_with("__sse4")
-        || name.starts_with("__fma")
-        || name.starts_with("__gfni")
-        || name.starts_with("__bmi")
-        || name.starts_with("__sve")
-        || name.starts_with("__arm_neon")
-        || name.starts_with("__arm_feature_")
+    if ident == "_has_exceptions" {
+        // Fail closed on any comment/whitespace/junk suffix (e.g. `_HAS_EXCEPTIONS/**/=1`
+        // or `_HAS_EXCEPTIONS/**/=0`); accept strictly exact `=0` or `#0`.
+        return !matches!(rest, "=0" | "#0");
+    }
+    ident.starts_with("__avx")
+        || ident.starts_with("__sse3")
+        || ident.starts_with("__ssse3")
+        || ident.starts_with("__sse4")
+        || ident.starts_with("__fma")
+        || ident.starts_with("__gfni")
+        || ident.starts_with("__bmi")
+        || ident.starts_with("__sve")
+        || ident.starts_with("__arm_neon")
+        || ident.starts_with("__arm_feature_")
 }
 
 fn is_unsafe_macro_undef_body(raw_body: &str) -> bool {
@@ -375,8 +392,11 @@ fn is_unsafe_macro_undef_body(raw_body: &str) -> bool {
     if body.is_empty() {
         return true;
     }
-    let name = body.split(['=', '#']).next().unwrap_or("").trim();
-    name == "_has_exceptions"
+    let (ident, _rest) = extract_leading_macro_ident(&body);
+    if ident.is_empty() {
+        return true;
+    }
+    ident == "_has_exceptions"
 }
 
 fn is_unsafe_single_token_core(raw_tok: &str) -> bool {

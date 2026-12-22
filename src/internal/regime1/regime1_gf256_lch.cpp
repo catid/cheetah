@@ -3276,7 +3276,7 @@ struct Regime1GF256LCH::Impl {
                     for (size_t t = 0; t < num_tiles; ++t) {
                         const size_t off = t * tile;
                         const size_t len = std::min(tile, shard_bytes - off);
-                        if (!tile_fn(slab_base, off, len, lt, ts, ctx.global_barrier)) return;
+                        if (!tile_fn(slab_base, off, len, lt, ts, ctx.global_barrier)) break;
                     }
                     finish_nt();
                 })) {
@@ -3299,7 +3299,7 @@ struct Regime1GF256LCH::Impl {
                     for (size_t t = tb; t < te; ++t) {
                         const size_t off = t * tile;
                         const size_t len = std::min(tile, shard_bytes - off);
-                        if (!tile_fn(slab, off, len, lt, ts, ctx.ccd_barrier)) return;
+                        if (!tile_fn(slab, off, len, lt, ts, ctx.ccd_barrier)) break;
                     }
                     finish_nt();
                 })) {

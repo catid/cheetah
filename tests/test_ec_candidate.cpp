@@ -179,15 +179,15 @@ bool host_supports_isa(CheetahCpuIsa isa) noexcept {
     opts.num_threads = 1u;
     CheetahPlan* plan = nullptr;
     const CheetahResult rc = cheetah_plan_create(4u, 2u, &opts, &plan);
-    if (rc == CHEETAH_SUCCESS) {
-        const bool exact = (plan != nullptr && cheetah_plan_isa(plan) == isa);
-        cheetah_plan_destroy(plan);
-        return exact;
+    if (rc == CHEETAH_PLATFORM_UNSUPPORTED) {
+        CHECK(plan == nullptr);
+        return false;
     }
-    if (plan != nullptr) {
-        cheetah_plan_destroy(plan);
-    }
-    return false;
+    CHECK(rc == CHEETAH_SUCCESS);
+    CHECK(plan != nullptr);
+    CHECK(cheetah_plan_isa(plan) == isa);
+    cheetah_plan_destroy(plan);
+    return true;
 }
 
 const ShardECKernelTable* expected_shard_ec_table_for_isa(CheetahCpuIsa isa) noexcept {
@@ -1601,7 +1601,8 @@ struct FastSlotTester {
                     const std::vector<uint32_t>& erased_slots,
                     uint64_t seed,
                     bool full_repair,
-                    bool equal_first_two = false) {
+                    bool equal_first_two = false,
+                    bool collaborative_irs = false) {
         const uint32_t e = static_cast<uint32_t>(err_slots.size());
         const uint32_t s = static_cast<uint32_t>(erased_slots.size());
         std::vector<uint32_t> exp_errs = err_slots;
@@ -1635,7 +1636,7 @@ struct FastSlotTester {
         rep.max_locations = cap;
         rep.error_indices = locs.data();
 
-        const uint32_t flags = full_repair ? CHEETAH_CORRECT_ALL : CHEETAH_CORRECT_LOCATE_ONLY;
+        const uint32_t flags = (full_repair ? CHEETAH_CORRECT_ALL : CHEETAH_CORRECT_LOCATE_ONLY) | (collaborative_irs ? CHEETAH_CORRECT_COLLABORATIVE_IRS : 0u);
         const CheetahResult rc = execute_plan_correct(
             codec, K, R, CHEETAH_ENGINE_AUTO, isa, S,
             op.data(), pp.data(),
@@ -2304,6 +2305,23 @@ void test_r2_3b_root_finders(CheetahCpuIsa isa, PinnedThreadPool* pool) {
                            ext2, ext2 + 2u, ext2 + 1u, ext2 + 3u, ext2 + 4u, ext2 + 6u,
                            ext2 + 8u, ext2 + 9u},
                           {}, 0x66006u, true);
+        }
+
+        // 5f. Multi-threaded Tier 3b coset root search when arena is tight (DirectGF16 300+96, e=65,
+        //     work_blks=4 across `pool`) and when q_bytes == 4096 B (PhiLCH32 4096+1024, e=512,
+        //     domain=8192 -> work_blks=8 across `pool`)!
+        {
+            auto d16_96 = make_codec_for_family(ShardECFamily::DirectGF16, 300u, 96u, true, isa);
+            FastSlotTester ft_d96{};
+            ft_d96.init(d16_96.get(), isa, 128u, pool, 0x3B5F01u);
+            ft_d96.check_case(pick_distinct_slots(396u, 65u, rng), {}, 0x67001u, true, false, true);
+            ft_d96.check_case(pick_distinct_slots(396u, 65u, rng), {}, 0x67002u, true, false, true);
+
+            auto l32_1k = make_codec_for_family(ShardECFamily::PhiLCH32, 4096u, 1024u, true, isa);
+            FastSlotTester ft_l32{};
+            ft_l32.init(l32_1k.get(), isa, 128u, pool, 0x3B5F02u);
+            ft_l32.check_case(pick_distinct_slots(5120u, 512u, rng), {}, 0x67101u, false);
+            ft_l32.check_case(pick_distinct_slots(5120u, 512u, rng), {}, 0x67102u, true);
         }
     }
 }
@@ -4831,6 +4849,111 @@ int main(int argc, char** argv) {
     test_wave1_c4c_mode1_verify_widened_16mib(isa, &pool);
     test_wave4_ch_t1_residual_hazards(isa, &pool);
     test_v11_arbitrary_s_shard_ec_and_prepared_repair(isa, &pool);
+
+    // Large-degree (> 256) non-echelon Collaborative IRS sparse raw-lane recovery (GF16 R=384, e_cnt=288
+    // across 3 groups of 96 errors confined strictly to raw lanes 1, 2, 3 in a 512-lane tile)!
+    {
+        constexpr uint32_t K384 = 384u;
+        constexpr uint32_t R384 = 384u;
+        constexpr uint32_t N384 = K384 + R384;
+        constexpr size_t S384 = 1024u;  // 512 GF16 lanes -> 64 strided probes hit 0, 8, 16, ... (skipping 1, 2, 3!)
+        CheetahOptions o384 = cheetah_options_default();
+        o384.cpu_isa = isa;
+        o384.num_threads = 1u;
+        CheetahPlan* pl384 = nullptr;
+        CHECK(cheetah_plan_create(K384, R384, &o384, &pl384) == CHEETAH_SUCCESS && pl384 != nullptr);
+        size_t ws384_b = 0u;
+        CHECK(cheetah_plan_scratch_bytes(pl384, S384, CHEETAH_OP_ENCODE | CHEETAH_OP_CORRECT, 0u, &ws384_b) ==
+              CHEETAH_SUCCESS);
+        cheetah::AlignedBuffer ws384(ws384_b);
+        cheetah::AlignedBuffer buf384(static_cast<size_t>(N384) * S384);
+        std::memset(buf384.data(), 0, static_cast<size_t>(N384) * S384);  // Valid all-zero codeword
+        void* rw384[N384];
+        for (uint32_t i = 0u; i < N384; ++i) {
+            rw384[i] = buf384.data() + static_cast<size_t>(i) * S384;
+        }
+        // Group 0 (slots 0..95) at wire lane 1; Group 1 (slots 96..191) at wire lane 2;
+        // Group 2 (slots 192..287) at wire lane 3 -> e_cnt = 288 > 256 (non-echelon BM path)!
+        // Note PhiLCH16 planar 64B layout maps lane l in [0, 32) to low byte +l and high byte +(32+l).
+        for (uint32_t g = 0u; g < 3u; ++g) {
+            const size_t lane = static_cast<size_t>(g + 1u);
+            for (uint32_t i = 0u; i < 96u; ++i) {
+                const uint32_t slot = g * 96u + i;
+                uint8_t* sh = static_cast<uint8_t*>(rw384[slot]);
+                sh[lane] = static_cast<uint8_t>((i + 1u) & 0xFFu);
+                sh[32u + lane] = static_cast<uint8_t>(((i + 1u) * 3u + g) & 0xFFu);
+            }
+        }
+        std::vector<uint32_t> locs384(300u, 0u);
+        CheetahErrorReport rep384 = cheetah::make_error_report(locs384.data(), 300u);
+        CHECK(cheetah_plan_correct(pl384, S384, rw384, nullptr,
+                                   CHEETAH_CORRECT_ALL | CHEETAH_CORRECT_COLLABORATIVE_IRS,
+                                   &rep384, ws384.data(), ws384.size()) == CHEETAH_SUCCESS);
+        CHECK(rep384.num_errors == 288u);
+        for (uint32_t i = 0u; i < 288u; ++i) {
+            CHECK(locs384[i] == i);
+        }
+        CHECK(all_bytes_eq(buf384.data(), static_cast<size_t>(N384) * S384, 0u));
+        cheetah_plan_destroy(pl384);
+    }
+
+    // Multi-tile (2 Mode-1 slices) non-echelon Collaborative IRS pass-1 -> pass-2 cursor resumption &
+    // linear-independence filter test (GF16 R=384, S=16384 -> 2 slices [0, 10880) and [10880, 16384);
+    // e_cnt=288 > 256 across 14 disjoint groups at raw lanes 1..14 in slice 0 + duplicate group-0
+    // direction in slice 1 so pass 1 caps slice 0 at pass1_quota=6, slice 1 adds 0 independent columns,
+    // and pass 2 resumes slice 0 via tile_lane_cursor[0] with skip_proj=true to reach target_m=12)!
+    {
+        constexpr uint32_t K384 = 384u;
+        constexpr uint32_t R384 = 384u;
+        constexpr uint32_t N384 = K384 + R384;
+        constexpr size_t S384_2T = 16384u;
+        CheetahOptions o384 = cheetah_options_default();
+        o384.cpu_isa = isa;
+        o384.num_threads = 1u;
+        CheetahPlan* pl384 = nullptr;
+        CHECK(cheetah_plan_create(K384, R384, &o384, &pl384) == CHEETAH_SUCCESS && pl384 != nullptr);
+        size_t ws384_b = 0u;
+        CHECK(cheetah_plan_scratch_bytes(pl384, S384_2T, CHEETAH_OP_CORRECT, 0u, &ws384_b) ==
+              CHEETAH_SUCCESS);
+        cheetah::AlignedBuffer ws384(ws384_b);
+        cheetah::AlignedBuffer buf384(static_cast<size_t>(N384) * S384_2T);
+        std::memset(buf384.data(), 0, static_cast<size_t>(N384) * S384_2T);
+        void* rw384[N384];
+        for (uint32_t i = 0u; i < N384; ++i) {
+            rw384[i] = buf384.data() + static_cast<size_t>(i) * S384_2T;
+        }
+        // 14 disjoint groups covering slots 0..287 (13 * 20 + 28 = 288) placed at raw lanes 1..14 in slice 0
+        // (stride in 5440-lane slice 0 is 85, so all 64 strided probes miss lanes 1..14!).
+        uint32_t slot_cur = 0u;
+        for (uint32_t g = 0u; g < 14u; ++g) {
+            const uint32_t g_cnt = (g == 13u) ? 28u : 20u;
+            const size_t lane = static_cast<size_t>(g + 1u);
+            for (uint32_t i = 0u; i < g_cnt; ++i) {
+                const uint32_t slot = slot_cur++;
+                uint8_t* sh = static_cast<uint8_t*>(rw384[slot]);
+                sh[lane] = static_cast<uint8_t>((i + 1u) & 0xFFu);
+                sh[32u + lane] = static_cast<uint8_t>(((i + 1u) * 5u + g) & 0xFFu);
+                if (g == 0u) {
+                    // Identical group-0 corruption in slice 1 (byte offset 10880, lane 1):
+                    // marks slice 1 dirty (dirty_tile_count == 2) without adding any new linear span!
+                    sh[10880u + 1u] = sh[lane];
+                    sh[10880u + 32u + 1u] = sh[32u + lane];
+                }
+            }
+        }
+        CHECK(slot_cur == 288u);
+        std::vector<uint32_t> locs384(300u, 0u);
+        CheetahErrorReport rep384 = cheetah::make_error_report(locs384.data(), 300u);
+        CHECK(cheetah_plan_correct(pl384, S384_2T, rw384, nullptr,
+                                   CHEETAH_CORRECT_ALL | CHEETAH_CORRECT_COLLABORATIVE_IRS,
+                                   &rep384, ws384.data(), ws384.size()) == CHEETAH_SUCCESS);
+        CHECK(rep384.num_errors == 288u);
+        for (uint32_t i = 0u; i < 288u; ++i) {
+            CHECK(locs384[i] == i);
+        }
+        CHECK(all_bytes_eq(buf384.data(), static_cast<size_t>(N384) * S384_2T, 0u));
+        cheetah_plan_destroy(pl384);
+    }
 
     // Cross-ISA differential parity: run IDENTICAL inputs/seeds across SCALAR and every compiled +
     // host-supported SIMD ISA tier across Mode-1 (single & multi-slice) and Mode-2, asserting exact

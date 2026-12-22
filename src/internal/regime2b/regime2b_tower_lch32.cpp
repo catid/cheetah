@@ -11930,7 +11930,7 @@ struct Regime2BTowerLCH32::Impl {
             for (size_t c_idx = cb; c_idx < ce; ++c_idx) {
                 if (!(*p->fn)(c_idx, slab_a, slab_b, 0u, 1u, nullptr, StageCtx{})) {
                     p->ok->store(false, std::memory_order_relaxed);
-                    return;
+                    break;
                 }
             }
             if (p->eff_nt && p->self->kt->sfence) p->self->kt->sfence();
@@ -11950,7 +11950,7 @@ struct Regime2BTowerLCH32::Impl {
             for (size_t c_idx = cb; c_idx < ce; ++c_idx) {
                 if (!(*p->fn)(c_idx, slab_a, slab_b, ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier, StageCtx{})) {
                     p->ok->store(false, std::memory_order_relaxed);
-                    return;
+                    break;
                 }
             }
             if (p->eff_nt && p->self->kt->sfence) p->self->kt->sfence();
@@ -11973,7 +11973,7 @@ struct Regime2BTowerLCH32::Impl {
             for (size_t c_idx = 0u; c_idx < p->num_chunks; ++c_idx) {
                 if (!(*p->fn)(c_idx, slab_a, slab_b, ctx.local_tid, ctx.ccd_team_size, ctx.ccd_barrier, stg)) {
                     p->ok->store(false, std::memory_order_relaxed);
-                    return;
+                    break;
                 }
             }
             if (p->eff_nt && p->self->kt->sfence) p->self->kt->sfence();
@@ -11995,7 +11995,7 @@ struct Regime2BTowerLCH32::Impl {
             for (size_t c_idx = 0u; c_idx < p->num_chunks; ++c_idx) {
                 if (!(*p->fn)(c_idx, slab_a, slab_b, ctx.global_tid, ctx.num_threads, ctx.global_barrier, stg)) {
                     p->ok->store(false, std::memory_order_relaxed);
-                    return;
+                    break;
                 }
             }
             if (p->eff_nt && p->self->kt->sfence) p->self->kt->sfence();
@@ -12018,11 +12018,15 @@ struct Regime2BTowerLCH32::Impl {
             if (pool != nullptr && !pool->init_valid()) return false;
             uint8_t* slab_a = ws.slabs_base;
             uint8_t* slab_b = ws.slabs_base + ws.slab_bytes;
+            bool ok_1t = true;
             for (size_t c_idx = 0u; c_idx < num_chunks; ++c_idx) {
-                if (!fn(c_idx, slab_a, slab_b, 0u, 1u, nullptr, StageCtx{})) return false;
+                if (!fn(c_idx, slab_a, slab_b, 0u, 1u, nullptr, StageCtx{})) {
+                    ok_1t = false;
+                    break;
+                }
             }
             if (eff_nt && kt->sfence) kt->sfence();
-            return true;
+            return ok_1t;
         }
         const uint32_t pool_ccds = pool->num_active_ccds();
         const uint32_t p_threads = pool->num_threads();
@@ -12435,6 +12439,7 @@ struct Regime2BTowerLCH32::Impl {
         }
 
         // 1. All full 128 B packet strips.
+        bool ok_worker = true;
         for (size_t slice_off = 0u; slice_off < c.full_128; slice_off += size_t{128u}) {
             const size_t src_off = c.data_base_off + slice_off;
             if (c.can_s128_defer) {
@@ -12445,24 +12450,33 @@ struct Regime2BTowerLCH32::Impl {
             } else {
                 encode_priv_s128_general(c, src_off, blk_b, blk_e, acc_w, tmp_w);
             }
-            if (!barrier_sync_r2b32(c.reduce_bar)) return false;
+            if (!barrier_sync_r2b32(c.reduce_bar)) {
+                ok_worker = false;
+                break;
+            }
             for (size_t step = 1u; step < c.W; step <<= 1u) {
                 if ((wid % (size_t{2u} * step)) == 0u && (wid + step) < c.W) {
                     kt->xor_mem(acc_w, acc_for(wid + step), c.slab_b);
                 }
-                if (!barrier_sync_r2b32(c.reduce_bar)) return false;
+                if (!barrier_sync_r2b32(c.reduce_bar)) {
+                    ok_worker = false;
+                    break;
+                }
             }
+            if (!ok_worker) break;
             if (wid == 0u) {
                 encode_priv_finish_128(c, slice_off);
             }
         }
 
         // 2. Optional trailing 64 B quarter-lane tail (e.g. S = 64, 192, 320, ...).
-        if (c.tail_64 != 0u) {
-            if (!encode_priv_tail64(c, wid, blk_b, blk_e, acc_w, tmp_w)) return false;
+        if (ok_worker && c.tail_64 != 0u) {
+            if (!encode_priv_tail64(c, wid, blk_b, blk_e, acc_w, tmp_w)) {
+                ok_worker = false;
+            }
         }
         if (wid == 0u && c.eff_nt && kt->sfence != nullptr) kt->sfence();
-        return true;
+        return ok_worker;
     }
 
     bool encode_high_private_reduce(R2b32PtrSlice data_shards,
@@ -12538,8 +12552,8 @@ struct Regime2BTowerLCH32::Impl {
             (reinterpret_cast<uintptr_t>(priv_buf) + (kBarAlign - 1u)) & ~(kBarAlign - 1u);
         const uintptr_t ctx_addr =
             (bar_addr + sizeof(SpinBarrier) + (kCtxAlign - 1u)) & ~(kCtxAlign - 1u);
-        auto* reduce_bar = new (reinterpret_cast<void*>(bar_addr)) SpinBarrier(static_cast<uint32_t>(W));
-        reduce_bar->set_owner_pool(pool);
+        auto* reduce_bar = new (reinterpret_cast<void*>(bar_addr))
+            SpinBarrier(static_cast<uint32_t>(W), pool);
         auto* pctx = new (reinterpret_cast<void*>(ctx_addr)) PrivReduceCtx{
             data_shards, data_base_off, parity_shards, parity_base_off, &ws, priv_buf,
             worker_bytes, slab_b, slab64_b, full_128, tail_64, total_data_blks, W, blks_per_grp,

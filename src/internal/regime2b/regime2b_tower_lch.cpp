@@ -2644,20 +2644,20 @@ struct Regime2BTowerLCH::Impl {
         return true;
     }
 
-    // Cache-oblivious zero-copy IFFT reading caller shard pointers directly at leaves!
-    void ifft_serial_rec_from_ptrs(uint8_t* dst,
-                                   R2bPtrSlice base_ptrs,
-                                   const uint8_t* skip_mask,
-                                   uint32_t valid_count,
-                                   uint32_t local_off,
-                                   size_t byte_off,
-                                   uint32_t q,
-                                   uint32_t shift,
-                                   size_t stride,
-                                   uint32_t in_lim,
-                                   uint8_t ptr_load_mode = 0u) const noexcept {
-        if (in_lim == 0) return;
-        if (q == 0) {
+    CHEETAH_NOINLINE void ifft_leaf_from_ptrs(uint8_t* dst,
+                                              R2bPtrSlice base_ptrs,
+                                              const uint8_t* skip_mask,
+                                              uint32_t valid_count,
+                                              uint32_t local_off,
+                                              size_t byte_off,
+                                              uint32_t q,
+                                              uint32_t shift,
+                                              size_t stride,
+                                              uint32_t step,
+                                              bool use_f4,
+                                              bool all_sub,
+                                              uint8_t ptr_load_mode) const noexcept {
+        if (q == 0u) {
             const uint8_t* p = (local_off < valid_count && (!skip_mask || skip_mask[local_off] == 0u))
                                    ? base_ptrs.get(local_off)
                                    : nullptr;
@@ -2669,130 +2669,206 @@ struct Regime2BTowerLCH::Impl {
             return;
         }
         const uint32_t size = uint32_t{1} << q;
-        if (in_lim < size) {
-            const uint32_t half = size >> 1;
-            const uint32_t st = q - 1u;
-            const TowerTwiddle& tw = stage_tw[st][shift >> (st + 1u)];
-            if (in_lim <= half) {
-                ifft_serial_rec_from_ptrs(dst, base_ptrs, skip_mask, valid_count, local_off,
-                                          byte_off, q - 1u, shift, stride, in_lim, ptr_load_mode);
-                for (uint32_t i = 0; i < half; ++i) {
-                    tower_r2_inv_zero_hi_gfni(dst + static_cast<size_t>(i) * stride,
-                                              dst + static_cast<size_t>(i + half) * stride,
-                                              tw, alpha, stride);
-                }
-            } else {
-                ifft_serial_rec_from_ptrs(dst, base_ptrs, skip_mask, valid_count, local_off,
-                                          byte_off, q - 1u, shift, stride, half, ptr_load_mode);
-                ifft_serial_rec_from_ptrs(dst + static_cast<size_t>(half) * stride, base_ptrs,
-                                          skip_mask, valid_count, local_off + half, byte_off,
-                                          q - 1u, shift + half, stride, in_lim - half,
-                                          ptr_load_mode);
-                for (uint32_t i = 0; i < half; ++i) {
-                    tower_r2_inv_gfni(dst + static_cast<size_t>(i) * stride,
-                                      dst + static_cast<size_t>(i + half) * stride,
-                                      tw, stride, pf_bytes, unroll);
-                }
-            }
-            return;
-        }
-
-        uint32_t step = 1u;
-        bool use_f4 = false;
-        bool all_sub = false;
-        choose_step(q, shift, step, use_f4, all_sub);
-        if (q == step) {
-            if (q == 3u && ptr_load_mode == 2u) {
-                const uint32_t next_off = local_off + 8u;
-                if (next_off < valid_count) {
-                    const uint32_t pf_n = std::min<uint32_t>(8u, valid_count - next_off);
-                    const size_t pf_lim = std::min<size_t>(stride, 256u);
-                    for (uint32_t k = 0u; k < pf_n; ++k) {
-                        const uint32_t idx = next_off + k;
-                        if (skip_mask && skip_mask[idx] != 0u) continue;
-                        const uint8_t* p = base_ptrs.get(idx);
-                        if (!p) continue;
-                        const uint8_t* pb = p + byte_off;
-                        for (size_t o = 0u; o < pf_lim; o += 64u) {
+        if (q == 3u && ptr_load_mode == 2u) {
+            const uint32_t next_off = local_off + 8u;
+            if (next_off < valid_count) {
+                const uint32_t pf_n = std::min<uint32_t>(8u, valid_count - next_off);
+                const size_t pf_lim = std::min<size_t>(stride, 256u);
+                for (uint32_t k = 0u; k < pf_n; ++k) {
+                    const uint32_t idx = next_off + k;
+                    if (skip_mask && skip_mask[idx] != 0u) continue;
+                    const uint8_t* p = base_ptrs.get(idx);
+                    if (!p) continue;
+                    const uint8_t* pb = p + byte_off;
+                    for (size_t o = 0u; o < pf_lim; o += 64u) {
 #if defined(__GNUC__) || defined(__clang__)
-                            __builtin_prefetch(pb + o, 0, 1);
+                        __builtin_prefetch(pb + o, 0, 1);
 #elif defined(_MSC_VER)
-                            _mm_prefetch(reinterpret_cast<const char*>(pb + o), _MM_HINT_T2);
+                        _mm_prefetch(reinterpret_cast<const char*>(pb + o), _MM_HINT_T2);
 #endif
-                        }
                     }
                 }
             }
-            if (q == 3u && all_sub && ptr_load_mode != 1u) {
-                const uint8_t* s8[8];
-                const uint8_t pmask =
-                    resolve_src_ptrs(base_ptrs, skip_mask, valid_count, local_off, byte_off, 8u, s8);
-                const uint8_t tw7[7] = {
-                    stage_tw[2][shift >> 3].k0,
-                    stage_tw[1][shift >> 2].k0,
-                    stage_tw[1][(shift + 4u) >> 2].k0,
-                    stage_tw[0][shift >> 1].k0,
-                    stage_tw[0][(shift + 2u) >> 1].k0,
-                    stage_tw[0][(shift + 4u) >> 1].k0,
-                    stage_tw[0][(shift + 6u) >> 1].k0,
-                };
-                sub_r8_inv_from_ptrs_gfni(dst, stride, s8, pmask, tw7, stride);
-                return;
-            }
-#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
-            if (q == 3u && ptr_load_mode != 1u) {
-                const uint8_t* s8[8];
-                const uint8_t pmask =
-                    resolve_src_ptrs(base_ptrs, skip_mask, valid_count, local_off, byte_off, 8u, s8);
-                const TowerTwiddle tw7[7] = {
-                    stage_tw[2][shift >> 3],
-                    stage_tw[1][shift >> 2],
-                    stage_tw[1][(shift + 4u) >> 2],
-                    stage_tw[0][shift >> 1],
-                    stage_tw[0][(shift + 2u) >> 1],
-                    stage_tw[0][(shift + 4u) >> 1],
-                    stage_tw[0][(shift + 6u) >> 1],
-                };
-                tower_r8_inv_from_ptrs_gfni(dst, stride, s8, pmask, tw7, stride);
-                return;
-            }
-#endif
-            if (q == 2u && all_sub && !use_f4) {
-                const uint8_t* s4[4];
-                const uint8_t pmask =
-                    resolve_src_ptrs(base_ptrs, skip_mask, valid_count, local_off, byte_off, 4u, s4);
-                const uint8_t m02 = stage_tw[1][shift >> 2].k0;
-                const uint8_t m01 = stage_tw[0][shift >> 1].k0;
-                const uint8_t m23 = stage_tw[0][(shift + 2u) >> 1].k0;
-                sub_r4_cantor_inv_from_ptrs_gfni(dst, stride, s4, pmask, m02, m01, m23, stride);
-                return;
-            }
-            // Small / cold-MT leaf: copy leaf rows sequentially into L1d then run top step in-place.
-            for (uint32_t k = 0; k < size; ++k) {
-                const uint32_t idx = local_off + k;
-                const uint8_t* p = (idx < valid_count && (!skip_mask || skip_mask[idx] == 0u))
-                                       ? base_ptrs.get(idx)
-                                       : nullptr;
-                if (p != nullptr) {
-                    copy_mem_avx2(dst + static_cast<size_t>(k) * stride,
-                                  p + byte_off, stride);
-                } else {
-                    std::memset(dst + static_cast<size_t>(k) * stride, 0, stride);
-                }
-            }
-            exec_top_ifft_step(dst, q, shift, stride, step, use_f4, all_sub);
+        }
+        if (q == 3u && all_sub && ptr_load_mode != 1u) {
+            const uint8_t* s8[8];
+            const uint8_t pmask =
+                resolve_src_ptrs(base_ptrs, skip_mask, valid_count, local_off, byte_off, 8u, s8);
+            const uint8_t tw7[7] = {
+                stage_tw[2][shift >> 3].k0,
+                stage_tw[1][shift >> 2].k0,
+                stage_tw[1][(shift + 4u) >> 2].k0,
+                stage_tw[0][shift >> 1].k0,
+                stage_tw[0][(shift + 2u) >> 1].k0,
+                stage_tw[0][(shift + 4u) >> 1].k0,
+                stage_tw[0][(shift + 6u) >> 1].k0,
+            };
+            sub_r8_inv_from_ptrs_gfni(dst, stride, s8, pmask, tw7, stride);
             return;
         }
-
-        const uint32_t sub_q = q - step;
-        const uint32_t sub_sz = uint32_t{1} << sub_q;
-        const uint32_t num_sub = uint32_t{1} << step;
-        for (uint32_t s = 0; s < num_sub; ++s) {
-            ifft_serial_rec_from_ptrs(dst + static_cast<size_t>(s * sub_sz) * stride, base_ptrs,
-                                      skip_mask, valid_count, local_off + s * sub_sz, byte_off,
-                                      sub_q, shift + s * sub_sz, stride, sub_sz, ptr_load_mode);
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+        if (q == 3u && ptr_load_mode != 1u) {
+            const uint8_t* s8[8];
+            const uint8_t pmask =
+                resolve_src_ptrs(base_ptrs, skip_mask, valid_count, local_off, byte_off, 8u, s8);
+            const TowerTwiddle tw7[7] = {
+                stage_tw[2][shift >> 3],
+                stage_tw[1][shift >> 2],
+                stage_tw[1][(shift + 4u) >> 2],
+                stage_tw[0][shift >> 1],
+                stage_tw[0][(shift + 2u) >> 1],
+                stage_tw[0][(shift + 4u) >> 1],
+                stage_tw[0][(shift + 6u) >> 1],
+            };
+            tower_r8_inv_from_ptrs_gfni(dst, stride, s8, pmask, tw7, stride);
+            return;
+        }
+#endif
+        if (q == 2u && all_sub && !use_f4) {
+            const uint8_t* s4[4];
+            const uint8_t pmask =
+                resolve_src_ptrs(base_ptrs, skip_mask, valid_count, local_off, byte_off, 4u, s4);
+            const uint8_t m02 = stage_tw[1][shift >> 2].k0;
+            const uint8_t m01 = stage_tw[0][shift >> 1].k0;
+            const uint8_t m23 = stage_tw[0][(shift + 2u) >> 1].k0;
+            sub_r4_cantor_inv_from_ptrs_gfni(dst, stride, s4, pmask, m02, m01, m23, stride);
+            return;
+        }
+        // Small / cold-MT leaf: copy leaf rows sequentially into L1d then run top step in-place.
+        for (uint32_t k = 0; k < size; ++k) {
+            const uint32_t idx = local_off + k;
+            const uint8_t* p = (idx < valid_count && (!skip_mask || skip_mask[idx] == 0u))
+                                   ? base_ptrs.get(idx)
+                                   : nullptr;
+            if (p != nullptr) {
+                copy_mem_avx2(dst + static_cast<size_t>(k) * stride,
+                              p + byte_off, stride);
+            } else {
+                std::memset(dst + static_cast<size_t>(k) * stride, 0, stride);
+            }
         }
         exec_top_ifft_step(dst, q, shift, stride, step, use_f4, all_sub);
+    }
+
+    // Iterative cache-oblivious zero-copy IFFT reading caller shard pointers directly at leaves
+    // (0 recursion frames, bounded 18-slot explicit stack for q <= 16).
+    void ifft_serial_rec_from_ptrs(uint8_t* dst,
+                                   R2bPtrSlice base_ptrs,
+                                   const uint8_t* skip_mask,
+                                   uint32_t valid_count,
+                                   uint32_t local_off,
+                                   size_t byte_off,
+                                   uint32_t q,
+                                   uint32_t shift,
+                                   size_t stride,
+                                   uint32_t in_lim,
+                                   uint8_t ptr_load_mode = 0u) const noexcept {
+        if (in_lim == 0u || q > 16u) return;
+        struct Frame {
+            uint8_t* dst;
+            uint32_t local_off;
+            uint32_t q;
+            uint32_t shift;
+            uint32_t in_lim;
+            uint8_t  step;
+            uint8_t  child_idx;
+            uint8_t  mode;
+            uint8_t  flags;
+        };
+        Frame frames[18];
+        uint32_t sp = 0u;
+        frames[sp++] = {dst, local_off, q, shift, in_lim, 0u, 0u, 0u, 0u};
+        while (sp > 0u) {
+            Frame& fr = frames[sp - 1u];
+            if (fr.mode == 0u) {
+                if (fr.q == 0u) {
+                    ifft_leaf_from_ptrs(fr.dst, base_ptrs, skip_mask, valid_count, fr.local_off,
+                                        byte_off, 0u, fr.shift, stride, 0u, false, false,
+                                        ptr_load_mode);
+                    --sp;
+                    continue;
+                }
+                const uint32_t size = uint32_t{1} << fr.q;
+                if (fr.in_lim < size) {
+                    const uint32_t half = size >> 1;
+                    if (fr.in_lim <= half) {
+                        fr.mode = 1u;
+                        frames[sp++] = {fr.dst, fr.local_off, fr.q - 1u, fr.shift, fr.in_lim,
+                                        0u, 0u, 0u, 0u};
+                    } else {
+                        fr.mode = 2u;
+                        fr.child_idx = 1u;
+                        frames[sp++] = {fr.dst, fr.local_off, fr.q - 1u, fr.shift, half,
+                                        0u, 0u, 0u, 0u};
+                    }
+                    continue;
+                }
+                uint32_t step = 1u;
+                bool use_f4 = false;
+                bool all_sub = false;
+                choose_step(fr.q, fr.shift, step, use_f4, all_sub);
+                if (fr.q == step) {
+                    ifft_leaf_from_ptrs(fr.dst, base_ptrs, skip_mask, valid_count, fr.local_off,
+                                        byte_off, fr.q, fr.shift, stride, step, use_f4, all_sub,
+                                        ptr_load_mode);
+                    --sp;
+                    continue;
+                }
+                fr.mode = 3u;
+                fr.step = static_cast<uint8_t>(step);
+                fr.flags = static_cast<uint8_t>((use_f4 ? 1u : 0u) | (all_sub ? 2u : 0u));
+                fr.child_idx = 1u;
+                const uint32_t sub_q = fr.q - step;
+                const uint32_t sub_sz = uint32_t{1} << sub_q;
+                frames[sp++] = {fr.dst, fr.local_off, sub_q, fr.shift, sub_sz, 0u, 0u, 0u, 0u};
+                continue;
+            }
+            if (fr.mode == 1u) {
+                const uint32_t st = fr.q - 1u;
+                const uint32_t half = uint32_t{1} << st;
+                const TowerTwiddle& tw = stage_tw[st][fr.shift >> (st + 1u)];
+                for (uint32_t i = 0; i < half; ++i) {
+                    tower_r2_inv_zero_hi_gfni(fr.dst + static_cast<size_t>(i) * stride,
+                                              fr.dst + static_cast<size_t>(i + half) * stride,
+                                              tw, alpha, stride);
+                }
+                --sp;
+                continue;
+            }
+            if (fr.mode == 2u) {
+                const uint32_t st = fr.q - 1u;
+                const uint32_t half = uint32_t{1} << st;
+                if (fr.child_idx == 1u) {
+                    fr.child_idx = 2u;
+                    frames[sp++] = {fr.dst + static_cast<size_t>(half) * stride,
+                                    fr.local_off + half, fr.q - 1u, fr.shift + half,
+                                    fr.in_lim - half, 0u, 0u, 0u, 0u};
+                    continue;
+                }
+                const TowerTwiddle& tw = stage_tw[st][fr.shift >> (st + 1u)];
+                for (uint32_t i = 0; i < half; ++i) {
+                    tower_r2_inv_gfni(fr.dst + static_cast<size_t>(i) * stride,
+                                      fr.dst + static_cast<size_t>(i + half) * stride,
+                                      tw, stride, pf_bytes, unroll);
+                }
+                --sp;
+                continue;
+            }
+            const uint32_t step = fr.step;
+            const uint32_t num_sub = uint32_t{1} << step;
+            if (fr.child_idx < num_sub) {
+                const uint32_t s = fr.child_idx++;
+                const uint32_t sub_q = fr.q - step;
+                const uint32_t sub_sz = uint32_t{1} << sub_q;
+                frames[sp++] = {fr.dst + static_cast<size_t>(s * sub_sz) * stride,
+                                fr.local_off + s * sub_sz, sub_q, fr.shift + s * sub_sz,
+                                sub_sz, 0u, 0u, 0u, 0u};
+                continue;
+            }
+            exec_top_ifft_step(fr.dst, fr.q, fr.shift, stride, step,
+                               (fr.flags & 1u) != 0u, (fr.flags & 2u) != 0u);
+            --sp;
+        }
     }
 
     // Cooperative final-stage XOR-acc variants for Hybrid2DCCD / ButterflyParallel.
@@ -4050,61 +4126,101 @@ struct Regime2BTowerLCH::Impl {
                                        uint32_t cur_shift,
                                        size_t stride,
                                        uint32_t in_lim) const noexcept {
+        if (cur_q > 16u || q_dim > cur_q) return;
         const uint32_t q_sz = uint32_t{1} << q_dim;
-        if (in_lim == 0u) {
-            std::memset(dst, 0, static_cast<size_t>(q_sz) * stride);
-            return;
-        }
-        if (cur_q == q_dim) {
-            ifft_serial_rec_from_ptrs(dst, base_ptrs, skip_mask, valid_count, local_off, byte_off,
-                                      q_dim, cur_shift, stride, in_lim);
-            return;
-        }
-        const uint32_t st = cur_q - 1u;
-        const uint32_t half = uint32_t{1} << st;
-        const uint16_t raw_w = static_cast<uint16_t>(
-            stage_tw_raw[st][cur_shift >> (st + 1u)] ^ static_cast<uint16_t>((cur_shift >> st) & 1u));
-        if (in_lim <= half) {
-            if (raw_w == 1u) {
-                std::memset(dst, 0, static_cast<size_t>(q_sz) * stride);
-                return;
+        const size_t q_bytes = static_cast<size_t>(q_sz) * stride;
+        struct CroppedFrame {
+            uint8_t* dst;
+            uint8_t* scratch;
+            uint32_t local_off;
+            uint32_t cur_q;
+            uint32_t cur_shift;
+            uint32_t in_lim;
+            uint16_t raw_w;
+            uint8_t  stage;
+        };
+        CroppedFrame st_frames[18];
+        uint32_t sp = 0u;
+        st_frames[sp++] = {dst, scratch, local_off, cur_q, cur_shift, in_lim, 0u, 0u};
+        while (sp > 0u) {
+            CroppedFrame& fr = st_frames[sp - 1u];
+            if (fr.stage == 0u) {
+                if (fr.in_lim == 0u) {
+                    std::memset(fr.dst, 0, q_bytes);
+                    --sp;
+                    continue;
+                }
+                if (fr.cur_q == q_dim) {
+                    ifft_serial_rec_from_ptrs(fr.dst, base_ptrs, skip_mask, valid_count,
+                                              fr.local_off, byte_off, q_dim, fr.cur_shift,
+                                              stride, fr.in_lim);
+                    --sp;
+                    continue;
+                }
+                const uint32_t st = fr.cur_q - 1u;
+                const uint32_t half = uint32_t{1} << st;
+                const uint16_t raw_w = static_cast<uint16_t>(
+                    stage_tw_raw[st][fr.cur_shift >> (st + 1u)] ^
+                    static_cast<uint16_t>((fr.cur_shift >> st) & 1u));
+                if (fr.in_lim <= half) {
+                    if (raw_w == 1u) {
+                        std::memset(fr.dst, 0, q_bytes);
+                        --sp;
+                        continue;
+                    }
+                    if (raw_w == 0u) {
+                        fr.cur_q -= 1u;
+                        continue;
+                    }
+                    fr.raw_w = raw_w;
+                    fr.stage = 1u;
+                    st_frames[sp++] = {fr.dst, fr.scratch, fr.local_off, fr.cur_q - 1u,
+                                       fr.cur_shift, fr.in_lim, 0u, 0u};
+                    continue;
+                }
+                if (raw_w == 0u) {
+                    fr.cur_q -= 1u;
+                    fr.in_lim = half;
+                    continue;
+                }
+                if (raw_w == 1u) {
+                    fr.local_off += half;
+                    fr.cur_q -= 1u;
+                    fr.cur_shift ^= half;
+                    fr.in_lim -= half;
+                    continue;
+                }
+                fr.raw_w = raw_w;
+                fr.stage = 2u;
+                st_frames[sp++] = {fr.dst, fr.scratch + q_bytes, fr.local_off, fr.cur_q - 1u,
+                                   fr.cur_shift, half, 0u, 0u};
+                continue;
             }
-            ifft_cropped_serial_from_ptrs(dst, scratch, base_ptrs, skip_mask, valid_count,
-                                          local_off, byte_off, cur_q - 1u, q_dim, cur_shift, stride,
-                                          in_lim);
-            if (raw_w != 0u) {
-                const TowerTwiddle tw_1m = make_tower_twiddle_fast(static_cast<uint16_t>(raw_w ^ 1u));
+            if (fr.stage == 1u) {
+                const TowerTwiddle tw_1m =
+                    make_tower_twiddle_fast(static_cast<uint16_t>(fr.raw_w ^ 1u));
                 for (uint32_t i = 0u; i < q_sz; ++i) {
-                    uint8_t* row = dst + static_cast<size_t>(i) * stride;
+                    uint8_t* row = fr.dst + static_cast<size_t>(i) * stride;
                     tower_scale_mem_gfni(row, row, tw_1m, stride);
                 }
+                --sp;
+                continue;
             }
-            return;
-        }
-        if (raw_w == 0u) {
-            ifft_cropped_serial_from_ptrs(dst, scratch, base_ptrs, skip_mask, valid_count,
-                                          local_off, byte_off, cur_q - 1u, q_dim, cur_shift, stride,
-                                          half);
-            return;
-        }
-        if (raw_w == 1u) {
-            ifft_cropped_serial_from_ptrs(dst, scratch, base_ptrs, skip_mask, valid_count,
-                                          local_off + half, byte_off, cur_q - 1u, q_dim,
-                                          cur_shift ^ half, stride, in_lim - half);
-            return;
-        }
-        uint8_t* r_dst = scratch;
-        uint8_t* next_scratch = scratch + static_cast<size_t>(q_sz) * stride;
-        ifft_cropped_serial_from_ptrs(dst, next_scratch, base_ptrs, skip_mask, valid_count,
-                                      local_off, byte_off, cur_q - 1u, q_dim, cur_shift, stride,
-                                      half);
-        ifft_cropped_serial_from_ptrs(r_dst, next_scratch, base_ptrs, skip_mask, valid_count,
-                                      local_off + half, byte_off, cur_q - 1u, q_dim,
-                                      cur_shift ^ half, stride, in_lim - half);
-        const TowerTwiddle tw = make_tower_twiddle_fast(raw_w);
-        for (uint32_t i = 0u; i < q_sz; ++i) {
-            tower_r2_inv_lo_only_gfni(dst + static_cast<size_t>(i) * stride,
-                                      r_dst + static_cast<size_t>(i) * stride, tw, stride);
+            if (fr.stage == 2u) {
+                const uint32_t st = fr.cur_q - 1u;
+                const uint32_t half = uint32_t{1} << st;
+                fr.stage = 3u;
+                st_frames[sp++] = {fr.scratch, fr.scratch + q_bytes, fr.local_off + half,
+                                   fr.cur_q - 1u, fr.cur_shift ^ half, fr.in_lim - half, 0u, 0u};
+                continue;
+            }
+            const TowerTwiddle tw = make_tower_twiddle_fast(fr.raw_w);
+            for (uint32_t i = 0u; i < q_sz; ++i) {
+                tower_r2_inv_lo_only_gfni(fr.dst + static_cast<size_t>(i) * stride,
+                                          fr.scratch + static_cast<size_t>(i) * stride,
+                                          tw, stride);
+            }
+            --sp;
         }
     }
 
@@ -4829,10 +4945,8 @@ struct Regime2BTowerLCH::Impl {
                 const bool need_third_buf =
                     (blks_per_grp >= 2u) && (K > (uint32_t{1u} << grp_bits));
                 const size_t num_bufs = need_third_buf ? size_t{3u} : size_t{2u};
-                const size_t ptr_prefix =
-                    (M > 16u) ? align64(static_cast<size_t>(M) * sizeof(uint8_t*)) : size_t{0u};
                 const size_t num_pkts64 = bulk_phys >> 6u;
-                size_t defer_need = 0u;
+                size_t defer_slabs = 0u;
                 if (strategy != ParallelStrategy::SingleThread && num_threads_hint > 1u &&
                     need_third_buf && num_pkts64 >= 2u) {
                     const uint64_t total_work =
@@ -4842,23 +4956,24 @@ struct Regime2BTowerLCH::Impl {
                     const size_t want_workers = std::min<size_t>(
                         {static_cast<size_t>(num_threads_hint), num_pkts64, max_work_workers});
                     if (want_workers >= 2u) {
-                        size_t per_w = 0u, all_w = 0u;
+                        size_t per_w = 0u;
                         if (!checked_mul_sz(num_bufs * static_cast<size_t>(block), size_t{256u}, per_w) ||
-                            !checked_mul_sz(want_workers, per_w, all_w) ||
-                            !checked_add_sz(ptr_prefix, all_w, defer_need)) {
+                            !checked_mul_sz(want_workers, per_w, defer_slabs)) {
                             return kWorkspaceOverflow;
                         }
                     }
                 }
-                if (defer_need == 0u) {
-                    size_t w1t = 0u;
-                    if (!checked_mul_sz(num_bufs * static_cast<size_t>(block), size_t{64u}, w1t) ||
-                        !checked_add_sz(ptr_prefix, w1t, defer_need)) {
+                if (defer_slabs == 0u) {
+                    if (!checked_mul_sz(num_bufs * static_cast<size_t>(block), size_t{64u}, defer_slabs)) {
                         return kWorkspaceOverflow;
                     }
                 }
-                if (defer_need > total) {
-                    total = defer_need;
+                size_t defer_total = 0u;
+                if (!checked_add_sz(meta, defer_slabs, defer_total)) {
+                    return kWorkspaceOverflow;
+                }
+                if (defer_total > total) {
+                    total = defer_total;
                 }
             }
         }
@@ -4998,7 +5113,7 @@ struct Regime2BTowerLCH::Impl {
                         const size_t len = std::min(tile, bulk_bytes - off);
                         if (!tile_fn(slab_base, off, len, lt, ts, ctx.global_barrier,
                                      static_cast<const ShardTailLayout*>(nullptr))) {
-                            return;
+                            break;
                         }
                     }
                     finish_nt();
@@ -5028,7 +5143,7 @@ struct Regime2BTowerLCH::Impl {
                         const size_t len = std::min(tile, bulk_bytes - off);
                         if (!tile_fn(slab, off, len, lt, ts, ctx.ccd_barrier,
                                      static_cast<const ShardTailLayout*>(nullptr))) {
-                            return;
+                            break;
                         }
                     }
                     finish_nt();
@@ -5241,7 +5356,7 @@ struct Regime2BTowerLCH::Impl {
                 }
             }
         }
-        const size_t res_prefix = align64(reserved_ws_prefix);
+        const size_t res_prefix = std::max(meta, align64(reserved_ws_prefix));
         const size_t req = required_workspace_bytes(shard_bytes);
         const size_t raw_cap =
             (req >= meta + min_sb && req < workspace.capacity_bytes())
@@ -7446,6 +7561,7 @@ struct Regime2BTowerLCH::Impl {
                 const size_t len = std::min(tile, bulk_bytes - off);
                 const size_t sub_bytes = avail - static_cast<size_t>(q) * len;
                 if (!run_high_alg5_tile_body(tc, slab_base, off, len, 0u, 1u, nullptr, sub_bytes, nullptr)) {
+                    if (tc.eff_nt) sfence_x86();
                     return static_cast<int>(CodecStatus::InternalError);
                 }
             }

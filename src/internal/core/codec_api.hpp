@@ -967,6 +967,11 @@ private:
     return true;
 }
 
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+inline namespace detail_ws_exc {
+#else
+inline namespace detail_ws_noexc {
+#endif
 inline CodecWorkspace make_workspace(const IErasureCodec& codec,
                                      size_t shard_bytes,
                                      bool use_hugepage = true,
@@ -981,6 +986,7 @@ inline CodecWorkspace make_workspace(const IErasureCodec& codec,
     }
     return ws;
 }
+}  // inline namespace detail_ws_exc / detail_ws_noexc
 
 inline const char* to_string(CodecFamily f) noexcept {
     switch (f) {

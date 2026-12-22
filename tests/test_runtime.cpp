@@ -1862,6 +1862,7 @@ void test_wave1_c2a_zero_ws_growth_and_reusable_plan() {
                     sc_forced.parallel_strategy = ParallelStrategy::ShardChunkParallel;
                 }
                 auto port_forced = portable::make_portable_codec(sc_forced, CHEETAH_ISA_SCALAR);
+                CHECK_KEEP_GOING(port_forced != nullptr && port_forced->init_valid());
                 if (port_forced && port_forced->init_valid()) {
                     CHECK_KEEP_GOING(port_forced->workspace_bytes(1048576u) <=
                                      port_forced->workspace_bytes(65536u));
@@ -1869,14 +1870,29 @@ void test_wave1_c2a_zero_ws_growth_and_reusable_plan() {
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
                 if (cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI)) {
                     std::unique_ptr<IErasureCodec> simd_forced;
-                    if (sc_forced.family == CodecFamily::Regime1_LCH_GF256) {
+                    bool expect_simd_forced = false;
+                    if (sc_forced.family == CodecFamily::Regime0_AffineGFNI &&
+                        sc_forced.symbol_bits == 8u) {
+                        simd_forced = std::make_unique<Regime0DirectGF256>(sc_forced.N, sc_forced.K, sc_forced.chunk_bytes);
+                        expect_simd_forced = true;
+                    } else if (sc_forced.family == CodecFamily::Regime0_AffineGFNI &&
+                               sc_forced.symbol_bits == 16u) {
+                        simd_forced = std::make_unique<Regime0DirectGF65536>(sc_forced.N, sc_forced.K, kDefaultTowerAlpha, true, sc_forced.chunk_bytes);
+                        expect_simd_forced = true;
+                    } else if (sc_forced.family == CodecFamily::Regime1_LCH_GF256) {
                         simd_forced = make_regime1_codec(sc_forced);
-                    } else if (sc_forced.family == CodecFamily::Regime2B_TowerLCH && sc_forced.symbol_bits == 16u) {
+                        expect_simd_forced = true;
+                    } else if (sc_forced.family == CodecFamily::Regime2B_TowerLCH &&
+                               sc_forced.symbol_bits == 16u) {
                         simd_forced = make_regime2b_codec(sc_forced);
+                        expect_simd_forced = true;
                     }
-                    if (simd_forced && simd_forced->init_valid()) {
-                        CHECK_KEEP_GOING(simd_forced->workspace_bytes(1048576u) <=
-                                         simd_forced->workspace_bytes(65536u));
+                    if (expect_simd_forced) {
+                        CHECK_KEEP_GOING(simd_forced != nullptr && simd_forced->init_valid());
+                        if (simd_forced && simd_forced->init_valid()) {
+                            CHECK_KEEP_GOING(simd_forced->workspace_bytes(1048576u) <=
+                                             simd_forced->workspace_bytes(65536u));
+                        }
                     }
                 }
 #endif
@@ -5487,6 +5503,15 @@ int run_ch_r7_p1_01_earlier_child_handler_test() {
 // ============================================================================
 // 15. ARM64 3-Tier HWCAP Evaluator Matrix & Runtime Page-Size Buffer Tests
 // ============================================================================
+struct NonTrivialTemplateCopy {
+    uint32_t v = 0u;
+    NonTrivialTemplateCopy() noexcept = default;
+    NonTrivialTemplateCopy(NonTrivialTemplateCopy&) = delete;
+    template <typename U>
+    NonTrivialTemplateCopy(const U&) noexcept : v(99u) {}
+    NonTrivialTemplateCopy& operator=(const NonTrivialTemplateCopy&) noexcept = default;
+};
+
 void test_arm64_hwcap_tiers_and_64k_pages() {
     std::printf("[15/15] ARM64 3-tier HWCAP evaluator & runtime page-size allocator...\n");
 
@@ -5673,12 +5698,32 @@ void test_arm64_hwcap_tiers_and_64k_pages() {
         // Reallocating self-push of nv[0] when size == capacity!
         CHECK(nv.try_push_back(nv[0]));
         CHECK(nv.size() == 3u && nv[0] == 0x11223344u && nv[1] == 0x55667788u && nv[2] == 0x11223344u);
-        // Self-slice copy_from_span (overlapping subrange both in-place and across growth)
+        // In-place overlapping self-slice copy_from_span (memmove path when len <= cap)
         CHECK(nv.copy_from_span(nv.span().subspan(1u, 2u)));
         CHECK(nv.size() == 2u && nv[0] == 0x55667788u && nv[1] == 0x11223344u);
         CHECK(nv.copy_from_span(nv.span()));
         CHECK(nv.size() == 2u && nv[0] == 0x55667788u && nv[1] == 0x11223344u);
-        // R3-P0-04: Non-zero default member initializers (ThreadContext) & over-aligned rejection!
+        // Explicit trivial copy constructor support + non-trivially-copy-constructible rejection!
+        struct ExplicitTrivialCopy {
+            uint32_t v = 7u;
+            ExplicitTrivialCopy() noexcept = default;
+            explicit ExplicitTrivialCopy(const ExplicitTrivialCopy&) noexcept = default;
+            ExplicitTrivialCopy& operator=(const ExplicitTrivialCopy&) noexcept = default;
+        };
+        static_assert(cheetah_core::kNothrowVecElement<ExplicitTrivialCopy>);
+        NothrowVec<ExplicitTrivialCopy> ev;
+        ExplicitTrivialCopy e0{};
+        e0.v = 42u;
+        CHECK(ev.try_push_back(e0));
+        CHECK(ev.try_assign(3u, ev[0]));
+        CHECK(ev.size() == 3u && ev[2].v == 42u);
+
+        static_assert(std::is_trivially_copyable_v<NonTrivialTemplateCopy>);
+        static_assert(std::is_nothrow_copy_constructible_v<NonTrivialTemplateCopy>);
+        static_assert(!std::is_trivially_copy_constructible_v<NonTrivialTemplateCopy>);
+        static_assert(!cheetah_core::kNothrowVecElement<NonTrivialTemplateCopy>);
+
+        // Non-zero default member initializers (ThreadContext) & over-aligned rejection!
         NothrowVec<cheetah_core::ThreadContext> tv;
         CHECK(tv.try_resize(2u));
         CHECK(tv[0].num_threads == 1u && tv[0].num_active_ccds == 1u && tv[0].ccd_team_size == 1u);
@@ -5761,24 +5806,67 @@ void test_arm64_hwcap_tiers_and_64k_pages() {
         }
         PinnedThreadPool two_ccd_pool(syn_cpus, &syn2, /*pin_caller_thread=*/false);
         CHECK(two_ccd_pool.num_threads() == 4u);
-        // On CCD 0, local_tid 0 aborts its ccd_barrier while CCD 1 threads wait at their own ccd_barrier:
-        // cross-pool abort_barriers() MUST wake CCD 1 immediately and dispatch_2d_ccd_hybrid MUST return false!
-        std::atomic<uint32_t> aborted_seen{0u};
+        // Synchronize CCD 1 local_tid 0 entering ccd_barrier (while CCD 1 local_tid 1 withholds arrival so
+        // CCD 1 CANNOT complete on its own!), then abort from CCD 0 local_tid 0 and require CCD 1 abort!
+        std::atomic<bool> ccd1_ready{false};
+        std::atomic<uint32_t> ccd0_aborted{0u};
+        std::atomic<uint32_t> ccd1_aborted{0u};
         const bool ok_abort = two_ccd_pool.dispatch_2d_ccd_hybrid(
             2u, [&](const ThreadContext& ctx, size_t, size_t) noexcept {
                 if (!ctx.ccd_barrier) return;
-                if (ctx.ccd_index == 0u && ctx.local_tid == 0u) {
+                if (ctx.ccd_index == 1u) {
+                    if (ctx.local_tid == 0u) {
+                        ccd1_ready.store(true, std::memory_order_release);
+                        if (!ctx.ccd_barrier->arrive_and_wait()) {
+                            ccd1_aborted.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                    return;
+                }
+                if (ctx.local_tid == 0u) {
+                    while (!ccd1_ready.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
                     ctx.ccd_barrier->abort();
-                    aborted_seen.fetch_add(1u, std::memory_order_relaxed);
+                    ccd0_aborted.fetch_add(1u, std::memory_order_relaxed);
                     return;
                 }
                 if (!ctx.ccd_barrier->arrive_and_wait()) {
-                    aborted_seen.fetch_add(1u, std::memory_order_relaxed);
+                    ccd0_aborted.fetch_add(1u, std::memory_order_relaxed);
                 }
             });
         CHECK(!ok_abort);
-        CHECK(aborted_seen.load(std::memory_order_acquire) >= 2u);
-        // Subsequent dispatch resets barriers cleanly and succeeds!
+        CHECK(ccd0_aborted.load(std::memory_order_acquire) >= 1u);
+        CHECK(ccd1_aborted.load(std::memory_order_acquire) == 1u);
+
+        // Single-thread subset callback calling pool.abort_barriers() MUST return false and reset
+        // barriers immediately without contaminating the following parallel dispatch!
+        const bool ok_sub1_abort = two_ccd_pool.dispatch_subset(
+            1u, [&](uint32_t, uint32_t, const ThreadContext&) noexcept {
+                two_ccd_pool.abort_barriers();
+            });
+        CHECK(!ok_sub1_abort);
+
+        // Overload-resolution safety: a callable whose mutable `ThreadContext&` overload is throwing
+        // and `const ThreadContext&` overload is `noexcept` MUST invoke the `const` overload on both 1T & MT!
+        struct ConstOnlyNothrowCallable {
+            std::atomic<uint32_t>* hits;
+            void operator()(ThreadContext&) { throw 1; }
+            void operator()(const ThreadContext&) const noexcept {
+                hits->fetch_add(1u, std::memory_order_relaxed);
+            }
+            void operator()(uint32_t, uint32_t, ThreadContext&) { throw 2; }
+            void operator()(uint32_t, uint32_t, const ThreadContext&) const noexcept {
+                hits->fetch_add(1u, std::memory_order_relaxed);
+            }
+        };
+        std::atomic<uint32_t> const_ov_hits{0u};
+        ConstOnlyNothrowCallable cov{&const_ov_hits};
+        CHECK(two_ccd_pool.dispatch_subset(1u, cov));
+        CHECK(two_ccd_pool.dispatch_all(cov));
+        CHECK(const_ov_hits.load(std::memory_order_acquire) == 5u);
+
+        // Subsequent parallel dispatch resets barriers cleanly and succeeds across all 4 threads!
         std::atomic<uint32_t> clean_hits{0u};
         const bool ok_next = two_ccd_pool.dispatch_2d_ccd_hybrid(
             2u, [&](const ThreadContext& ctx, size_t, size_t) noexcept {

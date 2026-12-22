@@ -17,6 +17,7 @@ namespace cheetah_core {
 template <typename T>
 inline constexpr bool kNothrowVecElement =
     std::is_trivially_copyable_v<T> &&
+    std::is_trivially_copy_constructible_v<T> &&
     std::is_trivially_destructible_v<T> &&
     std::is_nothrow_default_constructible_v<T> &&
     std::is_nothrow_copy_constructible_v<T> &&
@@ -93,7 +94,7 @@ public:
     }
 
     [[nodiscard]] bool try_assign(size_t new_size, const T& val) noexcept {
-        const T val_copy = val;
+        const T val_copy(val);
         if (new_size > cap_) {
             if (!try_reserve(new_size)) {
                 return false;
@@ -107,7 +108,7 @@ public:
     }
 
     [[nodiscard]] bool try_push_back(const T& val) noexcept {
-        const T val_copy = val;
+        const T val_copy(val);
         if (size_ == cap_) {
             const size_t next_cap =
                 (cap_ == 0u)

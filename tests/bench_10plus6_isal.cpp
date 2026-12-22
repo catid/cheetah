@@ -3,7 +3,7 @@
 //
 // Additive 10+6 (K=10, R=6, N=16) Storage Stripe Shootout vs Full 512-Bit Intel ISA-L:
 //   - Sizes: S in {32 KiB, 64 KiB, 256 KiB, 1 MiB} (configurable via --sizes)
-//   - Regimes: warm (L2/L3-resident) & cold (>= 512 MiB rotating DRAM ring), 1T & MT
+//   - Regimes: warm (L2/L3-resident) & cold (512 MiB default rotating DRAM ring; 32 MiB under --smoke), 1T & MT
 //   - ISAs: Cheetah (AVX512_GFNI, AVX512, AVX2_GFNI, AVX2) vs
 //           Intel ISA-L v2.31+ (AVX512_GFNI, AVX512, AVX2_GFNI, AVX2) in BOTH:
 //             (a) default unchunked ec_encode_data*(S, 10, 6, ...)
@@ -475,6 +475,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--smoke") {
+            // Fast 1T warm smoke preset (reduces cold_ring_bytes to 32 MiB if overridden with `--cache cold`).
             cli.smoke = true;
             cli.sizes = {32768u, 65536u};
             cli.reps = 5u;
@@ -848,9 +849,11 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    // Monotonic ring cursor skips slot 0 (just touched in preflight) and never
-                    // rewinds between ops, preserving the full rot-slot cold-ring reuse distance
-                    // (>= 512 MiB across 16-shard stripe ops; >= 256 MiB / >= 224 MiB on 8*S / 7*S 1-shard updates)!
+                    // Ring cursor starts past slot 0 (just touched in preflight) for encode, restarts at
+                    // slot 0 once after the full-ring parity restore loop below (where slot 0 is oldest at
+                    // full rot-slot distance), and advances monotonically across all decode/update ops
+                    // (default 512 MiB cold ring => >= 512 MiB stripe / >= 224 MiB 1-shard update working set;
+                    // `--smoke --cache cold` uses a 32 MiB ring).
                     size_t slot_cursor = (rot > 1u) ? size_t{1u} : size_t{0u};
                     auto time_cheetah_op = [&](const char* op_name, auto&& body) -> bool {
                         size_t mask_cursor = 0u;
@@ -899,7 +902,7 @@ int main(int argc, char** argv) {
                     })) return 1;
 
                     // Restore valid parities on all slots before decode timings (ends at rot - 1,
-                    // so slot 0 is at maximum 512 MiB reuse distance!).
+                    // so restarting slot_cursor = 0u visits the oldest cold-ring slot first!).
                     for (size_t sl = 0u; sl < rot; ++sl) {
                         const void* d_in[kK];
                         void* p_out[kR];
@@ -975,7 +978,7 @@ int main(int argc, char** argv) {
                         return cheetah_plan_update_parity(plan, S, &u, 1u, p_io, nullptr, 0u);
                     })) return 1;
 
-                    // 1-shard delta update reads 1*S delta + updates 6*S parities (7*S/slot -> >= 224 MiB cold working set)
+                    // 1-shard delta update reads 1*S delta + updates 6*S parities (7*S/slot -> >= 224 MiB on default 512 MiB ring)
                     if (!time_cheetah_op("update_parity_delta", [&](size_t sl, size_t) -> CheetahResult {
                         void* p_io[kR];
                         for (uint32_t r = 0u; r < kR; ++r) p_io[r] = par_slab + (sl * kR + r) * S;
@@ -1197,8 +1200,9 @@ int main(int argc, char** argv) {
                         return !ctx.xor_failed.load(std::memory_order_acquire) && isal_pool.pin_ok();
                     };
 
-                    // Monotonic ring slot cursor skips slot 0 (just touched by ISA-L preflight) and never
-                    // rewinds across ops or chunk widths, while mask_cursor resets per measurement!
+                    // Ring slot cursor skips slot 0 (just touched by ISA-L preflight) for encode, restarts
+                    // at slot 0 once after the full-ring parity restore, and advances monotonically across
+                    // all decode/update ops and chunk widths while mask_cursor resets per measurement.
                     size_t isal_slot_cursor = (rot > 1u) ? size_t{1u} : size_t{0u};
                     auto measure_isal_chunks = [&](const char* op_name, auto&& single_call) -> bool {
                         {

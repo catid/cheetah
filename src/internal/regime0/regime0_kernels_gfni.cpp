@@ -752,20 +752,20 @@ CHEETAH_NOINLINE void gf256_matmul_aliased_packed_avx2(uint8_t* const* dsts,
                 if (aligned64) {
                     if (blk_row0) {
                         switch (rcnt) {
-                            case 8: gf256_matmul_tile_32B<8, true, true>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, true, eff_col0); break;
-                            case 4: gf256_matmul_tile_wide<4, 2, true, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, true, eff_col0); break;
-                            case 3: gf256_matmul_tile_wide<3, 2, true, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, true, eff_col0); break;
-                            case 2: gf256_matmul_tile_wide<2, 4, true, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, true, eff_col0); break;
-                            case 1: gf256_matmul_tile_wide<1, 4, true, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, true, eff_col0); break;
+                            case 8: gf256_matmul_tile_32B<8, true, true>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, first, eff_col0); break;
+                            case 4: gf256_matmul_tile_wide<4, 2, true, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, first, eff_col0); break;
+                            case 3: gf256_matmul_tile_wide<3, 2, true, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, first, eff_col0); break;
+                            case 2: gf256_matmul_tile_wide<2, 4, true, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, first, eff_col0); break;
+                            case 1: gf256_matmul_tile_wide<1, 4, true, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, first, eff_col0); break;
                             default: break;
                         }
                     } else {
                         switch (rcnt) {
-                            case 8: gf256_matmul_tile_32B<8, false, true>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, true, eff_col0); break;
-                            case 4: gf256_matmul_tile_wide<4, 2, false, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, true, eff_col0); break;
-                            case 3: gf256_matmul_tile_wide<3, 2, false, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, true, eff_col0); break;
-                            case 2: gf256_matmul_tile_wide<2, 4, false, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, true, eff_col0); break;
-                            case 1: gf256_matmul_tile_wide<1, 4, false, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, true, eff_col0); break;
+                            case 8: gf256_matmul_tile_32B<8, false, true>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, first, eff_col0); break;
+                            case 4: gf256_matmul_tile_wide<4, 2, false, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, first, eff_col0); break;
+                            case 3: gf256_matmul_tile_wide<3, 2, false, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, first, eff_col0); break;
+                            case 2: gf256_matmul_tile_wide<2, 4, false, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, first, eff_col0); break;
+                            case 1: gf256_matmul_tile_wide<1, 4, false, true, false>(dp, sp_ptrs, cb, jcnt, 0u, nt_len, first, eff_col0); break;
                             default: break;
                         }
                     }
@@ -816,7 +816,7 @@ CHEETAH_NOINLINE void gf256_matmul_aliased_packed_avx2(uint8_t* const* dsts,
         const uint32_t jcnt = min_u32(kPackJb, num_src - jb);
         const bool first = (jb == 0u);
         const bool is_final = (jb + jcnt == num_src);
-        const bool allow_nt_batch = nt_store && first && is_final;
+        const bool allow_nt_batch = nt_store && is_final;
         for (uint32_t g = 0u; g < kHoistGroups8 && (g + 1u) * 8u <= num_dst; ++g) {
             pack_cb(hoist8[g], g * 8u, 8u, jb, jcnt);
         }
@@ -1894,6 +1894,55 @@ CHEETAH_NOINLINE void gf256_mac_rmw_4out(uint8_t* const dsts[4],
             }
         }
     }
+}
+
+void gf256_matmul_pkt64_acc(uint8_t* const* dsts,
+                            uint32_t num_dst,
+                            const uint8_t* const* srcs,
+                            uint32_t num_src,
+                            const uint8_t* col_mat,
+                            bool first_batch,
+                            bool row0_is_ones,
+                            bool col0_is_ones) noexcept {
+    if (num_dst == 0u || num_src == 0u) return;
+    uint32_t r = 0u;
+    auto run_grp = [&](uint32_t r0, uint32_t rcnt) noexcept {
+        uint8_t sub_col[8u * 8u];
+        const uint8_t* cm = col_mat;
+        if (r0 != 0u || rcnt != num_dst) {
+            for (uint32_t j = 0u; j < num_src; ++j) {
+                for (uint32_t dr = 0u; dr < rcnt; ++dr) {
+                    sub_col[j * rcnt + dr] = col_mat[j * num_dst + r0 + dr];
+                }
+            }
+            cm = sub_col;
+        }
+        const bool blk_r0 = row0_is_ones && (r0 == 0u);
+        const bool eff_c0 = first_batch && col0_is_ones;
+        uint8_t* const* dp = dsts + r0;
+        if (blk_r0) {
+            switch (rcnt) {
+                case 8u: gf256_matmul_tile_32B<8, true>(dp, srcs, cm, num_src, 0u, 64u, first_batch, eff_c0); break;
+                case 4u: gf256_matmul_tile_wide<4, 2, true>(dp, srcs, cm, num_src, 0u, 64u, first_batch, eff_c0); break;
+                case 3u: gf256_matmul_tile_wide<3, 2, true>(dp, srcs, cm, num_src, 0u, 64u, first_batch, eff_c0); break;
+                case 2u: gf256_matmul_tile_wide<2, 2, true>(dp, srcs, cm, num_src, 0u, 64u, first_batch, eff_c0); break;
+                default: gf256_matmul_tile_wide<1, 2, true>(dp, srcs, cm, num_src, 0u, 64u, first_batch, eff_c0); break;
+            }
+        } else {
+            switch (rcnt) {
+                case 8u: gf256_matmul_tile_32B<8, false>(dp, srcs, cm, num_src, 0u, 64u, first_batch, eff_c0); break;
+                case 4u: gf256_matmul_tile_wide<4, 2, false>(dp, srcs, cm, num_src, 0u, 64u, first_batch, eff_c0); break;
+                case 3u: gf256_matmul_tile_wide<3, 2, false>(dp, srcs, cm, num_src, 0u, 64u, first_batch, eff_c0); break;
+                case 2u: gf256_matmul_tile_wide<2, 2, false>(dp, srcs, cm, num_src, 0u, 64u, first_batch, eff_c0); break;
+                default: gf256_matmul_tile_wide<1, 2, false>(dp, srcs, cm, num_src, 0u, 64u, first_batch, eff_c0); break;
+            }
+        }
+    };
+    if (num_dst == 8u) { run_grp(0u, 8u); return; }
+    while (num_dst - r >= 4u) { run_grp(r, 4u); r += 4u; }
+    if (num_dst - r == 3u) { run_grp(r, 3u); return; }
+    if (num_dst - r == 2u) { run_grp(r, 2u); return; }
+    if (num_dst - r == 1u) { run_grp(r, 1u); return; }
 }
 
 }  // namespace cheetah_core::r0_gfni

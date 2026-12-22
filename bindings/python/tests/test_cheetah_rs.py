@@ -380,7 +380,7 @@ def test_concurrent_plan_close_and_thread_pool_close_safety():
                         sh_c[it % 24] = _flip_byte(data[it % 24], 7, 0x3C)
                         rep_out, rep = plan.correct(sh_c)
                         assert rep.error_indices == (it % 24,) and rep_out[:24] == data
-                except cheetah.CheetahError as exc:
+                except cheetah.InvalidArgumentError as exc:
                     assert exc.code == cheetah.Result.INVALID_ARGUMENT
                     break
 
@@ -572,9 +572,11 @@ import collections.abc, tracemalloc
 import cheetah_rs as cheetah
 
 class _FixedSeqView(collections.abc.Sequence):
-    __slots__ = ("_items",)
-    def __init__(self, items): self._items = items
-    def __len__(self): return len(self._items)
+    __slots__ = ("_items", "_len")
+    def __init__(self, items):
+        self._items = items
+        self._len = len(items)
+    def __len__(self): return self._len
     def __getitem__(self, index): return self._items[index]
 
 k, r, s = 300, 20, 514
@@ -599,53 +601,47 @@ upds_tup = tuple(upds_list)
 upds_3tup = tuple((u * 2, deltas_steady[u], deltas_steady[u]) for u in range(128))
 upds_seq = _FixedSeqView(upds_tup)
 
-def _cb_only():
-    for idx in range(k):
-        _ = data_seq[idx]
-    for idx in range(k + r):
-        _ = shards_into_seq[idx]
-        _ = erased_seq[idx]
-    for idx in range(128):
-        _ = upds_seq[idx]
-
-def _batch():
+def _builtin_batch():
     plan.encode_into(data_ab, par_ab, workspace=sc)
     plan.encode_into(data_tup, par_tup, workspace=sc)
-    plan.encode_into(data_seq, par_ab, workspace=sc)
     assert plan.verify(data_ab, par_ab, workspace=sc)
     assert plan.verify(data_tup, par_tup, workspace=sc)
-    assert plan.verify(data_seq, par_tup, workspace=sc)
     plan.recover_into(shards_into_list, erased_steady, workspace=sc)
     plan.recover_into(shards_into_tup, erased_steady, workspace=sc)
-    plan.recover_into(shards_into_seq, erased_seq, workspace=sc)
     plan.update_parity(upds_list, par_ab, workspace=sc)
     plan.update_parity(upds_tup, par_tup, workspace=sc)
     plan.update_parity(upds_3tup, par_ab, workspace=sc)
+
+def _custom_seq_batch():
+    plan.encode_into(data_seq, par_ab, workspace=sc)
+    assert plan.verify(data_seq, par_tup, workspace=sc)
+    plan.recover_into(shards_into_seq, erased_seq, workspace=sc)
     plan.update_parity(upds_seq, par_ab, workspace=sc)
 
-_cb_only()
-_batch()
-_batch()
+_builtin_batch()
+_custom_seq_batch()
 tracemalloc.start()
-_cb_only()
-_batch()
+_builtin_batch()
+_custom_seq_batch()
 
-# Calibrate pure Python callback + sampling overhead
-c_cb0 = tracemalloc.get_traced_memory()[0]
+# Measure built-in containers directly with zero calibration subtraction!
+b_cur0 = tracemalloc.get_traced_memory()[0]
 tracemalloc.reset_peak()
-_cb_only()
-c_cb1, p_cb1 = tracemalloc.get_traced_memory()
-cb_overhead = max(0, p_cb1 - c_cb0)
+_builtin_batch()
+b_cur1, b_peak1 = tracemalloc.get_traced_memory()
 
-cur0 = tracemalloc.get_traced_memory()[0]
+# Measure 300-shard / 320-shard custom Sequence views directly with zero calibration subtraction!
+s_cur0 = tracemalloc.get_traced_memory()[0]
 tracemalloc.reset_peak()
-_batch()
-cur1, peak1 = tracemalloc.get_traced_memory()
+_custom_seq_batch()
+s_cur1, s_peak1 = tracemalloc.get_traced_memory()
 tracemalloc.stop()
 
-binding_peak_delta = (peak1 - cur0) - cb_overhead
-assert cur1 <= cur0 and binding_peak_delta <= 0, (
-    f"steady-state binding allocated memory: cur0={cur0}, cur1={cur1}, peak1={peak1}, cb_overhead={cb_overhead}"
+assert b_cur1 <= b_cur0 and (b_peak1 - b_cur0) == 0, (
+    f"built-in steady-state batch allocated memory: cur0={b_cur0}, cur1={b_cur1}, peak1={b_peak1}"
+)
+assert s_cur1 <= s_cur0 and (s_peak1 - s_cur0) == 0, (
+    f"custom-sequence steady-state batch allocated memory: cur0={s_cur0}, cur1={s_cur1}, peak1={s_peak1}"
 )
 assert sc.meta_alloc_count == base_meta, f"meta_alloc_count grew: {base_meta} -> {sc.meta_alloc_count}"
 """
@@ -1269,13 +1265,18 @@ def _resolve_wire_vectors_for_layout(
     """R3-P1-34: Require canonical wire_vectors.json in repo checkouts and unpacked sdists;
     allow external env/cwd fallback strictly for standalone installed-wheel test runs."""
     repo_root = pkg_root.parents[1] if len(pkg_root.parents) >= 2 else None
+    has_pkg_info = (pkg_root / "PKG-INFO").is_file()
     is_repo_checkout = (
-        repo_root is not None
+        not has_pkg_info
+        and repo_root is not None
+        and pkg_root.name == "python"
+        and pkg_root.parent.name == "bindings"
         and (repo_root / "CMakeLists.txt").is_file()
         and (repo_root / "include" / "cheetah.h").is_file()
     )
-    is_sdist_tree = not is_repo_checkout and (
-        (pkg_root / "pyproject.toml").is_file() or (pkg_root / "setup.py").is_file()
+    is_sdist_tree = has_pkg_info or (
+        not is_repo_checkout
+        and ((pkg_root / "pyproject.toml").is_file() or (pkg_root / "setup.py").is_file())
     )
     if is_sdist_tree:
         sdist_vec = pkg_root / "_csrc" / "tests" / "wire_vectors.json"
@@ -1708,7 +1709,7 @@ def test_r3_list_and_tuple_subclasses_honor_overridden_sequence_protocol():
             return iter(self._hidden)
 
     class ZeroBackedTupleSubclass(tuple):
-        def __new__(cls, hidden: Sequence[object]):
+        def __new__(cls, hidden: AbcSequence[object]):
             obj = super().__new__(cls, [bytes(64) if isinstance(x, (bytes, bytearray)) else False for x in hidden])
             obj._hidden = tuple(hidden)  # type: ignore[attr-defined]
             return obj
@@ -1812,6 +1813,7 @@ def test_r3_post_staging_fork_precedes_native_scratch_bytes_and_boolean_memoryvi
                 return memoryview(d64[0])
 
         child_rc = 9
+        parent_raised = False
         try:
             mt_p.encode_into([ForkExporter(), *d64[1:]], out16, workspace=tiny_ws)  # type: ignore[list-item]
         except cheetah.InvalidArgumentError as exc:
@@ -1820,9 +1822,11 @@ def test_r3_post_staging_fork_precedes_native_scratch_bytes_and_boolean_memoryvi
                 os._exit(child_rc)
             # In parent, tiny_ws is legitimately too small -> WORKSPACE_TOO_SMALL!
             assert exc.code == cheetah.Result.WORKSPACE_TOO_SMALL
+            parent_raised = True
         finally:
             if os.getpid() != parent_pid:
                 os._exit(child_rc)
+        assert parent_raised, "parent must raise WORKSPACE_TOO_SMALL on undersized 64 B workspace" 
 
         assert len(cpids) == 1
         cpid = cpids[0]
@@ -1898,3 +1902,90 @@ def test_r3_post_staging_fork_precedes_native_scratch_bytes_and_boolean_memoryvi
     finally:
         if not was_tr:
             tracemalloc.stop()
+
+
+def test_tuple_subclass_updates_slots_missing_attr_sdist_under_dist_and_dotdot_symlink(tmp_path: Path):
+    p = cheetah.Plan(4, 2)
+    d = _make_shards(4, 64, seed=909)
+    par_ref = [bytearray(x) for x in p.encode(d)]
+    new_d1 = bytes([(b ^ 0x5A) for b in d[1]])
+    delta_d1 = bytes([a ^ b for a, b in zip(d[1], new_d1)])
+    exp_par = p.encode([d[0], new_d1, d[2], d[3]])
+
+    class SubTuple2(tuple):
+        def __new__(cls, idx: int, real_delta: bytes):
+            obj = super().__new__(cls, (idx, bytes(len(real_delta))))
+            obj._real = (idx, real_delta)  # type: ignore[attr-defined]
+            return obj
+        def __getitem__(self, i):  # type: ignore[override]
+            return self._real[i]  # type: ignore[attr-defined]
+
+    class SubTuple3(tuple):
+        def __new__(cls, idx: int, old_b: bytes, real_new_b: bytes):
+            obj = super().__new__(cls, (idx, old_b, old_b))
+            obj._real = (idx, old_b, real_new_b)  # type: ignore[attr-defined]
+            return obj
+        def __getitem__(self, i):  # type: ignore[override]
+            return self._real[i]  # type: ignore[attr-defined]
+
+    par_sub2 = [bytearray(x) for x in par_ref]
+    p.update_parity([SubTuple2(1, delta_d1)], par_sub2)  # type: ignore[list-item]
+    assert [bytes(x) for x in par_sub2] == exp_par
+
+    par_sub3 = [bytearray(x) for x in par_ref]
+    p.update_parity([SubTuple3(1, d[1], new_d1)], par_sub3)  # type: ignore[list-item]
+    assert [bytes(x) for x in par_sub3] == exp_par
+
+    # Uninitialized __slots__ member `new_data` must raise InvalidArgumentError (not AttributeError),
+    # while a user @property raising internal AttributeError must still propagate AttributeError!
+    class UninitSlotsUpdate:
+        __slots__ = ("original_index", "old_data", "new_data")
+        def __init__(self) -> None:
+            self.original_index = 0
+            self.old_data = None
+
+    with pytest.raises(cheetah.InvalidArgumentError):
+        p.update_parity([UninitSlotsUpdate()], [bytearray(x) for x in par_ref])  # type: ignore[list-item]
+
+    class RaisingPropUpdate:
+        original_index = 0
+        old_data = None
+        @property
+        def new_data(self) -> bytes:
+            raise AttributeError("custom property bug")
+
+    with pytest.raises(AttributeError, match="custom property bug"):
+        p.update_parity([RaisingPropUpdate()], [bytearray(x) for x in par_ref])  # type: ignore[list-item]
+
+    # Unpacked sdist nested under <repo>/dist/<pkg> without _csrc/tests/wire_vectors.json MUST fail!
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "include").mkdir(parents=True)
+    (fake_repo / "tests").mkdir(parents=True)
+    (fake_repo / "CMakeLists.txt").write_text("project(cheetah)\n", encoding="utf-8")
+    (fake_repo / "include" / "cheetah.h").write_text("/* stub */\n", encoding="utf-8")
+    (fake_repo / "tests" / "wire_vectors.json").write_text("{}", encoding="utf-8")
+    nested_sdist = fake_repo / "dist" / "cheetah_rs-3.0.0"
+    nested_sdist.mkdir(parents=True)
+    (nested_sdist / "pyproject.toml").write_text("[project]\nname='cheetah-rs'\n", encoding="utf-8")
+    with pytest.raises(pytest.fail.Exception, match="unpacked sdist is missing packaged wire vectors"):
+        _resolve_wire_vectors_for_layout(nested_sdist)
+
+    # file_protect.cmd_heal must reject `missing/../dangling_symlink` without following the symlink!
+    fp_path = Path(__file__).resolve().parents[1] / "examples" / "file_protect.py"
+    spec = importlib.util.spec_from_file_location("file_protect_r5_mod", fp_path)
+    assert spec is not None and spec.loader is not None
+    fp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fp_mod)
+
+    src_file = tmp_path / "src.bin"
+    src_file.write_bytes(b"cheetah-r5-heal-payload" * 20)
+    sdir = tmp_path / "stripe_dir"
+    fp_mod.cmd_encode(src_file, sdir, k=4, r=2)
+    victim = tmp_path / "victim_outside.bin"
+    dangling = tmp_path / "dangling_link"
+    dangling.symlink_to(victim)
+    sneaky_out = tmp_path / "missing_sub" / ".." / "dangling_link"
+    with pytest.raises(ValueError):
+        fp_mod.cmd_heal(sdir, sneaky_out)
+    assert not victim.exists()
+    assert not (tmp_path / "missing_sub").exists()

@@ -1962,11 +1962,6 @@ CheetahResult validate_verify_plan_disjoint(const CheetahPlan* plan,
         validate_buffer_size_for_granularity(buffer_bytes, plan->granularity) != CHEETAH_SUCCESS) {
         return CHEETAH_SUCCESS;
     }
-    if ((!workspace && workspace_bytes > 0u) ||
-        (workspace != nullptr &&
-         (!is_aligned64(workspace) || !span_valid(workspace, workspace_bytes)))) {
-        return CHEETAH_SUCCESS;
-    }
     const uint32_t K = plan->original_count;
     const uint32_t R = plan->recovery_count;
     ByteSpan orig_arr{};
@@ -2009,6 +2004,11 @@ CheetahResult validate_verify_plan_disjoint(const CheetahPlan* plan,
         if (overlaps_plan_state(make_span(recovery_data[r], buffer_bytes))) {
             return CHEETAH_INVALID_ARGUMENT;
         }
+    }
+    if ((!workspace && workspace_bytes > 0u) ||
+        (workspace != nullptr &&
+         (!is_aligned64(workspace) || !span_valid(workspace, workspace_bytes)))) {
+        return CHEETAH_SUCCESS;
     }
     size_t req_ws = 0u;
     if (!cheetah_core::shard_ec::layout_verify_workspace(plan->codec.get(), K, R, buffer_bytes, req_ws) ||
@@ -2582,11 +2582,11 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_recover(const CheetahPlan* plan,
         if (!plan) {
             return CHEETAH_INVALID_ARGUMENT;
         }
-        CheetahResult rc = validate_buffer_size_for_granularity(shard_bytes, plan->granularity);
-        if (rc != CHEETAH_SUCCESS) return rc;
         if ((recover_flags & ~(CHEETAH_RECOVER_ALL | CHEETAH_FLAG_PREVALIDATED)) != 0u) {
             return CHEETAH_INVALID_ARGUMENT;
         }
+        CheetahResult rc = validate_buffer_size_for_granularity(shard_bytes, plan->granularity);
+        if (rc != CHEETAH_SUCCESS) return rc;
 
         const uint32_t K = plan->original_count;
         const uint32_t R = plan->recovery_count;

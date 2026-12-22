@@ -278,8 +278,10 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes,
 
 class alignas(kCacheLineBytes) SpinBarrier {
 public:
-    explicit SpinBarrier(uint32_t expected_threads = 1) noexcept
-        : expected_(expected_threads == 0 ? 1u : expected_threads) {}
+    explicit SpinBarrier(uint32_t expected_threads = 1,
+                         PinnedThreadPool* owner_pool = nullptr) noexcept
+        : expected_(expected_threads == 0 ? 1u : expected_threads),
+          owner_pool_(owner_pool) {}
 
     SpinBarrier(const SpinBarrier&) = delete;
     SpinBarrier& operator=(const SpinBarrier&) = delete;
@@ -299,13 +301,6 @@ public:
     // Waits for the barrier phase and returns false when aborted so callers skip dependent phases.
     [[nodiscard]] bool arrive_and_wait() noexcept { return try_arrive_and_wait(); }
 
-    // Bind an owning PinnedThreadPool so abort() propagates across all pool barriers (global + CCDs),
-    // preventing cross-barrier deadlocks when one CCD aborts while sibling CCDs wait on global_barrier.
-    void set_owner_pool(PinnedThreadPool* pool) noexcept { owner_pool_ = pool; }
-
-    // Unblock this barrier only (invoked by PinnedThreadPool::abort_barriers() and standalone barriers).
-    void abort_local() noexcept;
-
     // Unblock all threads currently or subsequently calling try_arrive_and_wait() until
     // reset() is called (propagates across all barriers of owner_pool_ when bound).
     void abort() noexcept;
@@ -314,6 +309,15 @@ public:
     void reset() noexcept;
 
 private:
+    friend class PinnedThreadPool;
+
+    // Bind an owning PinnedThreadPool so abort() propagates across all pool barriers (global + CCDs),
+    // preventing cross-barrier deadlocks when one CCD aborts while sibling CCDs wait on global_barrier.
+    void set_owner_pool(PinnedThreadPool* pool) noexcept { owner_pool_ = pool; }
+
+    // Unblock this barrier only (private to PinnedThreadPool::abort_barriers() so external callers
+    // cannot abort one CCD barrier while leaving sibling CCDs stranded on global_barrier).
+    void abort_local() noexcept;
     static constexpr uint32_t kAbortedBit = 0x80000000u;
     uint32_t expected_;
     PinnedThreadPool* owner_pool_ = nullptr;
@@ -423,13 +427,14 @@ public:
             return false;
         }
         if (num_threads_ <= 1u || is_forked_child()) {
+            (void)consume_aborted_barriers();
             ThreadContext local_ctx = make_single_thread_context();
-            fn(local_ctx);
-            return true;
+            fn(std::as_const(local_ctx));
+            return !consume_aborted_barriers();
         }
         using FnObj = std::remove_reference_t<Fn>;
         auto trampoline = [](void* raw_fn, uint32_t, uint32_t, const ThreadContext& ctx) noexcept {
-            (*static_cast<FnObj*>(raw_fn))(ctx);
+            (*static_cast<FnObj*>(raw_fn))(std::as_const(ctx));
         };
         return dispatch_subset_erased(num_threads_, trampoline,
                                       const_cast<void*>(static_cast<const void*>(std::addressof(fn))));
@@ -453,11 +458,12 @@ public:
         const uint32_t eff_cap = is_forked_child() ? 1u : num_threads_;
         const uint32_t nt = (active_t <= 1u) ? 1u : std::min<uint32_t>(active_t, eff_cap);
         if (nt <= 1u) {
+            (void)consume_aborted_barriers();
             ThreadContext local_ctx = (is_forked_child() || contexts_.empty())
                                           ? make_single_thread_context()
                                           : sanitize_subset_context(contexts_[0], nt);
-            fn(uint32_t{0}, uint32_t{1}, local_ctx);
-            return true;
+            fn(uint32_t{0}, uint32_t{1}, std::as_const(local_ctx));
+            return !consume_aborted_barriers();
         }
         using FnObj = std::remove_reference_t<Fn>;
         struct Adapter {
@@ -468,7 +474,7 @@ public:
         auto trampoline = [](void* raw, uint32_t rank, uint32_t count, const ThreadContext& ctx) noexcept {
             auto* ad = static_cast<Adapter*>(raw);
             ThreadContext local_ctx = ad->pool->sanitize_subset_context(ctx, ad->active_nt);
-            (*ad->fn_ptr)(rank, count, local_ctx);
+            (*ad->fn_ptr)(uint32_t{rank}, uint32_t{count}, std::as_const(local_ctx));
         };
         return dispatch_subset_erased(nt, trampoline, static_cast<void*>(&adapter));
     }
@@ -480,6 +486,7 @@ public:
             return false;
         }
         if (total_chunks == 0u) {
+            (void)consume_aborted_barriers();
             return true;
         }
         const uint32_t eff_cap = is_forked_child() ? 1u : num_threads_;
@@ -487,8 +494,9 @@ public:
         const uint32_t nt = static_cast<uint32_t>(
             std::min<size_t>(static_cast<size_t>(max_t), total_chunks));
         if (nt <= 1u) {
-            fn(uint32_t{0}, size_t{0}, total_chunks);
-            return true;
+            (void)consume_aborted_barriers();
+            fn(uint32_t{0}, size_t{0}, size_t{total_chunks});
+            return !consume_aborted_barriers();
         }
         return dispatch_subset(
             nt, [total_chunks, &fn](uint32_t rank, uint32_t count, const ThreadContext&) noexcept {
@@ -499,7 +507,7 @@ public:
                 const size_t begin = id * base + (id < rem ? id : rem);
                 const size_t end = begin + base + (id < rem ? 1u : 0u);
                 if (begin < end) {
-                    fn(rank, begin, end);
+                    fn(uint32_t{rank}, size_t{begin}, size_t{end});
                 }
             });
     }
@@ -520,15 +528,16 @@ public:
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
             record_ccd0_team_dispatch();
 #endif
+            (void)consume_aborted_barriers();
             ThreadContext local_ctx = make_single_thread_context();
-            fn(local_ctx);
-            return true;
+            fn(std::as_const(local_ctx));
+            return !consume_aborted_barriers();
         }
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
         record_ccd0_team_dispatch();
 #endif
         return dispatch_subset(team, [&fn](uint32_t, uint32_t, const ThreadContext& ctx) noexcept {
-            fn(ctx);
+            fn(std::as_const(ctx));
         });
     }
 
@@ -542,15 +551,17 @@ public:
             return false;
         }
         if (total_chunks == 0) {
+            (void)consume_aborted_barriers();
             return true;
         }
         const uint32_t eff_cap = is_forked_child() ? 1u : num_threads_;
         const uint32_t nt = static_cast<uint32_t>(
             std::min<size_t>(static_cast<size_t>(eff_cap), total_chunks));
         if (nt <= 1u) {
+            (void)consume_aborted_barriers();
             ThreadContext local_ctx = make_single_thread_context();
-            fn(local_ctx, size_t{0}, total_chunks);
-            return true;
+            fn(std::as_const(local_ctx), size_t{0}, size_t{total_chunks});
+            return !consume_aborted_barriers();
         }
         return dispatch_subset(
             nt, [total_chunks, &fn](uint32_t rank, uint32_t count, const ThreadContext& ctx) noexcept {
@@ -566,7 +577,7 @@ public:
                     local_ctx.num_threads = count;
                     local_ctx.ccd_barrier = nullptr;
                     local_ctx.global_barrier = nullptr;
-                    fn(local_ctx, begin, end);
+                    fn(std::as_const(local_ctx), size_t{begin}, size_t{end});
                 }
             });
     }
@@ -587,12 +598,14 @@ public:
             return false;
         }
         if (total_chunks == 0) {
+            (void)consume_aborted_barriers();
             return true;
         }
         if (num_threads_ <= 1u || is_forked_child()) {
+            (void)consume_aborted_barriers();
             ThreadContext local_ctx = make_single_thread_context();
-            fn(local_ctx, size_t{0}, total_chunks);
-            return true;
+            fn(std::as_const(local_ctx), size_t{0}, size_t{total_chunks});
+            return !consume_aborted_barriers();
         }
         if (total_chunks < static_cast<size_t>(num_active_ccds_)) {
             const uint32_t active_ccds = static_cast<uint32_t>(total_chunks);
@@ -601,7 +614,7 @@ public:
                 const size_t ccd_rank = static_cast<size_t>(ccd_local_ccd_rank_[ctx.ccd_index]);
                 ThreadContext local_ctx = ctx;
                 local_ctx.global_barrier = nullptr;
-                fn(local_ctx, ccd_rank, ccd_rank + size_t{1u});
+                fn(std::as_const(local_ctx), size_t{ccd_rank}, size_t{ccd_rank + size_t{1u}});
             });
         }
         return dispatch_all([this, total_chunks, &fn](const ThreadContext& ctx) noexcept {
@@ -613,7 +626,7 @@ public:
             if (slab_begin < slab_end) {
                 ThreadContext local_ctx = ctx;
                 local_ctx.global_barrier = nullptr;
-                fn(local_ctx, slab_begin, slab_end);
+                fn(std::as_const(local_ctx), size_t{slab_begin}, size_t{slab_end});
             }
         });
     }
@@ -684,7 +697,8 @@ private:
     void reset_to_failed_1t() noexcept;
     void restore_caller_affinity() noexcept;
     void reset_barriers() noexcept;
-    bool dispatch_subset_erased(uint32_t active_t, ErasedSubsetTaskFn fn, void* user_data) noexcept;
+    [[nodiscard]] bool consume_aborted_barriers() noexcept;
+    [[nodiscard]] bool dispatch_subset_erased(uint32_t active_t, ErasedSubsetTaskFn fn, void* user_data) noexcept;
     void worker_loop(uint32_t tid,
                      bool pin_caller_thread,
                      std::atomic<uint32_t>& ready) noexcept;

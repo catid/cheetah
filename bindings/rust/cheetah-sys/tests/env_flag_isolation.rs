@@ -187,6 +187,22 @@ fn rejects_disallowed_arm64_and_x86_env_overrides_including_cppflags() {
             "MSVC _CL_ separate /U _HAS_EXCEPTIONS undefine bypass disallowed",
         ),
         (
+            &[("_CL_", "/U_HAS_EXCEPTIONS/**/")],
+            "clang-cl _CL_ /U_HAS_EXCEPTIONS/**/ comment suffix bypass disallowed",
+        ),
+        (
+            &[("_CL_", "/D_HAS_EXCEPTIONS/**/=1")],
+            "clang-cl _CL_ /D_HAS_EXCEPTIONS/**/=1 comment suffix bypass disallowed",
+        ),
+        (
+            &[("_CL_", "/D_HAS_EXCEPTIONS/**/=0")],
+            "clang-cl _CL_ /D_HAS_EXCEPTIONS/**/=0 comment suffix fail-closed",
+        ),
+        (
+            &[("CXXFLAGS", "-D_HAS_EXCEPTIONS(x)=1")],
+            "function-like -D_HAS_EXCEPTIONS(x)=1 bypass disallowed",
+        ),
+        (
             &[("CL", "/D_HAS_EXCEPTIONS#1")],
             "MSVC CL /D_HAS_EXCEPTIONS#1 hash-equals disallowed",
         ),

@@ -3254,24 +3254,41 @@ static int type_defines_attr_descriptor(PyTypeObject* tp, PyObject* name_obj) {
     }
     PyObject* mro = tp->tp_mro;
     if (mro != NULL && PyTuple_Check(mro)) {
+        Py_INCREF(mro);
         const Py_ssize_t n = PyTuple_GET_SIZE(mro);
         for (Py_ssize_t i = 0; i < n; ++i) {
             PyObject* base = PyTuple_GET_ITEM(mro, i);
             if (!PyType_Check(base)) {
                 continue;
             }
+            Py_INCREF(base);
             PyObject* dict = ((PyTypeObject*)base)->tp_dict;
             if (dict != NULL && PyDict_Check(dict)) {
+                Py_INCREF(dict);
                 PyObject* descr = PyDict_GetItemWithError(dict, name_obj);
                 if (descr != NULL) {
-                    return (Py_TYPE(descr)->tp_descr_get != NULL) ? 1 : 0;
+                    /* Uninitialized `__slots__` fields use `PyMemberDescr_Type`, whose
+                     * `AttributeError` means the attribute is missing on the instance
+                     * (must map to `InvalidArgumentError`), whereas `@property` and custom
+                     * descriptors execute getter code whose internal `AttributeError` must propagate. */
+                    const int is_user_descr =
+                        (Py_TYPE(descr) != &PyMemberDescr_Type && Py_TYPE(descr)->tp_descr_get != NULL) ? 1 : 0;
+                    Py_DECREF(dict);
+                    Py_DECREF(base);
+                    Py_DECREF(mro);
+                    return is_user_descr;
                 }
+                Py_DECREF(dict);
                 if (PyErr_Occurred()) {
                     PyErr_Clear();
+                    Py_DECREF(base);
+                    Py_DECREF(mro);
                     return 0;
                 }
             }
+            Py_DECREF(base);
         }
+        Py_DECREF(mro);
     }
     return 0;
 }
@@ -3427,7 +3444,7 @@ static PyObject* Plan_update_parity(PlanObject* self, PyObject* const* args, Py_
         PyObject* new_obj = NULL;
         int owns_attrs = 0;
 
-        if (PyTuple_Check(item)) {
+        if (PyTuple_CheckExact(item)) {
             const Py_ssize_t tlen = PyTuple_GET_SIZE(item);
             if (tlen == 3) {
                 idx_obj = PyTuple_GET_ITEM(item, 0);
@@ -3437,6 +3454,43 @@ static PyObject* Plan_update_parity(PlanObject* self, PyObject* const* args, Py_
                 idx_obj = PyTuple_GET_ITEM(item, 0);
                 old_obj = Py_None;
                 new_obj = PyTuple_GET_ITEM(item, 1);
+            } else {
+                raise_cheetah_error(
+                    CHEETAH_INVALID_ARGUMENT,
+                    "update tuple must be (original_index, old_data, new_data) or (original_index, delta)");
+                goto cleanup;
+            }
+        } else if (PyTuple_Check(item)) {
+            const Py_ssize_t tlen = PySequence_Size(item);
+            if (tlen < 0) {
+                goto cleanup;
+            }
+            if (tlen == 3) {
+                idx_obj = PySequence_GetItem(item, 0);
+                if (idx_obj == NULL) goto cleanup;
+                old_obj = PySequence_GetItem(item, 1);
+                if (old_obj == NULL) {
+                    Py_DECREF(idx_obj);
+                    goto cleanup;
+                }
+                new_obj = PySequence_GetItem(item, 2);
+                if (new_obj == NULL) {
+                    Py_DECREF(idx_obj);
+                    Py_DECREF(old_obj);
+                    goto cleanup;
+                }
+                owns_attrs = 1;
+            } else if (tlen == 2) {
+                idx_obj = PySequence_GetItem(item, 0);
+                if (idx_obj == NULL) goto cleanup;
+                new_obj = PySequence_GetItem(item, 1);
+                if (new_obj == NULL) {
+                    Py_DECREF(idx_obj);
+                    goto cleanup;
+                }
+                Py_INCREF(Py_None);
+                old_obj = Py_None;
+                owns_attrs = 1;
             } else {
                 raise_cheetah_error(
                     CHEETAH_INVALID_ARGUMENT,
