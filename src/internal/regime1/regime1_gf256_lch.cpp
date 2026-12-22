@@ -3777,7 +3777,13 @@ struct Regime1GF256LCH::Impl {
 #else
             namespace r0_kns_lch = cheetah_core::r0_gfni;
 #endif
-            const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, pool) &&
+            const bool is_mt_pool = (pool != nullptr && pool->num_threads() > 1u &&
+                                     strategy != ParallelStrategy::SingleThread);
+            const bool direct_nt =
+                (nt_policy != 1u) &&
+                (effective_nt_for(shard_bytes, pool) ||
+                 (!is_mt_pool && shard_bytes >= size_t{65536u} && N >= 12u));
+            const bool eff_nt = allow_nt && direct_nt &&
                                 all_ptrs_aligned64_at(parity_shards, M, 0u, nullptr);
             const size_t strip_cap1p = (M <= 4u) ? size_t{4096u} : size_t{2048u};
             const size_t strip1p = (chunk_bytes > 0u && chunk_bytes <= strip_cap1p)

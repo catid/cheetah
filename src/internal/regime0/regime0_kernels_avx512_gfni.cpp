@@ -53,6 +53,21 @@ static CHEETAH_FORCE_INLINE bool matmul_ptrs_l2_aliased(const uint8_t* p0,
     return (c01 + c12 + c23) >= 2u;
 }
 
+// Detect >= 64 KiB L2 way-stride set-aliasing across source pointers (1 MiB 16-way L2 = 64 KiB/way).
+static CHEETAH_FORCE_INLINE bool matmul_ptrs_l2_64k_aliased(const uint8_t* p0,
+                                                            const uint8_t* p1,
+                                                            const uint8_t* p2,
+                                                            const uint8_t* p3) noexcept {
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(p0);
+    const uintptr_t a1 = reinterpret_cast<uintptr_t>(p1);
+    const uintptr_t a2 = reinterpret_cast<uintptr_t>(p2);
+    const uintptr_t a3 = reinterpret_cast<uintptr_t>(p3);
+    const uint32_t c01 = (((a0 ^ a1) & uintptr_t{0xFFC0u}) == 0u) ? 1u : 0u;
+    const uint32_t c12 = (((a1 ^ a2) & uintptr_t{0xFFC0u}) == 0u) ? 1u : 0u;
+    const uint32_t c23 = (((a2 ^ a3) & uintptr_t{0xFFC0u}) == 0u) ? 1u : 0u;
+    return (c01 + c12 + c23) >= 2u;
+}
+
 static CHEETAH_FORCE_INLINE void pack_panel_bytes_512(uint8_t* __restrict dst,
                                                       const uint8_t* __restrict src,
                                                       size_t len) noexcept {
@@ -2405,9 +2420,10 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
         return;
     }
     const bool aliased =
-        ((num_src >= 12u && len >= 1024u) ||
-         (!row0_is_ones && num_src > 8u && num_src + num_dst >= 16u && len >= 16384u)) &&
-        matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3]);
+        (num_src >= 12u && len >= 1024u &&
+         matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3])) ||
+        (!row0_is_ones && num_src > 8u && num_src + num_dst >= 16u && len >= 16384u &&
+         matmul_ptrs_l2_64k_aliased(srcs[0], srcs[1], srcs[2], srcs[3]));
     // For single-pass NT writes with <= 8 dst rows (e.g. 16+4 cold DRAM encode/decode),
     // bypass the aliased helpers completely: NT stores allocate 0 L1D/L2 ways, each source
     // is streamed once with zero cross-tile reuse, and skipping `sp` packing avoids memcpy.

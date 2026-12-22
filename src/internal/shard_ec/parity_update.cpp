@@ -719,7 +719,7 @@ CHEETAH_NOINLINE bool try_execute_bulk_panel_1src_gf8(const PuPanelExecCtx* c,
         (c->isa_tier == 3u &&
          (static_cast<size_t>(c->r_cnt) + (is_rep ? 2u : 1u)) * worker_bytes > size_t{786432u})
             ? kUpdateTileBytes
-            : size_t{32768u};
+            : ((c->isa_tier == 6u || c->isa_tier == 7u) ? size_t{65536u} : size_t{32768u});
     size_t pos = off_begin;
     while (pos < off_end) {
         const size_t tile4k = std::min<size_t>(kUpdateTileBytes, off_end - pos);
@@ -1045,7 +1045,7 @@ CHEETAH_NOINLINE void execute_small_tier_updates(const PuTierRunArgs* a) noexcep
 
     // Evaluate all R <= 64 rows once upfront (64 * 4 * 4 = 1,024 B on caller stack, 0 worker stack,
     // 1 single thread-pool barrier even when 16 < R <= 64!).
-    uint32_t all_coeffs[kUpdateZeroWsMaxR * kUpdateZeroWsMaxU]{};
+    uint32_t all_coeffs[kUpdateZeroWsMaxR * kUpdateZeroWsMaxU];
     eval_small_panel_rows(*a->desc, active_idx, u_cnt, 0u, a->R,
                           a->col_cache, a->col_cache_bytes, all_coeffs);
 
