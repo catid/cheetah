@@ -126,4 +126,4 @@ Full bibliographic citations and DOIs live in **[docs/math/08-references.md](doc
 
 ## License
 
-BSD-3-Clause — see **[License.md](License.md)**.
+BSD-3-Clause — see **[License.md](License.md)** and **[PATENTS.md](PATENTS.md)** (irrevocable patent grant & non-assertion pledge).
