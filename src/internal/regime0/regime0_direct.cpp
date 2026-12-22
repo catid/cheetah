@@ -2737,9 +2737,10 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
         return CodecStatus::Ok;
     }
 
-    // Single parallel dispatch over full shard_bytes (OPT-1): 100% stack-resident (0B WS!);
-    // the 64B-aligned bulk path runs single-pass pretransposed across ALL K <= 255 with zero
-    // temporary packet buffers, while any trailing < 64B tail uses `verify_tail_lt64`.
+    // Single parallel dispatch over full shard_bytes (OPT-1): bounded stack-resident (0B WS!);
+    // the 64B-aligned bulk path dispatches single-pass pretransposed whenever the destination
+    // group fits the pretransposed path (falling back to batched `gf256_matmul_dispatch_range`
+    // otherwise), while any trailing < 64B tail uses `verify_tail_lt64`.
     auto verify_tail_lt64 = [&](uint32_t r0, uint32_t rcnt, size_t tail_off,
                                 size_t tail) CHEETAH_NOINLINE_NOVEC {
         alignas(64) uint8_t src_pkts[8][64]{};

@@ -11777,6 +11777,243 @@ bool solve_and_union_column(const ShardECModel& model,
 // C-18 Part 2: Schmidt-Sidorenko-Bossert (2009) Multi-Sequence Collaborative irs-BM
 // (CHEETAH_CORRECT_COLLABORATIVE_IRS), solving up to e <= R - s - 1 multi-lane random
 // corruptions in PolyArena (0 heap allocations, < 2 KiB stack!).
+// R5-P1-01: Zero-allocation F_{2^b} raw-column span filter (+0 B workspace growth).
+// Because `y -> T(y)` (`compute_grs_syndromes` + `Gamma(z)` deflation) is F_{2^b}-linear for all
+// `(s_D, s_P, known_e)`, any raw column `y` lying in the F_{2^b}-span of already-probed raw columns
+// maps into the span of already-ingested `T(y)` sequences / Hankel rows and can never increase rank.
+struct RawColSpanFilter {
+    uint32_t* piv = nullptr;
+    uint8_t*  scratch = nullptr;
+    uint8_t*  basis = nullptr;
+    size_t    stride = 0u;
+    uint32_t  R = 0u;
+    uint32_t  rank = 0u;
+    uint32_t  cap = 0u;
+
+    void init(uint8_t* buf, size_t buf_bytes, uint32_t r_in, size_t sb) noexcept {
+        piv = nullptr;
+        scratch = nullptr;
+        basis = nullptr;
+        stride = (static_cast<size_t>(r_in) * sb + size_t{63u}) & ~size_t{63u};
+        R = r_in;
+        rank = 0u;
+        cap = 0u;
+        if (buf == nullptr || r_in == 0u || stride == 0u) return;
+        const uintptr_t p0 = reinterpret_cast<uintptr_t>(buf);
+        const uintptr_t p_al = (p0 + size_t{63u}) & ~size_t{63u};
+        const size_t pad = static_cast<size_t>(p_al - p0);
+        if (buf_bytes <= pad + size_t{64u} + size_t{2u} * stride) return;
+        uint8_t* cur = buf + pad;
+        const size_t rem = buf_bytes - pad - size_t{64u} - stride;
+        piv = start_lifetime_array<uint32_t>(cur, 16u);
+        scratch = cur + size_t{64u};
+        basis = scratch + stride;
+        cap = static_cast<uint32_t>(std::min<size_t>(size_t{16u}, rem / stride));
+    }
+
+    size_t bytes_reserved(uint8_t* base_buf) const noexcept {
+        if (cap == 0u || scratch == nullptr || base_buf == nullptr) return 0u;
+        const size_t head = static_cast<size_t>(scratch - base_buf);
+        return head + static_cast<size_t>(cap + 1u) * stride;
+    }
+};
+
+CHEETAH_NOINLINE bool raw_col_filter_accept(RawColSpanFilter& flt,
+                                            const FieldOps& f,
+                                            const uint8_t* y_col) noexcept {
+    if (flt.cap == 0u) return true;
+    const size_t sb = f.sym_bytes;
+    const uint32_t R = flt.R;
+    std::memcpy(flt.scratch, y_col, static_cast<size_t>(R) * sb);
+    for (uint32_t j = 0u; j < flt.rank; ++j) {
+        const uint32_t pj = flt.piv[j];
+        const uint32_t vj = f.load_sym(flt.scratch, pj);
+        if (vj != 0u) {
+            const uint8_t* brow = flt.basis + static_cast<size_t>(j) * flt.stride;
+            f.store_sym(flt.scratch, pj, 0u);
+            for (uint32_t c = pj + 1u; c < R; ++c) {
+                const uint32_t bc = f.load_sym(brow, c);
+                if (bc != 0u) {
+                    f.store_sym(flt.scratch, c, f.load_sym(flt.scratch, c) ^ f.mul(vj, bc));
+                }
+            }
+        }
+    }
+    uint32_t new_piv = UINT32_MAX;
+    uint32_t lead = 0u;
+    for (uint32_t c = 0u; c < R; ++c) {
+        const uint32_t vc = f.load_sym(flt.scratch, c);
+        if (vc != 0u) {
+            new_piv = c;
+            lead = vc;
+            break;
+        }
+    }
+    if (new_piv == UINT32_MAX) {
+        return false;
+    }
+    if (flt.rank < flt.cap) {
+        uint8_t* dst = flt.basis + static_cast<size_t>(flt.rank) * flt.stride;
+        const uint32_t inv_lead = (lead == 1u) ? 1u : f.inv(lead);
+        std::memset(dst, 0, static_cast<size_t>(new_piv) * sb);
+        f.store_sym(dst, new_piv, 1u);
+        for (uint32_t c = new_piv + 1u; c < R; ++c) {
+            const uint32_t rc = f.load_sym(flt.scratch, c);
+            f.store_sym(dst, c, (rc == 0u || inv_lead == 1u) ? rc : f.mul(rc, inv_lead));
+        }
+        flt.piv[flt.rank] = new_piv;
+        ++flt.rank;
+    }
+    return true;
+}
+
+CHEETAH_NOINLINE bool try_solve_collaborative_bm(
+    const ShardECModel& model,
+    PolyArena& arena,
+    FftMulScratch& fft,
+    const PolySpan* T_seqs,
+    uint32_t m_col,
+    uint32_t R_prime,
+    uint32_t e_rem,
+    uint32_t known_e,
+    size_t after_t_mark,
+    bool preserve_t_seqs,
+    const uint32_t* erased_d,
+    uint32_t s_D,
+    const uint32_t* erased_p,
+    uint32_t s_P,
+    uint32_t* more_slots,
+    uint8_t* extra_scratch,
+    size_t extra_scratch_bytes,
+    uint32_t* cand_err,
+    uint32_t& e_cnt,
+    uint32_t e_max,
+    bool* out_grew) noexcept {
+    if (m_col == 0u) return false;
+    const FieldOps& f = model.f;
+    const size_t sb = f.sym_bytes;
+
+    arena.restore(after_t_mark);
+    PolySpan C = arena.alloc_zero(R_prime + 1u);
+    PolySpan C_old = arena.alloc_zero(R_prime + 1u);
+    PolySpan B_aux[16]{};
+    for (uint32_t h = 0u; h < m_col; ++h) {
+        B_aux[h] = arena.alloc_zero(R_prime + 1u);
+    }
+    if (arena.oom) return false;
+    arena.set(C, 0u, 1u);
+
+    uint32_t L = 0u;
+    bool     has_aux[16]{};
+    uint32_t L_aux[16]{};
+    uint32_t n_aux[16]{};
+    uint32_t d_aux[16]{};
+
+    for (uint32_t n = 0u; n < R_prime; ++n) {
+        for (uint32_t h = 0u; h < m_col; ++h) {
+            if (n < L) continue;
+            const uint8_t* seq_h = arena.ptr_of(T_seqs[h].off);
+            uint32_t d = f.load_sym(seq_h, n);
+            const uint8_t* c_ptr = arena.ptr_of(C.off);
+            for (uint32_t j = 1u; j <= L; ++j) {
+                const uint32_t cj = f.load_sym(c_ptr, j);
+                if (cj != 0u) {
+                    const uint32_t sv = f.load_sym(seq_h, n - j);
+                    if (sv != 0u) d ^= f.mul(cj, sv);
+                }
+            }
+            if (d == 0u) continue;
+
+            const uint32_t L_old = L;
+            std::memcpy(arena.ptr_of(C_old.off), c_ptr, static_cast<size_t>(L_old + 1u) * sb);
+            if (!has_aux[h]) {
+                std::memcpy(arena.ptr_of(B_aux[h].off), arena.ptr_of(C_old.off),
+                            static_cast<size_t>(L_old + 1u) * sb);
+                L_aux[h] = L_old;
+                n_aux[h] = n;
+                d_aux[h] = d;
+                has_aux[h] = true;
+                L = n + 1u;
+            } else {
+                const uint32_t delta = n - n_aux[h];
+                const uint32_t scale = f.mul(d, f.inv(d_aux[h]));
+                const uint32_t L_cand = L_aux[h] + delta;
+                if (L_cand > R_prime) return false;
+                uint8_t* cmut = arena.ptr_of(C.off);
+                const uint8_t* bh_ptr = arena.ptr_of(B_aux[h].off);
+                for (uint32_t j = 0u; j <= L_aux[h]; ++j) {
+                    const uint32_t bj = f.load_sym(bh_ptr, j);
+                    if (bj != 0u) {
+                        const uint32_t prev = f.load_sym(cmut, j + delta);
+                        f.store_sym(cmut, j + delta, prev ^ f.mul(scale, bj));
+                    }
+                }
+                if (L_cand > L) {
+                    std::memcpy(arena.ptr_of(B_aux[h].off), arena.ptr_of(C_old.off),
+                                static_cast<size_t>(L_old + 1u) * sb);
+                    L_aux[h] = L_old;
+                    n_aux[h] = n;
+                    d_aux[h] = d;
+                    L = L_cand;
+                }
+            }
+        }
+    }
+
+    if (L == 0u || L > e_rem || L >= R_prime) return false;
+    // W4-P0-05: Exact Schmidt-Sidorenko simultaneous key-equation uniqueness certificate
+    // (Theorem 2: H_L has full column rank == L iff m_col * (R_prime - L) >= L and every
+    // active shift-register jump satisfies L_aux[h] + (R_prime - n_aux[h]) > L).
+    if (static_cast<uint64_t>(m_col) * static_cast<uint64_t>(R_prime - L) <
+        static_cast<uint64_t>(L)) {
+        return false;
+    }
+    for (uint32_t h = 0u; h < m_col; ++h) {
+        if (has_aux[h] && (L_aux[h] + (R_prime - n_aux[h]) <= L)) {
+            return false;
+        }
+    }
+
+    {
+        const uint8_t* c_ptr = arena.ptr_of(C.off);
+        for (uint32_t h = 0u; h < m_col; ++h) {
+            const uint8_t* seq_h = arena.ptr_of(T_seqs[h].off);
+            for (uint32_t n = L; n < R_prime; ++n) {
+                uint32_t d = f.load_sym(seq_h, n);
+                for (uint32_t j = 1u; j <= L; ++j) {
+                    const uint32_t cj = f.load_sym(c_ptr, j);
+                    if (cj != 0u) {
+                        const uint32_t sv = f.load_sym(seq_h, n - j);
+                        if (sv != 0u) d ^= f.mul(cj, sv);
+                    }
+                }
+                if (d != 0u) return false;
+            }
+        }
+    }
+
+    PolySpan fl = forward_locator_from_bm(arena, L, PolySpan{C.off, L + 1u});
+    PolySpan tlam = arena.compact_to(preserve_t_seqs ? after_t_mark : 0u, fl);
+    if (arena.oom) return false;
+
+    uint32_t more_cnt = 0u;
+    if (!model.locate_roots(arena, fft, tlam, erased_d, s_D, erased_p, s_P,
+                            more_slots, e_rem, more_cnt,
+                            extra_scratch, extra_scratch_bytes)) {
+        return false;
+    }
+    if (more_cnt != L) return false;
+    if (known_e > 0u && !sorted_arrays_disjoint(cand_err, e_cnt, more_slots, more_cnt)) {
+        return false;
+    }
+    bool grew = false;
+    if (!union_sorted_errors(cand_err, e_cnt, more_slots, more_cnt, e_max, grew)) {
+        return false;
+    }
+    if (out_grew != nullptr) *out_grew = grew;
+    return true;
+}
+
 CHEETAH_NOINLINE bool solve_collaborative_irs_columns(const ShardECModel& model,
                                                       const ShardECKernelTable& kt,
                                                       ShardECWorkView& ws,
@@ -11882,8 +12119,25 @@ CHEETAH_NOINLINE bool solve_collaborative_irs_columns(const ShardECModel& model,
         else if (f.bits == 32u) v_par_cache = fft.buf[3];
     }
 
+    RawColSpanFilter raw_flt{};
+    constexpr size_t kSeqLAl = (kSeqLBytes + size_t{63u}) & ~size_t{63u};
+    if (ws.collab_rank_buf != nullptr && ws.collab_rank_bytes > kSeqLAl) {
+        raw_flt.init(ws.collab_rank_buf + kSeqLAl, ws.collab_rank_bytes - kSeqLAl, R, sb);
+    }
+    const size_t flt_end_off =
+        (raw_flt.cap > 0u) ? raw_flt.bytes_reserved(ws.collab_rank_buf) : kSeqLAl;
+    uint8_t* early_extra_buf =
+        (ws.collab_rank_buf != nullptr && ws.collab_rank_bytes > flt_end_off)
+            ? (ws.collab_rank_buf + flt_end_off)
+            : nullptr;
+    const size_t early_extra_bytes =
+        (early_extra_buf != nullptr) ? (ws.collab_rank_bytes - flt_end_off) : 0u;
+
     uint32_t seq_piv[16]{};
     auto build_one_t_seq = [&](const uint8_t* y_col, uint32_t dst_h) noexcept -> bool {
+        if (!raw_col_filter_accept(raw_flt, f, y_col)) {
+            return false;
+        }
         arena.restore(after_t_mark);
         model.compute_grs_syndromes(y_col, syn_slot0, S_out, gf16_64k, &kt, pool, v_par_cache, &v_par_ready);
         uint8_t* t_dst = arena.ptr_of(T_seqs[dst_h].off);
@@ -11983,7 +12237,28 @@ CHEETAH_NOINLINE bool solve_collaborative_irs_columns(const ShardECModel& model,
         if (lane == hint_lane) continue;
         probe_one_lane(lane);
     }
-    if (m_col < target_m && total_lanes > max_probes) {
+    const bool has_unprobed_lanes = (m_col < target_m && total_lanes > max_probes);
+    if (m_col == 0u && !has_unprobed_lanes) {
+        return true;
+    }
+    // R5-P1-01: Attempt certified Schmidt-Sidorenko solve immediately from projections + <= 64
+    // strided probes before falling back to an exhaustive unvisited-lane scan.
+    if (m_col > 0u) {
+        if (try_solve_collaborative_bm(
+                model, arena, fft, T_seqs, m_col, R_prime, e_rem, known_e,
+                after_t_mark, /*preserve_t_seqs=*/has_unprobed_lanes,
+                erased_d, s_D, erased_p, s_P, ws.support_slot3,
+                has_unprobed_lanes ? early_extra_buf : ws.collab_rank_buf,
+                has_unprobed_lanes ? early_extra_bytes : ws.collab_rank_bytes,
+                cand_err, e_cnt, e_max, out_grew)) {
+            return true;
+        }
+        if (!has_unprobed_lanes) {
+            return false;
+        }
+    }
+
+    if (has_unprobed_lanes) {
         for (size_t lane = 0u; lane < total_lanes && m_col < target_m; ++lane) {
             if (lane == hint_lane) continue;
             if ((lane % stride_lane) == 0u && (lane / stride_lane) < max_probes) continue;
@@ -11992,127 +12267,12 @@ CHEETAH_NOINLINE bool solve_collaborative_irs_columns(const ShardECModel& model,
     }
 
     if (m_col == 0u) return true;
-
-    arena.restore(after_t_mark);
-    PolySpan C = arena.alloc_zero(R_prime + 1u);
-    PolySpan C_old = arena.alloc_zero(R_prime + 1u);
-    PolySpan B_aux[16]{};
-    for (uint32_t h = 0u; h < m_col; ++h) {
-        B_aux[h] = arena.alloc_zero(R_prime + 1u);
-    }
-    if (arena.oom) return false;
-    arena.set(C, 0u, 1u);
-
-    uint32_t L = 0u;
-    bool     has_aux[16]{};
-    uint32_t L_aux[16]{};
-    uint32_t n_aux[16]{};
-    uint32_t d_aux[16]{};
-
-    for (uint32_t n = 0u; n < R_prime; ++n) {
-        for (uint32_t h = 0u; h < m_col; ++h) {
-            if (n < L) continue;
-            const uint8_t* seq_h = arena.ptr_of(T_seqs[h].off);
-            uint32_t d = f.load_sym(seq_h, n);
-            const uint8_t* c_ptr = arena.ptr_of(C.off);
-            for (uint32_t j = 1u; j <= L; ++j) {
-                const uint32_t cj = f.load_sym(c_ptr, j);
-                if (cj != 0u) {
-                    const uint32_t sv = f.load_sym(seq_h, n - j);
-                    if (sv != 0u) d ^= f.mul(cj, sv);
-                }
-            }
-            if (d == 0u) continue;
-
-            const uint32_t L_old = L;
-            std::memcpy(arena.ptr_of(C_old.off), c_ptr, static_cast<size_t>(L_old + 1u) * sb);
-            if (!has_aux[h]) {
-                std::memcpy(arena.ptr_of(B_aux[h].off), arena.ptr_of(C_old.off),
-                            static_cast<size_t>(L_old + 1u) * sb);
-                L_aux[h] = L_old;
-                n_aux[h] = n;
-                d_aux[h] = d;
-                has_aux[h] = true;
-                L = n + 1u;
-            } else {
-                const uint32_t delta = n - n_aux[h];
-                const uint32_t scale = f.mul(d, f.inv(d_aux[h]));
-                const uint32_t L_cand = L_aux[h] + delta;
-                if (L_cand > R_prime) return false;
-                uint8_t* cmut = arena.ptr_of(C.off);
-                const uint8_t* bh_ptr = arena.ptr_of(B_aux[h].off);
-                for (uint32_t j = 0u; j <= L_aux[h]; ++j) {
-                    const uint32_t bj = f.load_sym(bh_ptr, j);
-                    if (bj != 0u) {
-                        const uint32_t prev = f.load_sym(cmut, j + delta);
-                        f.store_sym(cmut, j + delta, prev ^ f.mul(scale, bj));
-                    }
-                }
-                if (L_cand > L) {
-                    std::memcpy(arena.ptr_of(B_aux[h].off), arena.ptr_of(C_old.off),
-                                static_cast<size_t>(L_old + 1u) * sb);
-                    L_aux[h] = L_old;
-                    n_aux[h] = n;
-                    d_aux[h] = d;
-                    L = L_cand;
-                }
-            }
-        }
-    }
-
-    if (L == 0u || L > e_rem || L >= R_prime) return false;
-    // W4-P0-05: Exact Schmidt-Sidorenko simultaneous key-equation uniqueness certificate
-    // (Theorem 2: H_L has full column rank == L iff m_col * (R_prime - L) >= L and every
-    // active shift-register jump satisfies L_aux[h] + (R_prime - n_aux[h]) > L).
-    if (static_cast<uint64_t>(m_col) * static_cast<uint64_t>(R_prime - L) <
-        static_cast<uint64_t>(L)) {
-        return false;
-    }
-    for (uint32_t h = 0u; h < m_col; ++h) {
-        if (has_aux[h] && (L_aux[h] + (R_prime - n_aux[h]) <= L)) {
-            return false;
-        }
-    }
-
-    {
-        const uint8_t* c_ptr = arena.ptr_of(C.off);
-        for (uint32_t h = 0u; h < m_col; ++h) {
-            const uint8_t* seq_h = arena.ptr_of(T_seqs[h].off);
-            for (uint32_t n = L; n < R_prime; ++n) {
-                uint32_t d = f.load_sym(seq_h, n);
-                for (uint32_t j = 1u; j <= L; ++j) {
-                    const uint32_t cj = f.load_sym(c_ptr, j);
-                    if (cj != 0u) {
-                        const uint32_t sv = f.load_sym(seq_h, n - j);
-                        if (sv != 0u) d ^= f.mul(cj, sv);
-                    }
-                }
-                if (d != 0u) return false;
-            }
-        }
-    }
-
-    PolySpan fl = forward_locator_from_bm(arena, L, PolySpan{C.off, L + 1u});
-    PolySpan tlam = arena.compact_to(0u, fl);
-    if (arena.oom) return false;
-
-    uint32_t* more_slots = ws.support_slot3;
-    uint32_t more_cnt = 0u;
-    if (!model.locate_roots(arena, fft, tlam, erased_d, s_D, erased_p, s_P,
-                            more_slots, e_rem, more_cnt,
-                            ws.collab_rank_buf, ws.collab_rank_bytes)) {
-        return false;
-    }
-    if (more_cnt != L) return false;
-    if (known_e > 0u && !sorted_arrays_disjoint(cand_err, e_cnt, more_slots, more_cnt)) {
-        return false;
-    }
-    bool grew = false;
-    if (!union_sorted_errors(cand_err, e_cnt, more_slots, more_cnt, e_max, grew)) {
-        return false;
-    }
-    if (out_grew != nullptr) *out_grew = grew;
-    return true;
+    return try_solve_collaborative_bm(
+        model, arena, fft, T_seqs, m_col, R_prime, e_rem, known_e,
+        after_t_mark, /*preserve_t_seqs=*/false,
+        erased_d, s_D, erased_p, s_P, ws.support_slot3,
+        ws.collab_rank_buf, ws.collab_rank_bytes,
+        cand_err, e_cnt, e_max, out_grew);
 }
 
 // R2-P0-04: Global undeflated Hankel full-column-rank uniqueness certificate for multi-tile
@@ -12167,7 +12327,7 @@ CHEETAH_NOINLINE bool init_global_collab_rank_ctx(GlobalCollabRankCtx& g,
     const FieldOps& f = model.f;
     const size_t sb = f.sym_bytes;
 
-    g.pivots = reinterpret_cast<uint32_t*>(ws.collab_rank_buf);
+    g.pivots = nullptr;
     g.persist_arena.init(f, ws.collab_rank_buf + piv_bytes, ws.collab_rank_bytes - piv_bytes);
     g.L = e_cnt;
     g.s = s;
@@ -12207,6 +12367,7 @@ CHEETAH_NOINLINE bool init_global_collab_rank_ctx(GlobalCollabRankCtx& g,
         g.row_sp = g.persist_arena.alloc_zero(e_cnt);
         g.basis_sp = g.persist_arena.alloc_zero(static_cast<size_t>(e_cnt) * static_cast<size_t>(e_cnt));
         if (g.persist_arena.oom) return false;
+        g.pivots = start_lifetime_array<uint32_t>(ws.collab_rank_buf, static_cast<size_t>(e_cnt));
         for (uint32_t i = 0u; i < e_cnt; ++i) g.pivots[i] = UINT32_MAX;
     } else {
         g.use_echelon = false;
@@ -12406,7 +12567,8 @@ CHEETAH_NOINLINE void ingest_global_collab_tile(GlobalCollabRankCtx& g,
                                                 PinnedThreadPool* pool,
                                                 uint32_t max_add_cols = 16u,
                                                 size_t tile_idx = std::numeric_limits<size_t>::max(),
-                                                bool skip_proj = false) noexcept {
+                                                bool skip_proj = false,
+                                                bool allow_exhaustive = false) noexcept {
     if (g.use_echelon ? (g.rank >= g.L) : (g.m_col >= g.target_m)) return;
     const FieldOps& f = model.f;
     const size_t sb = f.sym_bytes;
@@ -12418,14 +12580,19 @@ CHEETAH_NOINLINE void ingest_global_collab_tile(GlobalCollabRankCtx& g,
     FftMulScratch tmp_fft{};
     tmp_fft.init(f, ws.ov2_fft, ws.ov2_fft_slot_bytes, ws.ov2_fft_sz, &kt, pool);
     uint8_t* raw_y = tmp_fft.buf[4];
-    const uintptr_t tail_lo = reinterpret_cast<uintptr_t>(ws.ov2_arena) +
-                              ((static_cast<size_t>(4u) * (static_cast<size_t>(R) + 4u) * sb + size_t{63u}) & ~size_t{63u});
+    const size_t ov2_used_lo =
+        (static_cast<size_t>(4u) * (static_cast<size_t>(R) + 4u) * sb + size_t{63u}) & ~size_t{63u};
+    const uintptr_t tail_lo = reinterpret_cast<uintptr_t>(ws.ov2_arena) + ov2_used_lo;
     const uintptr_t tail_hi = reinterpret_cast<uintptr_t>(raw_y);
     uint8_t* gf16_64k =
         (model.is_direct && f.bits == 16u && tail_hi > tail_lo &&
          (tail_hi - tail_lo) >= size_t{131072u})
             ? reinterpret_cast<uint8_t*>(tail_lo)
             : nullptr;
+    RawColSpanFilter raw_flt{};
+    if (gf16_64k == nullptr && ws.ov2_arena != nullptr && ws.ov2_arena_bytes > ov2_used_lo) {
+        raw_flt.init(ws.ov2_arena + ov2_used_lo, ws.ov2_arena_bytes - ov2_used_lo, R, sb);
+    }
     uint8_t* v_par_cache = nullptr;
     bool v_par_ready = false;
     if (!model.is_direct && model.desc.is_highrate) {
@@ -12450,7 +12617,9 @@ CHEETAH_NOINLINE void ingest_global_collab_tile(GlobalCollabRankCtx& g,
         for (uint32_t p = 0u; p < ws.p0; ++p) {
             if (tile_done()) return;
             const uint8_t* p_col = ws.proj_cols + static_cast<size_t>(p) * R * sb;
-            ingest_global_collab_column(g, model, kt, ws, p_col, gf16_64k, v_par_cache, v_par_ready, pool);
+            if (raw_col_filter_accept(raw_flt, f, p_col)) {
+                ingest_global_collab_column(g, model, kt, ws, p_col, gf16_64k, v_par_cache, v_par_ready, pool);
+            }
         }
         if (tile_done()) return;
     }
@@ -12469,28 +12638,28 @@ CHEETAH_NOINLINE void ingest_global_collab_tile(GlobalCollabRankCtx& g,
             f.store_sym(raw_y, r, v);
             if (v != 0u) any_nz_y = true;
         }
-        if (any_nz_y) {
+        if (any_nz_y && raw_col_filter_accept(raw_flt, f, raw_y)) {
             ingest_global_collab_column(g, model, kt, ws, raw_y, gf16_64k, v_par_cache, v_par_ready, pool);
         }
     };
 
     const size_t max_probes = std::min<size_t>(total_lanes, size_t{64u});
     const size_t stride_lane = std::max<size_t>(1u, total_lanes / max_probes);
-    if (!skip_proj) {
+    if (!allow_exhaustive) {
         for (size_t pr = 0u; pr < max_probes; ++pr) {
             if (tile_done()) return;
             probe_lane((pr * stride_lane) % total_lanes);
         }
-        if (tile_done()) return;
+        return;
     }
-    if (total_lanes > max_probes || skip_proj) {
+    if (total_lanes > max_probes) {
         size_t start_lane =
             (g.tile_lane_cursor != nullptr && tile_idx < 64u)
                 ? static_cast<size_t>(g.tile_lane_cursor[tile_idx])
                 : size_t{0u};
         size_t lane = start_lane;
         for (; lane < total_lanes && !tile_done(); ++lane) {
-            if (!skip_proj && (lane % stride_lane) == 0u && (lane / stride_lane) < max_probes) {
+            if ((lane % stride_lane) == 0u && (lane / stride_lane) < max_probes) {
                 continue;
             }
             probe_lane(lane);
@@ -15547,6 +15716,12 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
             auto collab_done = [](const GlobalCollabRankCtx& c) noexcept -> bool {
                 return c.use_echelon ? (c.rank >= c.L) : (c.m_col >= c.target_m);
             };
+            auto collab_can_try_finalize = [](const GlobalCollabRankCtx& c) noexcept -> bool {
+                if (c.use_echelon) return c.rank == c.L;
+                return c.m_col > 0u &&
+                       static_cast<uint64_t>(c.m_col) * static_cast<uint64_t>(c.R_u - c.L) >=
+                           static_cast<uint64_t>(c.L);
+            };
             size_t m2_dirty_tiles = 0u;
             for (size_t ti = 0u; ti < part.num_exec_tiles; ++ti) {
                 if (is_dirty_bit(ws.dirty_tile_bits, ti)) ++m2_dirty_tiles;
@@ -15556,31 +15731,26 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
                     ? std::max<uint32_t>(
                           2u, static_cast<uint32_t>((gctx.target_m + m2_dirty_tiles - 1u) / m2_dirty_tiles))
                     : gctx.target_m;
-            const size_t initial_live_tile =
-                (last_live_tile != std::numeric_limits<size_t>::max() &&
-                 is_dirty_bit(ws.dirty_tile_bits, last_live_tile))
-                    ? last_live_tile
-                    : std::numeric_limits<size_t>::max();
-            if (initial_live_tile != std::numeric_limits<size_t>::max()) {
-                ingest_global_collab_tile(gctx, model, kt, ws, ws.syn_buf, syn_stride, 0u,
-                                          last_live_slen, erased_p, s_P, pool, pass1_quota,
-                                          initial_live_tile, /*skip_proj=*/false);
-            }
-            for (uint32_t cpass = 0u; cpass < 2u && !collab_done(gctx); ++cpass) {
+            // R5-P1-01 Stage 1 (fast): projections + <= 64 strided probes per dirty tile (`allow_exhaustive=false`).
+            bool certified = false;
+            for (uint32_t cpass = 0u; cpass < 2u && !certified && !collab_done(gctx); ++cpass) {
                 if (cpass == 1u && (gctx.use_echelon || m2_dirty_tiles <= 1u)) break;
                 const uint32_t quota = (cpass == 0u) ? pass1_quota : gctx.target_m;
-                if (cpass == 1u && last_live_tile != std::numeric_limits<size_t>::max() &&
-                    is_dirty_bit(ws.dirty_tile_bits, last_live_tile)) {
+                const size_t cur_live_tile =
+                    (last_live_tile != std::numeric_limits<size_t>::max() &&
+                     is_dirty_bit(ws.dirty_tile_bits, last_live_tile))
+                        ? last_live_tile
+                        : std::numeric_limits<size_t>::max();
+                if (cur_live_tile != std::numeric_limits<size_t>::max()) {
                     ingest_global_collab_tile(gctx, model, kt, ws, ws.syn_buf, syn_stride, 0u,
                                               last_live_slen, erased_p, s_P, pool, quota,
-                                              last_live_tile, /*skip_proj=*/true);
-                    if (collab_done(gctx)) break;
+                                              cur_live_tile, /*skip_proj=*/(cpass > 0u),
+                                              /*allow_exhaustive=*/false);
                 }
-                const size_t skip_tile = (cpass == 0u) ? initial_live_tile : last_live_tile;
                 size_t ct_idx = 0u;
-                for (size_t off = 0u; off < s_phys;) {
+                for (size_t off = 0u; off < s_phys && !collab_done(gctx);) {
                     const size_t slen = next_partition_slice(part, s_phys, off);
-                    if (is_dirty_bit(ws.dirty_tile_bits, ct_idx) && ct_idx != skip_tile) {
+                    if (is_dirty_bit(ws.dirty_tile_bits, ct_idx) && ct_idx != cur_live_tile) {
                         CodecStatus cst = CodecStatus::Ok;
                         (void)compute_syn_slice(codec, model, kt, ws, orig_c, par_c, syn_stride,
                                                 0u, off, slen, buffer_bytes, pool, cst);
@@ -15596,16 +15766,59 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
                         last_live_slen = slen;
                         ingest_global_collab_tile(gctx, model, kt, ws, ws.syn_buf, syn_stride, 0u,
                                                   slen, erased_p, s_P, pool, quota,
-                                                  ct_idx, /*skip_proj=*/(cpass > 0u));
-                        if (collab_done(gctx)) {
-                            break;
-                        }
+                                                  ct_idx, /*skip_proj=*/(cpass > 0u),
+                                                  /*allow_exhaustive=*/false);
                     }
                     off += slen;
                     ++ct_idx;
                 }
+                if (collab_can_try_finalize(gctx)) {
+                    certified = finalize_global_collab_rank_ctx(gctx, model, ws);
+                }
             }
-            if (!finalize_global_collab_rank_ctx(gctx, model, ws)) {
+            // Stage 2 (exhaustive fallback): only if Stage 1 did not yet certify and m_col/rank < cap!
+            if (!certified && !collab_done(gctx)) {
+                const size_t stage2_live =
+                    (last_live_tile != std::numeric_limits<size_t>::max() &&
+                     is_dirty_bit(ws.dirty_tile_bits, last_live_tile))
+                        ? last_live_tile
+                        : std::numeric_limits<size_t>::max();
+                if (stage2_live != std::numeric_limits<size_t>::max()) {
+                    ingest_global_collab_tile(gctx, model, kt, ws, ws.syn_buf, syn_stride, 0u,
+                                              last_live_slen, erased_p, s_P, pool, gctx.target_m,
+                                              stage2_live, /*skip_proj=*/true,
+                                              /*allow_exhaustive=*/true);
+                }
+                size_t ct_idx = 0u;
+                for (size_t off = 0u; off < s_phys && !collab_done(gctx);) {
+                    const size_t slen = next_partition_slice(part, s_phys, off);
+                    if (is_dirty_bit(ws.dirty_tile_bits, ct_idx) && ct_idx != stage2_live) {
+                        CodecStatus cst = CodecStatus::Ok;
+                        (void)compute_syn_slice(codec, model, kt, ws, orig_c, par_c, syn_stride,
+                                                0u, off, slen, buffer_bytes, pool, cst);
+                        tables_dirty = true;
+                        if (cst != CodecStatus::Ok) {
+                            last_live_tile = std::numeric_limits<size_t>::max();
+                            last_live_off = 0u;
+                            last_live_slen = 0u;
+                            return map_slice_hook_error(cst);
+                        }
+                        last_live_tile = ct_idx;
+                        last_live_off = off;
+                        last_live_slen = slen;
+                        ingest_global_collab_tile(gctx, model, kt, ws, ws.syn_buf, syn_stride, 0u,
+                                                  slen, erased_p, s_P, pool, gctx.target_m,
+                                                  ct_idx, /*skip_proj=*/true,
+                                                  /*allow_exhaustive=*/true);
+                    }
+                    off += slen;
+                    ++ct_idx;
+                }
+                if (collab_can_try_finalize(gctx)) {
+                    certified = finalize_global_collab_rank_ctx(gctx, model, ws);
+                }
+            }
+            if (!certified) {
                 write_report_failure(out_report, s);
                 return CHEETAH_UNCORRECTABLE;
             }
@@ -16216,30 +16429,57 @@ static CHEETAH_NOINLINE CheetahResult finish_mode1_phase2_from_blob(
                 auto collab_done = [](const GlobalCollabRankCtx& c) noexcept -> bool {
                     return c.use_echelon ? (c.rank >= c.L) : (c.m_col >= c.target_m);
                 };
+                auto collab_can_try_finalize = [](const GlobalCollabRankCtx& c) noexcept -> bool {
+                    if (c.use_echelon) return c.rank == c.L;
+                    return c.m_col > 0u &&
+                           static_cast<uint64_t>(c.m_col) * static_cast<uint64_t>(c.R_u - c.L) >=
+                               static_cast<uint64_t>(c.L);
+                };
                 const uint32_t pass1_quota =
                     (!gctx.use_echelon && dirty_tile_count > 1u)
                         ? std::max<uint32_t>(
                               2u, static_cast<uint32_t>((gctx.target_m + dirty_tile_count - 1u) / dirty_tile_count))
                         : gctx.target_m;
-                for (uint32_t cpass = 0u; cpass < 2u && !collab_done(gctx); ++cpass) {
+                // R5-P1-01 Stage 1 (fast): projections + <= 64 strided probes per dirty tile (`allow_exhaustive=false`).
+                bool certified = false;
+                for (uint32_t cpass = 0u; cpass < 2u && !certified && !collab_done(gctx); ++cpass) {
                     if (cpass == 1u && (gctx.use_echelon || dirty_tile_count <= 1u)) break;
                     const uint32_t quota = (cpass == 0u) ? pass1_quota : gctx.target_m;
                     size_t ct_idx = 0u;
-                    for (size_t off = 0u; off < s_phys;) {
+                    for (size_t off = 0u; off < s_phys && !collab_done(gctx);) {
                         const size_t slen = next_partition_slice(part, s_phys, off);
                         if (is_dirty_bit(ws.dirty_tile_bits, ct_idx)) {
                             ingest_global_collab_tile(gctx, model, kt, ws, ws.syn_buf, syn_stride, off,
                                                       slen, erased_p, s_P, pool, quota,
-                                                      ct_idx, /*skip_proj=*/(cpass > 0u));
-                            if (collab_done(gctx)) {
-                                break;
-                            }
+                                                      ct_idx, /*skip_proj=*/(cpass > 0u),
+                                                      /*allow_exhaustive=*/false);
                         }
                         off += slen;
                         ++ct_idx;
                     }
+                    if (collab_can_try_finalize(gctx)) {
+                        certified = finalize_global_collab_rank_ctx(gctx, model, ws);
+                    }
                 }
-                if (!finalize_global_collab_rank_ctx(gctx, model, ws)) {
+                // Stage 2 (exhaustive fallback): only if Stage 1 did not yet certify and m_col/rank < cap!
+                if (!certified && !collab_done(gctx)) {
+                    size_t ct_idx = 0u;
+                    for (size_t off = 0u; off < s_phys && !collab_done(gctx);) {
+                        const size_t slen = next_partition_slice(part, s_phys, off);
+                        if (is_dirty_bit(ws.dirty_tile_bits, ct_idx)) {
+                            ingest_global_collab_tile(gctx, model, kt, ws, ws.syn_buf, syn_stride, off,
+                                                      slen, erased_p, s_P, pool, gctx.target_m,
+                                                      ct_idx, /*skip_proj=*/true,
+                                                      /*allow_exhaustive=*/true);
+                        }
+                        off += slen;
+                        ++ct_idx;
+                    }
+                    if (collab_can_try_finalize(gctx)) {
+                        certified = finalize_global_collab_rank_ctx(gctx, model, ws);
+                    }
+                }
+                if (!certified) {
                     write_report_failure(out_report, s);
                     return CHEETAH_UNCORRECTABLE;
                 }

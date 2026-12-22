@@ -5492,8 +5492,121 @@ int main(int argc, char** argv) {
                 CHECK(all_bytes_eq(w44.data() + static_cast<size_t>(i) * S4, S4, 0u));
             }
             cheetah_plan_destroy(p44);
+
+            // R5-P0-03: GF16 K=256, R=256, e=144 (137 <= e <= 256) collaborative IRS transitions
+            // ws.collab_rank_buf from solve_collaborative_irs_columns (136 u32s) into
+            // init_global_collab_rank_ctx echelon branch (g.pivots[0..143] explicit array lifetime)!
+            {
+                const uint32_t K16 = 256u, R16 = 256u, N16 = K16 + R16, E16 = 144u;
+                const size_t S16 = 256u;
+                CheetahOptions o16 = cheetah_options_default();
+                o16.cpu_isa = isa;
+                o16.num_threads = 1u;
+                CheetahPlan* p16 = nullptr;
+                CHECK(cheetah_plan_create(K16, R16, &o16, &p16) == CHEETAH_SUCCESS);
+                size_t ws16_b = 0u;
+                CHECK(cheetah_plan_scratch_bytes(p16, S16, CHEETAH_OP_CORRECT, 0u, &ws16_b) == CHEETAH_SUCCESS);
+                cheetah::AlignedBuffer ws16(ws16_b);
+                cheetah::AlignedBuffer w16(static_cast<size_t>(N16) * S16);
+                std::memset(w16.data(), 0, static_cast<size_t>(N16) * S16);
+                for (uint32_t e = 0u; e < E16; ++e) {
+                    const uint32_t slot = e * 3u;
+                    xor_pattern_bytes(w16.data() + static_cast<size_t>(slot) * S16, 0u, S16,
+                                      0x50030000ULL + e * 977ULL);
+                }
+                std::vector<void*> srw16(N16);
+                for (uint32_t i = 0u; i < N16; ++i) srw16[i] = w16.data() + static_cast<size_t>(i) * S16;
+                std::vector<uint32_t> locs16(R16, 0u);
+                CheetahErrorReport rep16{};
+                rep16.error_indices = locs16.data();
+                rep16.max_locations = R16;
+                CHECK(cheetah_plan_correct(p16, S16, srw16.data(), nullptr,
+                                           CHEETAH_CORRECT_ALL | CHEETAH_CORRECT_COLLABORATIVE_IRS,
+                                           &rep16, ws16.data(), ws16_b) == CHEETAH_SUCCESS);
+                CHECK(rep16.num_errors == E16);
+                for (uint32_t e = 0u; e < E16; ++e) {
+                    CHECK(locs16[e] == e * 3u);
+                    CHECK(all_bytes_eq(w16.data() + static_cast<size_t>(e * 3u) * S16, S16, 0u));
+                }
+                cheetah_plan_destroy(p16);
+            }
+
+            // R5-P1-01: GF16 K=640, R=384, S=8192 (4,096 nonzero lanes cycling through 3 disjoint 96-error
+            // vectors -> e=288 > 192, m_true = 3 < target_m): verifies early Schmidt-Sidorenko solve +
+            // RawColSpanFilter (completes in milliseconds without 4,096x compute_grs_syndromes cliff),
+            // AND verifies 2-vector rank-deficient e=288 stripe rejects quickly with 0 byte mutations!
+            {
+                const uint32_t K384 = 640u, R384 = 384u, N384 = K384 + R384, E384 = 288u;
+                const size_t S384 = 8192u;
+                const size_t lanes384 = S384 / 2u;
+                CheetahOptions o384 = cheetah_options_default();
+                o384.engine = CHEETAH_ENGINE_PHILCH16;  // Explicit planar GF16 wire layout (`lo`=[0..4095], `hi`=[4096..8191])
+                o384.cpu_isa = isa;
+                o384.num_threads = 1u;
+                CheetahPlan* p384 = nullptr;
+                CHECK(cheetah_plan_create(K384, R384, &o384, &p384) == CHEETAH_SUCCESS);
+                size_t ws384_b = 0u;
+                CHECK(cheetah_plan_scratch_bytes(p384, S384, CHEETAH_OP_CORRECT, 0u, &ws384_b) == CHEETAH_SUCCESS);
+                cheetah::AlignedBuffer ws384(ws384_b);
+                cheetah::AlignedBuffer w384(static_cast<size_t>(N384) * S384);
+                std::vector<void*> srw384(N384);
+                for (uint32_t i = 0u; i < N384; ++i) srw384[i] = w384.data() + static_cast<size_t>(i) * S384;
+                std::vector<uint32_t> locs384(R384, 0u);
+
+                // (a) Rank-deficient 2-vector e=288 witness across all 4,096 planar lanes -> CHEETAH_UNCORRECTABLE
+                std::memset(w384.data(), 0, static_cast<size_t>(N384) * S384);
+                for (size_t ln = 0u; ln < lanes384; ++ln) {
+                    const uint32_t grp = static_cast<uint32_t>(ln & 1u);
+                    const uint32_t base_e = grp * 144u;
+                    for (uint32_t j = 0u; j < 144u; ++j) {
+                        const uint32_t slot = (base_e + j) * 3u;
+                        uint8_t* sh = w384.data() + static_cast<size_t>(slot) * S384;
+                        const uint16_t val = static_cast<uint16_t>(1u + ((j * 73u + grp * 19u) & 0xFFFEu));
+                        const size_t pkt_off = (ln >> 5u) * 64u + (ln & 31u);
+                        sh[pkt_off] = static_cast<uint8_t>(val & 0xFFu);
+                        sh[pkt_off + 32u] = static_cast<uint8_t>((val >> 8u) & 0xFFu);
+                    }
+                }
+                cheetah::AlignedBuffer snap384(static_cast<size_t>(N384) * S384);
+                std::memcpy(snap384.data(), w384.data(), static_cast<size_t>(N384) * S384);
+                CheetahErrorReport rep384{};
+                rep384.error_indices = locs384.data();
+                rep384.max_locations = R384;
+                CHECK(cheetah_plan_correct(p384, S384, srw384.data(), nullptr,
+                                           CHEETAH_CORRECT_ALL | CHEETAH_CORRECT_COLLABORATIVE_IRS,
+                                           &rep384, ws384.data(), ws384_b) == CHEETAH_UNCORRECTABLE);
+                CHECK(std::memcmp(w384.data(), snap384.data(), static_cast<size_t>(N384) * S384) == 0);
+
+                // (b) Full-rank 3-vector e=288 witness across all 4,096 planar lanes -> CHEETAH_SUCCESS
+                std::memset(w384.data(), 0, static_cast<size_t>(N384) * S384);
+                for (size_t ln = 0u; ln < lanes384; ++ln) {
+                    const uint32_t grp = static_cast<uint32_t>(ln % 3u);
+                    const uint32_t base_e = grp * 96u;
+                    for (uint32_t j = 0u; j < 96u; ++j) {
+                        const uint32_t slot = (base_e + j) * 3u;
+                        uint8_t* sh = w384.data() + static_cast<size_t>(slot) * S384;
+                        const uint16_t val = static_cast<uint16_t>(1u + ((j * 97u + grp * 31u) & 0xFFFEu));
+                        const size_t pkt_off = (ln >> 5u) * 64u + (ln & 31u);
+                        sh[pkt_off] = static_cast<uint8_t>(val & 0xFFu);
+                        sh[pkt_off + 32u] = static_cast<uint8_t>((val >> 8u) & 0xFFu);
+                    }
+                }
+                std::fill(locs384.begin(), locs384.end(), 0u);
+                rep384 = CheetahErrorReport{};
+                rep384.error_indices = locs384.data();
+                rep384.max_locations = R384;
+                CHECK(cheetah_plan_correct(p384, S384, srw384.data(), nullptr,
+                                           CHEETAH_CORRECT_ALL | CHEETAH_CORRECT_COLLABORATIVE_IRS,
+                                           &rep384, ws384.data(), ws384_b) == CHEETAH_SUCCESS);
+                CHECK(rep384.num_errors == E384);
+                for (uint32_t e = 0u; e < E384; ++e) {
+                    CHECK(locs384[e] == e * 3u);
+                    CHECK(all_bytes_eq(w384.data() + static_cast<size_t>(e * 3u) * S384, S384, 0u));
+                }
+                cheetah_plan_destroy(p384);
+            }
         }
-        std::printf("  [PASS] C-18 Collaborative IRS (s=0 & s>0, pre-retry immutability, NW3 Hankel fallback, W4-P0-04/05/06)\n");
+        std::printf("  [PASS] C-18 Collaborative IRS (s=0 & s>0, pre-retry immutability, NW3 Hankel fallback, W4-P0-04/05/06, R5-P0-03, R5-P1-01)\n");
     }
 
     std::printf("ALL TRACK-5 EC CANDIDATE TESTS PASSED (%llu checks, isa=%u)\n",

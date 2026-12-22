@@ -1531,94 +1531,127 @@ struct Regime1GF256LCH::Impl {
         gf256_r2_fwd_to_ptrs_gfni(d0, d1, dst_off, src, src + stride, tw, stride, nt_store);
     }
 
-    void ifft_serial_from_ptrs_rec(uint8_t* dst,
-                                   const uint8_t* const* src_ptrs,
+    void ifft_serial_from_ptrs_rec(uint8_t* root_dst,
+                                   const uint8_t* const* root_src_ptrs,
                                    size_t src_off,
-                                   uint32_t q,
-                                   uint32_t shift,
+                                   uint32_t root_q,
+                                   uint32_t root_shift,
                                    size_t stride,
-                                   uint32_t in_lim,
+                                   uint32_t root_in_lim,
                                    bool cold_pf = false) const noexcept {
-        if (q == 0u) {
-            if (in_lim > 0u && src_ptrs[0] != nullptr) {
-                copy_mem_avx2(dst, src_ptrs[0] + src_off, stride);
-            } else {
-                std::memset(dst, 0, stride);
-            }
-            return;
-        }
-        const uint32_t size = uint32_t{1} << q;
-        if (in_lim == 0u) {
-            std::memset(dst, 0, static_cast<size_t>(size) * stride);
-            return;
-        }
-        uint32_t step = 1u;
-        bool use_f4 = false;
-        choose_step(q, step, use_f4);
-        if (q == step && !use_f4) {
-            exec_leaf_ifft_from_ptrs(dst, src_ptrs, src_off, q, shift, stride, in_lim, false, cold_pf);
-            return;
-        }
-        if (in_lim < size) {
-            const uint32_t half = size >> 1;
-            if (in_lim <= half) {
-                const uint32_t st = q - 1u;
-                const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
-                ifft_serial_from_ptrs_rec(dst, src_ptrs, src_off, q - 1u, shift, stride, in_lim, cold_pf);
+        // 100% iterative post-order explicit-stack traversal (GF(2^8) q <= 8 -> <= 32 tasks, 0 recursion!).
+        enum class TaskKind : uint8_t {
+            Visit = 0u,
+            PostZeroHi = 1u,
+            PostR2Inv = 2u,
+            PostTopStep = 3u,
+        };
+        struct Task {
+            uint32_t off;
+            uint32_t in_lim;
+            uint8_t  q;
+            uint8_t  step;
+            uint8_t  use_f4;
+            TaskKind kind;
+        };
+        Task stk[48];
+        uint32_t sp = 0u;
+        stk[sp++] = Task{0u, root_in_lim, static_cast<uint8_t>(root_q), 0u, 0u, TaskKind::Visit};
+        while (sp > 0u) {
+            const Task t = stk[--sp];
+            uint8_t* dst = root_dst + static_cast<size_t>(t.off) * stride;
+            const uint8_t* const* src_ptrs = root_src_ptrs + t.off;
+            const uint32_t q = t.q;
+            const uint32_t shift = root_shift + t.off;
+            if (t.kind == TaskKind::PostZeroHi) {
+                const uint32_t half = uint32_t{1} << (q - 1u);
+                const uint8_t tw = stage_tw[q - 1u][shift >> q];
                 for (uint32_t i = 0u; i < half; ++i) {
                     gf256_r2_inv_zero_hi_gfni(dst + static_cast<size_t>(i) * stride,
                                               dst + static_cast<size_t>(i + half) * stride,
                                               tw, stride);
                 }
-                return;
+                continue;
             }
-            if (q > step && step >= 2u && !use_f4) {
+            if (t.kind == TaskKind::PostR2Inv) {
+                const uint32_t half = uint32_t{1} << (q - 1u);
+                const uint8_t tw = stage_tw[q - 1u][shift >> q];
+                for (uint32_t i = 0u; i < half; ++i) {
+                    gf256_r2_inv_gfni(dst + static_cast<size_t>(i) * stride,
+                                      dst + static_cast<size_t>(i + half) * stride,
+                                      tw, stride, pf_bytes, unroll);
+                }
+                continue;
+            }
+            if (t.kind == TaskKind::PostTopStep) {
+                exec_top_ifft_step(dst, q, shift, stride, t.step, t.use_f4 != 0u);
+                continue;
+            }
+            if (q == 0u) {
+                if (t.in_lim > 0u && src_ptrs[0] != nullptr) {
+                    copy_mem_avx2(dst, src_ptrs[0] + src_off, stride);
+                } else {
+                    std::memset(dst, 0, stride);
+                }
+                continue;
+            }
+            const uint32_t size = uint32_t{1} << q;
+            if (t.in_lim == 0u) {
+                std::memset(dst, 0, static_cast<size_t>(size) * stride);
+                continue;
+            }
+            uint32_t step = 1u;
+            bool use_f4 = false;
+            choose_step(q, step, use_f4);
+            if (q == step && !use_f4) {
+                exec_leaf_ifft_from_ptrs(dst, src_ptrs, src_off, q, shift, stride, t.in_lim, false, cold_pf);
+                continue;
+            }
+            if (t.in_lim < size) {
+                const uint32_t half = size >> 1;
+                if (t.in_lim <= half) {
+                    stk[sp++] = Task{t.off, 0u, static_cast<uint8_t>(q), 1u, 0u, TaskKind::PostZeroHi};
+                    stk[sp++] = Task{t.off, t.in_lim, static_cast<uint8_t>(q - 1u), 0u, 0u, TaskKind::Visit};
+                    continue;
+                }
+                if (q > step && step >= 2u && !use_f4) {
+                    const uint32_t sub_q = q - step;
+                    const uint32_t sub_sz = uint32_t{1} << sub_q;
+                    const uint32_t branches = uint32_t{1} << step;
+                    stk[sp++] = Task{t.off, 0u, static_cast<uint8_t>(q), static_cast<uint8_t>(step), 0u, TaskKind::PostTopStep};
+                    for (uint32_t b_rev = branches; b_rev > 0u; --b_rev) {
+                        const uint32_t b_off = (b_rev - 1u) * sub_sz;
+                        const uint32_t b_lim = (t.in_lim > b_off) ? std::min(sub_sz, t.in_lim - b_off) : 0u;
+                        stk[sp++] = Task{t.off + b_off, b_lim, static_cast<uint8_t>(sub_q), 0u, 0u, TaskKind::Visit};
+                    }
+                    continue;
+                }
+                stk[sp++] = Task{t.off, 0u, static_cast<uint8_t>(q), 1u, 0u, TaskKind::PostR2Inv};
+                stk[sp++] = Task{t.off + half, t.in_lim - half, static_cast<uint8_t>(q - 1u), 0u, 0u, TaskKind::Visit};
+                stk[sp++] = Task{t.off, half, static_cast<uint8_t>(q - 1u), 0u, 0u, TaskKind::Visit};
+                continue;
+            }
+            if (q > step) {
                 const uint32_t sub_q = q - step;
                 const uint32_t sub_sz = uint32_t{1} << sub_q;
                 const uint32_t branches = uint32_t{1} << step;
-                for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
-                    const uint32_t b_off = b_idx * sub_sz;
-                    const uint32_t b_lim = (in_lim > b_off) ? std::min(sub_sz, in_lim - b_off) : 0u;
-                    ifft_serial_from_ptrs_rec(dst + static_cast<size_t>(b_off) * stride,
-                                              src_ptrs + b_off, src_off, sub_q,
-                                              shift + b_off, stride, b_lim, cold_pf);
+                stk[sp++] = Task{t.off, 0u, static_cast<uint8_t>(q), static_cast<uint8_t>(step),
+                                 static_cast<uint8_t>(use_f4 ? 1u : 0u), TaskKind::PostTopStep};
+                for (uint32_t b_rev = branches; b_rev > 0u; --b_rev) {
+                    const uint32_t b_off = (b_rev - 1u) * sub_sz;
+                    stk[sp++] = Task{t.off + b_off, sub_sz, static_cast<uint8_t>(sub_q), 0u, 0u, TaskKind::Visit};
                 }
-                exec_top_ifft_step(dst, q, shift, stride, step, false);
-                return;
+                continue;
             }
-            const uint32_t st = q - 1u;
-            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
-            ifft_serial_from_ptrs_rec(dst, src_ptrs, src_off, q - 1u, shift, stride, half, cold_pf);
-            ifft_serial_from_ptrs_rec(dst + static_cast<size_t>(half) * stride, src_ptrs + half,
-                                      src_off, q - 1u, shift + half, stride, in_lim - half, cold_pf);
-            for (uint32_t i = 0u; i < half; ++i) {
-                gf256_r2_inv_gfni(dst + static_cast<size_t>(i) * stride,
-                                  dst + static_cast<size_t>(i + half) * stride,
-                                  tw, stride, pf_bytes, unroll);
+            for (uint32_t i = 0u; i < size; ++i) {
+                if (i < t.in_lim && src_ptrs[i] != nullptr) {
+                    copy_mem_avx2(dst + static_cast<size_t>(i) * stride, src_ptrs[i] + src_off, stride);
+                } else {
+                    std::memset(dst + static_cast<size_t>(i) * stride, 0, stride);
+                }
             }
-            return;
+            exec_top_ifft_step(dst, q, shift, stride, step, true);
         }
-        if (q > step) {
-            const uint32_t sub_q = q - step;
-            const uint32_t sub_sz = uint32_t{1} << sub_q;
-            const uint32_t branches = uint32_t{1} << step;
-            for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
-                ifft_serial_from_ptrs_rec(dst + static_cast<size_t>(b_idx * sub_sz) * stride,
-                                          src_ptrs + b_idx * sub_sz, src_off, sub_q,
-                                          shift + b_idx * sub_sz, stride, sub_sz, cold_pf);
-            }
-            exec_top_ifft_step(dst, q, shift, stride, step, use_f4);
-            return;
-        }
-        // Fallback only for explicit StageRadix::Radix4_DecoupledF4 leaf.
-        for (uint32_t i = 0u; i < size; ++i) {
-            if (i < in_lim && src_ptrs[i] != nullptr) {
-                copy_mem_avx2(dst + static_cast<size_t>(i) * stride, src_ptrs[i] + src_off, stride);
-            } else {
-                std::memset(dst + static_cast<size_t>(i) * stride, 0, stride);
-            }
-        }
-        exec_top_ifft_step(dst, q, shift, stride, step, true);
     }
 
     void ifft_serial_from_ptrs_xor_acc(uint8_t* acc,
@@ -1707,95 +1740,106 @@ struct Regime1GF256LCH::Impl {
         }
     }
 
-    void fft_serial_to_ptrs_rec(uint8_t* const* dst_ptrs,
+    void fft_serial_to_ptrs_rec(uint8_t* const* root_dst_ptrs,
                                 size_t dst_off,
-                                uint8_t* slab,
-                                uint32_t q,
-                                uint32_t shift,
+                                uint8_t* root_slab,
+                                uint32_t root_q,
+                                uint32_t root_shift,
                                 size_t stride,
-                                uint32_t out_lim,
+                                uint32_t root_out_lim,
                                 bool nt_store) const noexcept {
-        if (out_lim == 0u) return;
-        if (q == 0u) {
-            if (dst_ptrs[0] != nullptr) {
-                if (nt_store && is_aligned64_ptr(dst_ptrs[0] + dst_off)) {
-                    store_mem_nt_avx2(dst_ptrs[0] + dst_off, slab, stride);
-                } else {
-                    copy_mem_avx2(dst_ptrs[0] + dst_off, slab, stride);
+        // 100% iterative pre-order explicit-stack traversal (GF(2^8) q <= 8 -> <= 24 tasks, 0 recursion!).
+        if (root_out_lim == 0u) return;
+        struct Task {
+            uint32_t off;
+            uint32_t out_lim;
+            uint32_t q;
+        };
+        Task stk[32];
+        uint32_t sp = 0u;
+        stk[sp++] = Task{0u, root_out_lim, root_q};
+        while (sp > 0u) {
+            const Task t = stk[--sp];
+            if (t.out_lim == 0u) continue;
+            uint8_t* const* dst_ptrs = root_dst_ptrs + t.off;
+            uint8_t* slab = root_slab + static_cast<size_t>(t.off) * stride;
+            const uint32_t q = t.q;
+            const uint32_t shift = root_shift + t.off;
+            const uint32_t out_lim = t.out_lim;
+            if (q == 0u) {
+                if (dst_ptrs[0] != nullptr) {
+                    if (nt_store && is_aligned64_ptr(dst_ptrs[0] + dst_off)) {
+                        store_mem_nt_avx2(dst_ptrs[0] + dst_off, slab, stride);
+                    } else {
+                        copy_mem_avx2(dst_ptrs[0] + dst_off, slab, stride);
+                    }
                 }
+                continue;
             }
-            return;
-        }
-        const uint32_t size = uint32_t{1} << q;
-        uint32_t step = 1u;
-        bool use_f4 = false;
-        choose_step(q, step, use_f4);
-        if (q == step && !use_f4) {
-            exec_leaf_fft_to_ptrs(dst_ptrs, dst_off, slab, q, shift, stride, out_lim, nt_store);
-            return;
-        }
-        if (out_lim < size) {
-            const uint32_t half = size >> 1;
-            if (out_lim <= half) {
+            const uint32_t size = uint32_t{1} << q;
+            uint32_t step = 1u;
+            bool use_f4 = false;
+            choose_step(q, step, use_f4);
+            if (q == step && !use_f4) {
+                exec_leaf_fft_to_ptrs(dst_ptrs, dst_off, slab, q, shift, stride, out_lim, nt_store);
+                continue;
+            }
+            if (out_lim < size) {
+                const uint32_t half = size >> 1;
+                if (out_lim <= half) {
+                    const uint32_t st = q - 1u;
+                    const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
+                    for (uint32_t i = 0u; i < half; ++i) {
+                        gf256_r2_fwd_lo_only_gfni(slab + static_cast<size_t>(i) * stride,
+                                                  slab + static_cast<size_t>(i + half) * stride,
+                                                  tw, stride);
+                    }
+                    stk[sp++] = Task{t.off, out_lim, q - 1u};
+                    continue;
+                }
+                if (q > step && step >= 2u && !use_f4) {
+                    exec_top_fft_step(slab, q, shift, stride, step, false);
+                    const uint32_t sub_q = q - step;
+                    const uint32_t sub_sz = uint32_t{1} << sub_q;
+                    const uint32_t branches = uint32_t{1} << step;
+                    for (uint32_t b_rev = branches; b_rev > 0u; --b_rev) {
+                        const uint32_t b_off = (b_rev - 1u) * sub_sz;
+                        if (b_off >= out_lim) continue;
+                        const uint32_t b_lim = std::min(sub_sz, out_lim - b_off);
+                        stk[sp++] = Task{t.off + b_off, b_lim, sub_q};
+                    }
+                    continue;
+                }
                 const uint32_t st = q - 1u;
                 const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
                 for (uint32_t i = 0u; i < half; ++i) {
-                    gf256_r2_fwd_lo_only_gfni(slab + static_cast<size_t>(i) * stride,
-                                              slab + static_cast<size_t>(i + half) * stride,
-                                              tw, stride);
+                    gf256_r2_fwd_gfni(slab + static_cast<size_t>(i) * stride,
+                                      slab + static_cast<size_t>(i + half) * stride,
+                                      tw, stride, pf_bytes, unroll);
                 }
-                fft_serial_to_ptrs_rec(dst_ptrs, dst_off, slab, q - 1u, shift, stride, out_lim,
-                                       nt_store);
-                return;
+                stk[sp++] = Task{t.off + half, out_lim - half, q - 1u};
+                stk[sp++] = Task{t.off, half, q - 1u};
+                continue;
             }
-            if (q > step && step >= 2u && !use_f4) {
-                exec_top_fft_step(slab, q, shift, stride, step, false);
+            exec_top_fft_step(slab, q, shift, stride, step, use_f4);
+            if (q > step) {
                 const uint32_t sub_q = q - step;
                 const uint32_t sub_sz = uint32_t{1} << sub_q;
                 const uint32_t branches = uint32_t{1} << step;
-                for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
-                    const uint32_t b_off = b_idx * sub_sz;
-                    if (b_off >= out_lim) break;
-                    const uint32_t b_lim = std::min(sub_sz, out_lim - b_off);
-                    fft_serial_to_ptrs_rec(dst_ptrs + b_off, dst_off,
-                                           slab + static_cast<size_t>(b_off) * stride, sub_q,
-                                           shift + b_off, stride, b_lim, nt_store);
+                for (uint32_t b_rev = branches; b_rev > 0u; --b_rev) {
+                    const uint32_t b_off = (b_rev - 1u) * sub_sz;
+                    stk[sp++] = Task{t.off + b_off, sub_sz, sub_q};
                 }
-                return;
+                continue;
             }
-            const uint32_t st = q - 1u;
-            const uint8_t tw = stage_tw[st][shift >> (st + 1u)];
-            for (uint32_t i = 0u; i < half; ++i) {
-                gf256_r2_fwd_gfni(slab + static_cast<size_t>(i) * stride,
-                                  slab + static_cast<size_t>(i + half) * stride,
-                                  tw, stride, pf_bytes, unroll);
-            }
-            fft_serial_to_ptrs_rec(dst_ptrs, dst_off, slab, q - 1u, shift, stride, half, nt_store);
-            fft_serial_to_ptrs_rec(dst_ptrs + half, dst_off,
-                                   slab + static_cast<size_t>(half) * stride, q - 1u,
-                                   shift + half, stride, out_lim - half, nt_store);
-            return;
-        }
-        exec_top_fft_step(slab, q, shift, stride, step, use_f4);
-        if (q > step) {
-            const uint32_t sub_q = q - step;
-            const uint32_t sub_sz = uint32_t{1} << sub_q;
-            const uint32_t branches = uint32_t{1} << step;
-            for (uint32_t b_idx = 0u; b_idx < branches; ++b_idx) {
-                fft_serial_to_ptrs_rec(dst_ptrs + b_idx * sub_sz, dst_off,
-                                       slab + static_cast<size_t>(b_idx * sub_sz) * stride, sub_q,
-                                       shift + b_idx * sub_sz, stride, sub_sz, nt_store);
-            }
-            return;
-        }
-        // Fallback only for explicit StageRadix::Radix4_DecoupledF4 leaf.
-        for (uint32_t i = 0u; i < out_lim; ++i) {
-            if (dst_ptrs[i] != nullptr) {
-                const uint8_t* src_row = slab + static_cast<size_t>(i) * stride;
-                if (nt_store && is_aligned64_ptr(dst_ptrs[i] + dst_off)) {
-                    store_mem_nt_avx2(dst_ptrs[i] + dst_off, src_row, stride);
-                } else {
-                    copy_mem_avx2(dst_ptrs[i] + dst_off, src_row, stride);
+            for (uint32_t i = 0u; i < out_lim; ++i) {
+                if (dst_ptrs[i] != nullptr) {
+                    const uint8_t* src_row = slab + static_cast<size_t>(i) * stride;
+                    if (nt_store && is_aligned64_ptr(dst_ptrs[i] + dst_off)) {
+                        store_mem_nt_avx2(dst_ptrs[i] + dst_off, src_row, stride);
+                    } else {
+                        copy_mem_avx2(dst_ptrs[i] + dst_off, src_row, stride);
+                    }
                 }
             }
         }

@@ -12553,7 +12553,7 @@ struct Regime2BTowerLCH32::Impl {
         const uintptr_t ctx_addr =
             (bar_addr + sizeof(SpinBarrier) + (kCtxAlign - 1u)) & ~(kCtxAlign - 1u);
         auto* reduce_bar = new (reinterpret_cast<void*>(bar_addr))
-            SpinBarrier(static_cast<uint32_t>(W), pool);
+            SpinBarrier(static_cast<uint32_t>(W));
         auto* pctx = new (reinterpret_cast<void*>(ctx_addr)) PrivReduceCtx{
             data_shards, data_base_off, parity_shards, parity_base_off, &ws, priv_buf,
             worker_bytes, slab_b, slab64_b, full_128, tail_64, total_data_blks, W, blks_per_grp,

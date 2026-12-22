@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -1785,18 +1786,16 @@ void test_shard_ec_updates_guard_pages_and_cpp20() {
             CHECK(std::memcmp(m2_buf.data(), m2_snap.data(), 28u * S_m2) == 0);
         }
 
-        //  (v) R2-P0-04, R3-P1-26 & R3-P1-27: Mode-2 multi-tile rank-deficient Collaborative IRS witness!
-        //      DirectGF8 K=4, R=4 (Mode-2 tile = 16 MiB), S = 16 MiB + 64 B (2 tiles), s = 0:
-        //      - Tile 0 corrupts ONLY {P1, P2} (indices 5, 6) at byte 0 with (1, 1) -> 2 <= R/2 = 2
-        //        (strictly within local bounded-distance radius; Tile 0 local decode succeeds!).
-        //      - Tile 1 corrupts ONLY {P2, P3} (indices 6, 7) at byte kTileR4 with (1, 1) -> 2 <= R/2 = 2
-        //        (strictly within local bounded-distance radius; Tile 1 local decode succeeds!).
-        //      - Global dirty union is {5, 6, 7} (e_cnt = 3 > R/2 = 2), while the global error matrix
-        //        over {5, 6, 7} has only 2 nonzero columns [(1, 1, 0)^T, (0, 1, 1)^T] of rank 2 < 3
-        //        (row(6) = row(5) ^ row(7)) -> reaches GlobalCollabRankCtx and MUST reject with
-        //        CHEETAH_UNCORRECTABLE and 0 byte mutations across the ENTIRE 8 * S44 stripe!
-        //      - Adding b44[7 * S44 + kTileR4 + 1] = 2u keeps Tile 1 within radius ({6, 7}, 2 <= 2)
-        //        while adding independent column (0, 0, 2)^T -> global rank 3 == e_cnt -> CHEETAH_SUCCESS!
+        //  (v) R2-P0-04, R3-P1-26, R3-P1-27 & R5-P1-08: Both Mode-2 multi-tile rank-deficient
+        //      Collaborative IRS witnesses (DirectGF8 K=4, R=4, Mode-2 tile = 16 MiB, S = 16 MiB + 64 B):
+        //      (v.a) 2+2 shared-shard-6 witness: Tile 0 corrupts {5, 6} with (1, 1) (2 <= R/2 = 2) and
+        //            Tile 1 corrupts {6, 7} with (1, 1) (2 <= R/2 = 2). Union {5, 6, 7} has e_cnt = 3 > 2,
+        //            while [(1, 1, 0)^T, (0, 1, 1)^T] has rank 2 < 3 (row(6) = row(5) ^ row(7)) -> rejects
+        //            with CHEETAH_UNCORRECTABLE and 0 mutations; adding (0, 0, 2)^T on Tile 1 reaches rank 3!
+        //      (v.b) 2+1 disjoint single-error-second-tile witness: Tile 0 corrupts {5, 6} with (1, 1)
+        //            (rank 1) and Tile 1 corrupts only {7} with (1) (rank 1). Union {5, 6, 7} has e_cnt = 3 > 2
+        //            with global rank 1 + 1 = 2 < 3 -> rejects with CHEETAH_UNCORRECTABLE and 0 mutations;
+        //            adding (1, 2, 0)^T on Tile 0 reaches rank 3 while Tile 1 stays single-error {7}!
         {
             cheetah::Options o_r4;
             o_r4.engine = CHEETAH_ENGINE_DIRECT;
@@ -1805,22 +1804,20 @@ void test_shard_ec_updates_guard_pages_and_cpp20() {
             const size_t S44 = kTileR4 + 64u;
             cheetah::Scratch sc44 = p44.make_scratch(S44, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u);
             cheetah::AlignedBuffer b44(8u * S44);
-            std::memset(b44.data(), 0, 8u * S44);  // All-zero stripe is a valid systematic RS codeword!
+            cheetah::AlignedBuffer b44_snap(8u * S44);
             void* rw44[8];
             const void* ro44[8];
             for (uint32_t i = 0u; i < 8u; ++i) {
                 rw44[i] = b44.data() + static_cast<size_t>(i) * S44;
                 ro44[i] = rw44[i];
             }
-            // 2+1 single-error-second-tile rank-deficiency witness:
-            //   Tile 0 has 2 errors {5, 6} at byte +0 (1 column -> rank 1);
-            //   Tile 1 has 1 single error {7} at byte kTileR4+0 (1 column -> rank 1);
-            //   Global union {5, 6, 7} has e_cnt = 3 > 2, while total stripe rank is 1 + 1 = 2 < 3!
+
+            // (v.a) 2+2 shared-shard-6 Mode-2 witness ({5, 6} in Tile 0 + {6, 7} in Tile 1)
+            std::memset(b44.data(), 0, 8u * S44);
             b44.data()[5u * S44 + 0u] = 1u;
             b44.data()[6u * S44 + 0u] = 1u;
+            b44.data()[6u * S44 + kTileR4] = 1u;
             b44.data()[7u * S44 + kTileR4] = 1u;
-
-            cheetah::AlignedBuffer b44_snap(8u * S44);
             std::memcpy(b44_snap.data(), b44.data(), 8u * S44);
 
             uint32_t locs44[4]{};
@@ -1834,8 +1831,31 @@ void test_shard_ec_updates_guard_pages_and_cpp20() {
                                        &rep44, sc44.data(), sc44.size()) == CHEETAH_UNCORRECTABLE);
             CHECK(std::memcmp(b44.data(), b44_snap.data(), 8u * S44) == 0);
 
-            // Add independent column (1, 2, 0)^T at Tile 0 byte +1 (Tile 0 stays {5, 6} and Tile 1
-            // stays the single error {7}, raising global rank over {5, 6, 7} from 2 -> 3 == e_cnt)!
+            b44.data()[7u * S44 + kTileR4 + 1u] = 2u;
+            rep44 = cheetah::make_error_report(locs44, 4u);
+            CHECK(cheetah_plan_correct(p44.handle(), S44, rw44, nullptr,
+                                       CHEETAH_CORRECT_ALL | CHEETAH_CORRECT_COLLABORATIVE_IRS,
+                                       &rep44, sc44.data(), sc44.size()) == CHEETAH_SUCCESS);
+            CHECK(rep44.num_errors == 3u && locs44[0] == 5u && locs44[1] == 6u && locs44[2] == 7u);
+            std::memset(b44_snap.data(), 0, 8u * S44);
+            CHECK(std::memcmp(b44.data(), b44_snap.data(), 8u * S44) == 0);
+
+            // (v.b) 2+1 disjoint single-error-second-tile Mode-2 witness ({5, 6} in Tile 0 + {7} in Tile 1)
+            b44.data()[5u * S44 + 0u] = 1u;
+            b44.data()[6u * S44 + 0u] = 1u;
+            b44.data()[7u * S44 + kTileR4] = 1u;
+            std::memcpy(b44_snap.data(), b44.data(), 8u * S44);
+
+            rep44 = cheetah::make_error_report(locs44, 4u);
+            CHECK(cheetah_plan_locate(p44.handle(), S44, ro44, nullptr,
+                                      &rep44, sc44.data(), sc44.size()) == CHEETAH_UNCORRECTABLE);
+            CHECK(std::memcmp(b44.data(), b44_snap.data(), 8u * S44) == 0);
+            rep44 = cheetah::make_error_report(locs44, 4u);
+            CHECK(cheetah_plan_correct(p44.handle(), S44, rw44, nullptr,
+                                       CHEETAH_CORRECT_ALL | CHEETAH_CORRECT_COLLABORATIVE_IRS,
+                                       &rep44, sc44.data(), sc44.size()) == CHEETAH_UNCORRECTABLE);
+            CHECK(std::memcmp(b44.data(), b44_snap.data(), 8u * S44) == 0);
+
             b44.data()[5u * S44 + 1u] = 1u;
             b44.data()[6u * S44 + 1u] = 2u;
             rep44 = cheetah::make_error_report(locs44, 4u);
@@ -2510,6 +2530,65 @@ void test_shard_ec_updates_guard_pages_and_cpp20() {
                       p.handle(), 64u, raw_d4, raw_r2, clean_wide_v,
                       sc_moved.data(), sc_moved.size()) == CHEETAH_SUCCESS &&
                   clean_wide_v == 1u);
+
+            // (h) R5-P1-02: Plan::recover() must never exempt trailing bytes of oversized optional-array
+            //     erased-mask descriptors (`allow_inline_shard_slice = false`)!
+            {
+                cheetah::Plan p11(1u, 1u);
+                cheetah::Scratch sc11 = p11.make_scratch(64u, CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER, 1u);
+                alignas(64) std::array<uint8_t, 64> d0_src{};
+                alignas(64) std::array<uint8_t, 64> p0_buf{};
+                alignas(64) std::array<uint8_t, 64> d0_rec{};
+                fill_pattern(d0_src.data(), 64u, 0x5102ULL);
+                std::array<std::span<const uint8_t>, 1> enc_d = {std::span<const uint8_t>(d0_src)};
+                std::array<std::span<uint8_t>, 1> enc_p = {std::span<uint8_t>(p0_buf)};
+                CHECK(p11.encode(64u, enc_d, enc_p, sc11) == CHEETAH_SUCCESS);
+
+                std::array<std::optional<std::array<uint8_t, 128>>, 2> fat_erased{};
+                fat_erased[0].emplace();  // truthy -> slot 0 is erased!
+                fat_erased[1] = std::nullopt;
+                // Aliasing writable erased slot 0 into trailing [64..128) bytes of fat_erased[0] MUST fail!
+                std::array<std::span<uint8_t>, 2> bad_shards = {
+                    std::span<uint8_t>(fat_erased[0]->data() + 64u, 64u),
+                    std::span<uint8_t>(p0_buf),
+                };
+                CHECK(p11.recover(64u, bad_shards, fat_erased, sc11) == CHEETAH_INVALID_ARGUMENT);
+                std::deque<std::optional<std::array<uint8_t, 128>>> noncontig_erased(
+                    fat_erased.begin(), fat_erased.end());
+                std::array<std::span<uint8_t>, 2> bad_noncontig_shards = {
+                    std::span<uint8_t>(noncontig_erased[0]->data() + 64u, 64u),
+                    std::span<uint8_t>(p0_buf),
+                };
+                CHECK(p11.recover(64u, bad_noncontig_shards, noncontig_erased, sc11) == CHEETAH_INVALID_ARGUMENT);
+
+                std::array<std::span<uint8_t>, 2> good_shards = {
+                    std::span<uint8_t>(d0_rec),
+                    std::span<uint8_t>(p0_buf),
+                };
+                CHECK(p11.recover(64u, good_shards, fat_erased, sc11) == CHEETAH_SUCCESS);
+                CHECK(std::memcmp(d0_rec.data(), d0_src.data(), 64u) == 0);
+            }
+
+            // (i) R5-P1-03: Linear O(M) contiguous std::optional<std::array<uint8_t, 64>> validation (M = 32)
+            {
+                cheetah::Plan p4_32(4u, 32u);
+                cheetah::Scratch sc4_32 = p4_32.make_scratch(64u, CHEETAH_OP_ENCODE | CHEETAH_OP_VERIFY);
+                std::array<std::array<uint8_t, 64>, 4> d4_src{};
+                for (size_t i = 0u; i < 4u; ++i) fill_pattern(d4_src[i].data(), 64u, 0x51030ULL + i);
+                std::array<std::optional<std::array<uint8_t, 64>>, 32> opt_p32{};
+                for (auto& op : opt_p32) op.emplace();
+                CHECK(p4_32.encode(64u, d4_src, opt_p32, sc4_32) == CHEETAH_SUCCESS);
+                bool ok4_32 = false;
+                CHECK(p4_32.verify(64u, d4_src, opt_p32, ok4_32, sc4_32) == CHEETAH_SUCCESS && ok4_32);
+
+                std::array<std::span<const uint8_t>, 4> aliased_d4 = {
+                    std::span<const uint8_t>(d4_src[0]),
+                    std::span<const uint8_t>(d4_src[1]),
+                    std::span<const uint8_t>(*opt_p32[17]),
+                    std::span<const uint8_t>(d4_src[3]),
+                };
+                CHECK(p4_32.encode(64u, aliased_d4, opt_p32, sc4_32) == CHEETAH_INVALID_ARGUMENT);
+            }
         }
     }
 

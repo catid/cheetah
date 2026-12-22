@@ -8,6 +8,7 @@
 #include <optional>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "core/nothrow_vec.hpp"
@@ -278,15 +279,21 @@ AlignedBuffer allocate_aligned_buffer(size_t size_bytes,
 
 class alignas(kCacheLineBytes) SpinBarrier {
 public:
-    explicit SpinBarrier(uint32_t expected_threads = 1,
-                         PinnedThreadPool* owner_pool = nullptr) noexcept
-        : expected_(expected_threads == 0 ? 1u : expected_threads),
-          owner_pool_(owner_pool) {}
+    explicit SpinBarrier(uint32_t expected_threads = 1) noexcept
+        : expected_(expected_threads == 0 ? 1u : expected_threads) {}
 
     SpinBarrier(const SpinBarrier&) = delete;
     SpinBarrier& operator=(const SpinBarrier&) = delete;
 
     uint32_t expected() const noexcept { return expected_; }
+
+    // Observable arrival and futex-waiter counts for deterministic synchronization tests.
+    [[nodiscard]] uint32_t arrived_count() const noexcept {
+        return arrived_.load(std::memory_order_acquire) & ~kAbortedBit;
+    }
+    [[nodiscard]] uint32_t waiting_threads() const noexcept {
+        return waiters_.load(std::memory_order_acquire);
+    }
 
     // Out-of-line in topology.cpp so all TUs share one single ODR definition
     // and identical Dekker waiters_/generation_ protocol across sanitizer configs.
@@ -420,17 +427,25 @@ public:
         return (tid < contexts_.size()) ? contexts_[tid] : fallback_ctx0_;
     }
 
+#if defined(__GNUC__) || defined(__clang__)
+# define CHEETAH_POOL_INLINE __attribute__((always_inline)) inline
+#elif defined(_MSC_VER)
+# define CHEETAH_POOL_INLINE __forceinline
+#else
+# define CHEETAH_POOL_INLINE inline
+#endif
+
     template <typename Fn>
         requires std::is_nothrow_invocable_v<std::remove_reference_t<Fn>&, const ThreadContext&>
-    [[nodiscard]] bool dispatch_all(Fn&& fn) noexcept {
+    [[nodiscard]] CHEETAH_POOL_INLINE bool dispatch_all(Fn&& fn) noexcept {
         if (!init_ok_) {
             return false;
         }
         if (num_threads_ <= 1u || is_forked_child()) {
-            (void)consume_aborted_barriers();
+            const bool outermost = begin_serial_dispatch();
             ThreadContext local_ctx = make_single_thread_context();
             fn(std::as_const(local_ctx));
-            return !consume_aborted_barriers();
+            return end_serial_dispatch(outermost);
         }
         using FnObj = std::remove_reference_t<Fn>;
         auto trampoline = [](void* raw_fn, uint32_t, uint32_t, const ThreadContext& ctx) noexcept {
@@ -451,29 +466,29 @@ public:
                                              uint32_t,
                                              uint32_t,
                                              const ThreadContext&>
-    [[nodiscard]] bool dispatch_subset(uint32_t active_t, Fn&& fn) noexcept {
+    [[nodiscard]] CHEETAH_POOL_INLINE bool dispatch_subset(uint32_t active_t, Fn&& fn) noexcept {
         if (!init_ok_) {
             return false;
         }
-        const uint32_t eff_cap = is_forked_child() ? 1u : num_threads_;
+        const bool forked = is_forked_child();
+        const uint32_t eff_cap = forked ? 1u : num_threads_;
         const uint32_t nt = (active_t <= 1u) ? 1u : std::min<uint32_t>(active_t, eff_cap);
         if (nt <= 1u) {
-            (void)consume_aborted_barriers();
-            ThreadContext local_ctx = (is_forked_child() || contexts_.empty())
+            const bool outermost = begin_serial_dispatch();
+            ThreadContext local_ctx = (forked || num_threads_ <= 1u || contexts_.empty())
                                           ? make_single_thread_context()
-                                          : sanitize_subset_context(contexts_[0], nt);
+                                          : sanitize_subset_context(contexts_[0], 1u);
             fn(uint32_t{0}, uint32_t{1}, std::as_const(local_ctx));
-            return !consume_aborted_barriers();
+            return end_serial_dispatch(outermost);
         }
         using FnObj = std::remove_reference_t<Fn>;
         struct Adapter {
             const PinnedThreadPool* pool;
-            uint32_t active_nt;
             FnObj* fn_ptr;
-        } adapter{this, nt, std::addressof(fn)};
+        } adapter{this, std::addressof(fn)};
         auto trampoline = [](void* raw, uint32_t rank, uint32_t count, const ThreadContext& ctx) noexcept {
             auto* ad = static_cast<Adapter*>(raw);
-            ThreadContext local_ctx = ad->pool->sanitize_subset_context(ctx, ad->active_nt);
+            ThreadContext local_ctx = ad->pool->sanitize_subset_context(ctx, count);
             (*ad->fn_ptr)(uint32_t{rank}, uint32_t{count}, std::as_const(local_ctx));
         };
         return dispatch_subset_erased(nt, trampoline, static_cast<void*>(&adapter));
@@ -481,23 +496,19 @@ public:
 
     template <typename Fn>
         requires std::is_nothrow_invocable_v<std::remove_reference_t<Fn>&, uint32_t, size_t, size_t>
-    [[nodiscard]] bool dispatch_subset_chunks(size_t total_chunks, uint32_t active_t, Fn&& fn) noexcept {
+    [[nodiscard]] CHEETAH_POOL_INLINE bool dispatch_subset_chunks(size_t total_chunks,
+                                                                  uint32_t active_t,
+                                                                  Fn&& fn) noexcept {
         if (!init_ok_) {
             return false;
         }
         if (total_chunks == 0u) {
-            (void)consume_aborted_barriers();
+            complete_empty_dispatch();
             return true;
         }
-        const uint32_t eff_cap = is_forked_child() ? 1u : num_threads_;
-        const uint32_t max_t = (active_t <= 1u) ? 1u : std::min<uint32_t>(active_t, eff_cap);
+        const uint32_t max_t = (active_t <= 1u) ? 1u : std::min<uint32_t>(active_t, num_threads_);
         const uint32_t nt = static_cast<uint32_t>(
             std::min<size_t>(static_cast<size_t>(max_t), total_chunks));
-        if (nt <= 1u) {
-            (void)consume_aborted_barriers();
-            fn(uint32_t{0}, size_t{0}, size_t{total_chunks});
-            return !consume_aborted_barriers();
-        }
         return dispatch_subset(
             nt, [total_chunks, &fn](uint32_t rank, uint32_t count, const ThreadContext&) noexcept {
                 const size_t t = static_cast<size_t>(count);
@@ -519,26 +530,23 @@ public:
     // nulled when `team <= 1u || num_threads_ <= 1u` and valid for complete multi-thread teams.
     template <typename Fn>
         requires std::is_nothrow_invocable_v<std::remove_reference_t<Fn>&, const ThreadContext&>
-    [[nodiscard]] bool dispatch_ccd0_team(Fn&& fn) noexcept {
+    [[nodiscard]] CHEETAH_POOL_INLINE bool dispatch_ccd0_team(Fn&& fn) noexcept {
         if (!init_ok_) {
             return false;
-        }
-        const uint32_t team = ccd0_team_size();
-        if (team <= 1u || num_threads_ <= 1u || is_forked_child()) {
-#if defined(CHEETAH_ENABLE_POOL_DIAG)
-            record_ccd0_team_dispatch();
-#endif
-            (void)consume_aborted_barriers();
-            ThreadContext local_ctx = make_single_thread_context();
-            fn(std::as_const(local_ctx));
-            return !consume_aborted_barriers();
         }
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
         record_ccd0_team_dispatch();
 #endif
-        return dispatch_subset(team, [&fn](uint32_t, uint32_t, const ThreadContext& ctx) noexcept {
-            fn(std::as_const(ctx));
-        });
+        const uint32_t team = ccd0_team_size();
+        return dispatch_subset(
+            team, [this, &fn](uint32_t, uint32_t count, const ThreadContext& ctx) noexcept {
+                if (count <= 1u) {
+                    ThreadContext local_ctx = make_single_thread_context();
+                    fn(std::as_const(local_ctx));
+                    return;
+                }
+                fn(std::as_const(ctx));
+            });
     }
 
     template <typename Fn>
@@ -546,25 +554,24 @@ public:
                                              const ThreadContext&,
                                              size_t,
                                              size_t>
-    [[nodiscard]] bool dispatch_shard_chunk_parallel(size_t total_chunks, Fn&& fn) noexcept {
+    [[nodiscard]] CHEETAH_POOL_INLINE bool dispatch_shard_chunk_parallel(size_t total_chunks,
+                                                                         Fn&& fn) noexcept {
         if (!init_ok_) {
             return false;
         }
         if (total_chunks == 0) {
-            (void)consume_aborted_barriers();
+            complete_empty_dispatch();
             return true;
         }
-        const uint32_t eff_cap = is_forked_child() ? 1u : num_threads_;
         const uint32_t nt = static_cast<uint32_t>(
-            std::min<size_t>(static_cast<size_t>(eff_cap), total_chunks));
-        if (nt <= 1u) {
-            (void)consume_aborted_barriers();
-            ThreadContext local_ctx = make_single_thread_context();
-            fn(std::as_const(local_ctx), size_t{0}, size_t{total_chunks});
-            return !consume_aborted_barriers();
-        }
+            std::min<size_t>(static_cast<size_t>(num_threads_), total_chunks));
         return dispatch_subset(
-            nt, [total_chunks, &fn](uint32_t rank, uint32_t count, const ThreadContext& ctx) noexcept {
+            nt, [this, total_chunks, &fn](uint32_t rank, uint32_t count, const ThreadContext& ctx) noexcept {
+                if (count <= 1u) {
+                    ThreadContext local_ctx = make_single_thread_context();
+                    fn(std::as_const(local_ctx), size_t{0}, size_t{total_chunks});
+                    return;
+                }
                 const size_t t = static_cast<size_t>(count);
                 const size_t id = static_cast<size_t>(rank);
                 const size_t base = total_chunks / t;
@@ -584,7 +591,7 @@ public:
 
     template <typename Fn>
         requires std::is_nothrow_invocable_v<std::remove_reference_t<Fn>&, const ThreadContext&>
-    [[nodiscard]] bool dispatch_butterfly_parallel(Fn&& fn) noexcept {
+    [[nodiscard]] CHEETAH_POOL_INLINE bool dispatch_butterfly_parallel(Fn&& fn) noexcept {
         return dispatch_all(std::forward<Fn>(fn));
     }
 
@@ -593,31 +600,37 @@ public:
                                              const ThreadContext&,
                                              size_t,
                                              size_t>
-    [[nodiscard]] bool dispatch_2d_ccd_hybrid(size_t total_chunks, Fn&& fn) noexcept {
+    [[nodiscard]] CHEETAH_POOL_INLINE bool dispatch_2d_ccd_hybrid(size_t total_chunks, Fn&& fn) noexcept {
         if (!init_ok_) {
             return false;
         }
         if (total_chunks == 0) {
-            (void)consume_aborted_barriers();
+            complete_empty_dispatch();
             return true;
-        }
-        if (num_threads_ <= 1u || is_forked_child()) {
-            (void)consume_aborted_barriers();
-            ThreadContext local_ctx = make_single_thread_context();
-            fn(std::as_const(local_ctx), size_t{0}, size_t{total_chunks});
-            return !consume_aborted_barriers();
         }
         if (total_chunks < static_cast<size_t>(num_active_ccds_)) {
             const uint32_t active_ccds = static_cast<uint32_t>(total_chunks);
-            const uint32_t active_t = ccd_local_prefix_threads_[active_ccds];
-            return dispatch_subset(active_t, [this, &fn](uint32_t, uint32_t, const ThreadContext& ctx) noexcept {
-                const size_t ccd_rank = static_cast<size_t>(ccd_local_ccd_rank_[ctx.ccd_index]);
-                ThreadContext local_ctx = ctx;
-                local_ctx.global_barrier = nullptr;
-                fn(std::as_const(local_ctx), size_t{ccd_rank}, size_t{ccd_rank + size_t{1u}});
-            });
+            const uint32_t active_t =
+                (num_threads_ <= 1u) ? 1u : ccd_local_prefix_threads_[active_ccds];
+            return dispatch_subset(
+                active_t,
+                [this, total_chunks, &fn](uint32_t, uint32_t count, const ThreadContext& ctx) noexcept {
+                    if (count <= 1u) {
+                        ThreadContext local_ctx = make_single_thread_context();
+                        fn(std::as_const(local_ctx), size_t{0}, size_t{total_chunks});
+                        return;
+                    }
+                    const size_t ccd_rank = static_cast<size_t>(ccd_local_ccd_rank_[ctx.ccd_index]);
+                    ThreadContext local_ctx = ctx;
+                    local_ctx.global_barrier = nullptr;
+                    fn(std::as_const(local_ctx), size_t{ccd_rank}, size_t{ccd_rank + size_t{1u}});
+                });
         }
         return dispatch_all([this, total_chunks, &fn](const ThreadContext& ctx) noexcept {
+            if (ctx.num_threads <= 1u) {
+                fn(std::as_const(ctx), size_t{0}, size_t{total_chunks});
+                return;
+            }
             const uint32_t total_t = num_threads_;
             const uint32_t prefix_t = ccd_thread_prefix_[ctx.ccd_index];
             const uint32_t team_t = ctx.ccd_team_size;
@@ -630,6 +643,8 @@ public:
             }
         });
     }
+
+#undef CHEETAH_POOL_INLINE
 
     // Propagate barrier abort across global_barrier_ and every ccd_barriers_[i] so cross-barrier
     // pipelines (e.g. one CCD aborts its ccd_barrier while sibling CCDs wait on global_barrier)
@@ -697,7 +712,11 @@ private:
     void reset_to_failed_1t() noexcept;
     void restore_caller_affinity() noexcept;
     void reset_barriers() noexcept;
+    [[nodiscard]] bool has_aborted_barriers() const noexcept;
     [[nodiscard]] bool consume_aborted_barriers() noexcept;
+    void complete_empty_dispatch() noexcept;
+    [[nodiscard]] bool begin_serial_dispatch() noexcept;
+    [[nodiscard]] bool end_serial_dispatch(bool outermost) noexcept;
     [[nodiscard]] bool dispatch_subset_erased(uint32_t active_t, ErasedSubsetTaskFn fn, void* user_data) noexcept;
     void worker_loop(uint32_t tid,
                      bool pin_caller_thread,
@@ -722,6 +741,7 @@ private:
     bool pin_caller_thread_ = false;
     std::atomic<bool> pinning_ok_{false};
     alignas(kCacheLineBytes) std::atomic<int> vacant_cpu_{-1};
+    alignas(kCacheLineBytes) std::atomic<uint32_t> active_dispatches_{0};
     ThreadContext fallback_ctx0_{};
     NothrowVec<int> assigned_cpus_;
     NothrowVec<int> cpu_to_ccd_lut_;

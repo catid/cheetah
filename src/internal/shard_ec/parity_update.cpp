@@ -1,3 +1,4 @@
+#include <cassert>
 #include "core/parity_update.hpp"
 
 // CHEETAH_1.1 Pillar 2: O(R * S) Incremental Parity Update Engine (Baseline-ISA TU)
@@ -1392,9 +1393,7 @@ CHEETAH_NOINLINE CheetahResult exec_update_batch_entry(const PuBatchEntryArgs* e
             }
             ord[rem++] = static_cast<uint8_t>(u);
         }
-        if (rem == 0u) {
-            return CHEETAH_SUCCESS;
-        }
+        assert(rem == active_total);
         sort_parity_update_indices_64(e->updates, ord, rem);
         uint8_t run_pos[64];
         uint8_t run_end[64];

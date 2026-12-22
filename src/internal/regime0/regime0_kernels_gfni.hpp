@@ -54,6 +54,7 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                                  bool col0_is_ones = false,
                                  bool nt_store = false) noexcept;
 
+// Contract: num_dst <= 8 && num_src <= 8 (64-byte single-packet accumulator).
 void gf256_matmul_pkt64_acc(uint8_t* const* dsts,
                             uint32_t num_dst,
                             const uint8_t* const* srcs,
@@ -169,6 +170,7 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                                  bool col0_is_ones = false,
                                  bool nt_store = false) noexcept;
 
+// Contract: num_dst <= 8 && num_src <= 8 (64-byte single-packet accumulator).
 void gf256_matmul_pkt64_acc(uint8_t* const* dsts,
                             uint32_t num_dst,
                             const uint8_t* const* srcs,

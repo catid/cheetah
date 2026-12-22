@@ -5806,9 +5806,23 @@ void test_arm64_hwcap_tiers_and_64k_pages() {
         }
         PinnedThreadPool two_ccd_pool(syn_cpus, &syn2, /*pin_caller_thread=*/false);
         CHECK(two_ccd_pool.num_threads() == 4u);
-        // Synchronize CCD 1 local_tid 0 entering ccd_barrier (while CCD 1 local_tid 1 withholds arrival so
-        // CCD 1 CANNOT complete on its own!), then abort from CCD 0 local_tid 0 and require CCD 1 abort!
-        std::atomic<bool> ccd1_ready{false};
+        auto expect_clean_parallel_dispatch = [&]() {
+            std::atomic<uint32_t> clean_hits{0u};
+            const bool ok_clean = two_ccd_pool.dispatch_2d_ccd_hybrid(
+                2u, [&](const ThreadContext& ctx, size_t, size_t) noexcept {
+                    if (!ctx.ccd_barrier || ctx.ccd_barrier->arrive_and_wait()) {
+                        clean_hits.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                });
+            CHECK(ok_clean);
+            CHECK(clean_hits.load(std::memory_order_acquire) == 4u);
+        };
+
+        // R5-P1-09: Deterministic mid-barrier waiter synchronization!
+        // Publish CCD 1 SpinBarrier* and wait until `b1->waiting_threads() >= 1u` so CCD 1 local_tid 0
+        // is deterministically registered as a live futex waiter inside `try_arrive_and_wait()` when
+        // CCD 0 local_tid 0 calls `ctx.ccd_barrier->abort()`.
+        std::atomic<const SpinBarrier*> ccd1_bar{nullptr};
         std::atomic<uint32_t> ccd0_aborted{0u};
         std::atomic<uint32_t> ccd1_aborted{0u};
         const bool ok_abort = two_ccd_pool.dispatch_2d_ccd_hybrid(
@@ -5816,7 +5830,7 @@ void test_arm64_hwcap_tiers_and_64k_pages() {
                 if (!ctx.ccd_barrier) return;
                 if (ctx.ccd_index == 1u) {
                     if (ctx.local_tid == 0u) {
-                        ccd1_ready.store(true, std::memory_order_release);
+                        ccd1_bar.store(ctx.ccd_barrier, std::memory_order_release);
                         if (!ctx.ccd_barrier->arrive_and_wait()) {
                             ccd1_aborted.fetch_add(1u, std::memory_order_relaxed);
                         }
@@ -5824,7 +5838,9 @@ void test_arm64_hwcap_tiers_and_64k_pages() {
                     return;
                 }
                 if (ctx.local_tid == 0u) {
-                    while (!ccd1_ready.load(std::memory_order_acquire)) {
+                    const SpinBarrier* b1 = nullptr;
+                    while ((b1 = ccd1_bar.load(std::memory_order_acquire)) == nullptr ||
+                           b1->waiting_threads() < 1u) {
                         std::this_thread::yield();
                     }
                     ctx.ccd_barrier->abort();
@@ -5838,24 +5854,70 @@ void test_arm64_hwcap_tiers_and_64k_pages() {
         CHECK(!ok_abort);
         CHECK(ccd0_aborted.load(std::memory_order_acquire) >= 1u);
         CHECK(ccd1_aborted.load(std::memory_order_acquire) == 1u);
+        expect_clean_parallel_dispatch();
 
-        // Single-thread subset callback calling pool.abort_barriers() MUST return false and reset
-        // barriers immediately without contaminating the following parallel dispatch!
+        // R5-P1-10: Single-thread subset callback calling pool.abort_barriers() MUST return false and
+        // reset barriers immediately without any intervening dispatch_all masking leftover kAbortedBit!
+        bool sub1_ran = false;
         const bool ok_sub1_abort = two_ccd_pool.dispatch_subset(
             1u, [&](uint32_t, uint32_t, const ThreadContext&) noexcept {
+                sub1_ran = true;
                 two_ccd_pool.abort_barriers();
             });
+        CHECK(sub1_ran);
         CHECK(!ok_sub1_abort);
+        expect_clean_parallel_dispatch();
 
-        // Overload-resolution safety: a callable whose mutable `ThreadContext&` overload is throwing
-        // and `const ThreadContext&` overload is `noexcept` MUST invoke the `const` overload on both 1T & MT!
+        // R5-P0-02: Nested zero-chunk / serial dispatches inside an active parallel dispatch MUST NOT
+        // clear `aborted_barriers_` / `kAbortedBit` while sibling workers are still entering barriers,
+        // and nested `nt > 1` parallel dispatches MUST fail closed (`return false`).
+        std::atomic<bool> nested_done{false};
+        std::atomic<uint32_t> peer_aborts{0u};
+        bool nested_zero_ok = false;
+        bool nested_serial_ran = false;
+        bool nested_mt_rejected = false;
+        const bool ok_nested_abort = two_ccd_pool.dispatch_all(
+            [&](const ThreadContext& ctx) noexcept {
+                if (ctx.global_tid == 0u) {
+                    ctx.global_barrier->abort();
+                    nested_zero_ok =
+                        two_ccd_pool.dispatch_subset_chunks(
+                            0u, 2u, [&](uint32_t, size_t, size_t) noexcept {}) &&
+                        two_ccd_pool.dispatch_2d_ccd_hybrid(
+                            0u, [&](const ThreadContext&, size_t, size_t) noexcept {});
+                    (void)two_ccd_pool.dispatch_subset(
+                        1u, [&](uint32_t, uint32_t, const ThreadContext&) noexcept {
+                            nested_serial_ran = true;
+                        });
+                    nested_mt_rejected = !two_ccd_pool.dispatch_subset(
+                        2u, [&](uint32_t, uint32_t, const ThreadContext&) noexcept {});
+                    nested_done.store(true, std::memory_order_release);
+                    return;
+                }
+                while (!nested_done.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                if (!ctx.global_barrier->arrive_and_wait()) {
+                    peer_aborts.fetch_add(1u, std::memory_order_relaxed);
+                }
+            });
+        CHECK(!ok_nested_abort);
+        CHECK(nested_zero_ok);
+        CHECK(nested_serial_ran);
+        CHECK(nested_mt_rejected);
+        CHECK(peer_aborts.load(std::memory_order_acquire) == 3u);
+        expect_clean_parallel_dispatch();
+
+        // R5-P2-08: Overload-resolution safety without `throw` expressions under `-fno-exceptions`:
+        // mutable `ThreadContext&` overload is non-`noexcept` and `const ThreadContext&` overload is
+        // `noexcept`, so both 1T & MT MUST invoke the `const` overload!
         struct ConstOnlyNothrowCallable {
             std::atomic<uint32_t>* hits;
-            void operator()(ThreadContext&) { throw 1; }
+            void operator()(ThreadContext&) { std::abort(); }
             void operator()(const ThreadContext&) const noexcept {
                 hits->fetch_add(1u, std::memory_order_relaxed);
             }
-            void operator()(uint32_t, uint32_t, ThreadContext&) { throw 2; }
+            void operator()(uint32_t, uint32_t, ThreadContext&) { std::abort(); }
             void operator()(uint32_t, uint32_t, const ThreadContext&) const noexcept {
                 hits->fetch_add(1u, std::memory_order_relaxed);
             }
@@ -5865,17 +5927,6 @@ void test_arm64_hwcap_tiers_and_64k_pages() {
         CHECK(two_ccd_pool.dispatch_subset(1u, cov));
         CHECK(two_ccd_pool.dispatch_all(cov));
         CHECK(const_ov_hits.load(std::memory_order_acquire) == 5u);
-
-        // Subsequent parallel dispatch resets barriers cleanly and succeeds across all 4 threads!
-        std::atomic<uint32_t> clean_hits{0u};
-        const bool ok_next = two_ccd_pool.dispatch_2d_ccd_hybrid(
-            2u, [&](const ThreadContext& ctx, size_t, size_t) noexcept {
-                if (!ctx.ccd_barrier || ctx.ccd_barrier->arrive_and_wait()) {
-                    clean_hits.fetch_add(1u, std::memory_order_relaxed);
-                }
-            });
-        CHECK(ok_next);
-        CHECK(clean_hits.load(std::memory_order_acquire) == 4u);
     }
 }
 

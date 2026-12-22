@@ -2586,20 +2586,55 @@ void PinnedThreadPool::reset_barriers() noexcept {
     }
 }
 
-bool PinnedThreadPool::consume_aborted_barriers() noexcept {
-    bool any_aborted = (global_barrier_ && global_barrier_->is_aborted());
-    if (!any_aborted && ccd_barriers_) {
+bool PinnedThreadPool::has_aborted_barriers() const noexcept {
+    if (global_barrier_ && global_barrier_->is_aborted()) {
+        return true;
+    }
+    if (ccd_barriers_) {
         for (uint32_t i = 0u; i < num_active_ccds_; ++i) {
             if (ccd_barriers_[i] && ccd_barriers_[i]->is_aborted()) {
-                any_aborted = true;
-                break;
+                return true;
             }
         }
     }
+    return false;
+}
+
+bool PinnedThreadPool::consume_aborted_barriers() noexcept {
+    const bool any_aborted = has_aborted_barriers();
     if (any_aborted) {
         reset_barriers();
     }
     return any_aborted;
+}
+
+void PinnedThreadPool::complete_empty_dispatch() noexcept {
+    uint32_t expected_idle = 0u;
+    if (active_dispatches_.compare_exchange_strong(
+            expected_idle, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        (void)consume_aborted_barriers();
+        active_dispatches_.fetch_sub(1u, std::memory_order_release);
+    }
+}
+
+bool PinnedThreadPool::begin_serial_dispatch() noexcept {
+    const uint32_t prev = active_dispatches_.fetch_add(1u, std::memory_order_acq_rel);
+    const bool outermost = (prev == 0u);
+    if (outermost) {
+        (void)consume_aborted_barriers();
+    }
+    return outermost;
+}
+
+bool PinnedThreadPool::end_serial_dispatch(bool outermost) noexcept {
+    if (outermost) {
+        const bool aborted = consume_aborted_barriers();
+        active_dispatches_.fetch_sub(1u, std::memory_order_acq_rel);
+        return !aborted;
+    }
+    const bool aborted = has_aborted_barriers();
+    active_dispatches_.fetch_sub(1u, std::memory_order_acq_rel);
+    return !aborted;
 }
 
 PinnedThreadPool::~PinnedThreadPool() {
@@ -2843,23 +2878,20 @@ __attribute__((aligned(64)))
 bool PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
                                               ErasedSubsetTaskFn fn,
                                               void* user_data) noexcept {
-    if (!init_ok_) {
+    if (!init_ok_ || active_t <= 1u || num_threads_ <= 1u || is_forked_child()) {
         return false;
     }
-    if (is_forked_child()) {
-        (void)consume_aborted_barriers();
-        ThreadContext local_ctx = make_single_thread_context();
-        fn(user_data, 0u, 1u, std::as_const(local_ctx));
-        return !consume_aborted_barriers();
+    const uint32_t nt = std::min<uint32_t>(active_t, num_threads_);
+    uint32_t expected_idle = 0u;
+    if (!active_dispatches_.compare_exchange_strong(
+            expected_idle, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return false;
     }
     (void)consume_aborted_barriers();
-    const uint32_t nt = std::max<uint32_t>(1u, std::min<uint32_t>(active_t, num_threads_));
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
     g_pool_diag.dispatch_calls.fetch_add(1u, std::memory_order_relaxed);
-    if (nt > 1u) {
-        g_pool_diag.worker_wakeups.fetch_add(static_cast<uint64_t>(nt - 1u),
-                                             std::memory_order_relaxed);
-    }
+    g_pool_diag.worker_wakeups.fetch_add(static_cast<uint64_t>(nt - 1u),
+                                         std::memory_order_relaxed);
     bool diag_trace = g_pool_diag.trace_enabled.load(std::memory_order_acquire);
     InternalPoolTrace local_trace{};
     if (diag_trace) {
@@ -2879,29 +2911,35 @@ bool PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
     current_fn_ = fn;
     current_data_ = user_data;
 
+    // `nt >= 2u` is guaranteed above; use `do { ... } while (++k < nt)` across all three
+    // worker loops so compilers never peel a dead `nt <= 1` bypass duplicating `fn(...)`.
     // Publish wake_epoch across all active workers with release stores first, then execute
     // ONE shared seq_cst Dekker fence before checking sleeping flags (cutting (nt-1) serial
     // MFENCE/XCHG stalls down to 1 fence while keeping 100% race-free wake-vs-sleep order).
-    for (uint32_t k = 1u; k < nt; ++k) {
-        const uint32_t tid = ccd_local_order_[k];
-        WorkerSlot& slot = worker_slots_[tid];
-        slot.task_rank = k;
-        slot.task_count = nt;
-        const uint32_t target = slot.target_epoch + 1u;
-        slot.target_epoch = target;
+    {
+        uint32_t k = 1u;
+        do {
+            const uint32_t tid = ccd_local_order_[k];
+            WorkerSlot& slot = worker_slots_[tid];
+            slot.task_rank = k;
+            slot.task_count = nt;
+            const uint32_t target = slot.target_epoch + 1u;
+            slot.target_epoch = target;
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
-        slot.diag_trace_active = diag_trace;
-        if (diag_trace) {
-            local_trace.ranks[k].rank = k;
-            local_trace.ranks[k].tid = tid;
-            local_trace.ranks[k].wake_send_ns = read_spin_clock_ns();
-        }
+            slot.diag_trace_active = diag_trace;
+            if (diag_trace) {
+                local_trace.ranks[k].rank = k;
+                local_trace.ranks[k].tid = tid;
+                local_trace.ranks[k].wake_send_ns = read_spin_clock_ns();
+            }
 #endif
-        slot.wake_epoch.store(target, std::memory_order_release);
+            slot.wake_epoch.store(target, std::memory_order_release);
+        } while (++k < nt);
     }
-    if (nt > 1u) {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        for (uint32_t k = 1u; k < nt; ++k) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    {
+        uint32_t k = 1u;
+        do {
             const uint32_t tid = ccd_local_order_[k];
             WorkerSlot& slot = worker_slots_[tid];
             if (slot.sleeping.load(std::memory_order_relaxed) != 0u) {
@@ -2913,15 +2951,14 @@ bool PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
 #endif
                 slot.wake_epoch.notify_one();
             }
-        }
+        } while (++k < nt);
     }
-
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
     if (diag_trace) {
         local_trace.ranks[0].start_ns = read_spin_clock_ns();
     }
 #endif
-    fn(user_data, 0u, nt, contexts_[0]);
+    fn(user_data, 0u, nt, std::as_const(contexts_[0]));
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
     if (diag_trace) {
         const uint64_t t_caller_done = read_spin_clock_ns();
@@ -2955,7 +2992,8 @@ bool PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
          static_cast<size_t>(cached_caller_cpu) < cpu_to_core_lut_.size())
             ? cpu_to_core_lut_[static_cast<size_t>(cached_caller_cpu)]
             : -1;
-    for (uint32_t k = 1u; k < nt; ++k) {
+    uint32_t k = 1u;
+    do {
         const uint32_t tid = ccd_local_order_[k];
         WorkerSlot& slot = worker_slots_[tid];
         const uint32_t target = slot.target_epoch;
@@ -3057,7 +3095,7 @@ bool PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
             local_trace.ranks[k].join_seen_ns = read_spin_clock_ns();
         }
 #endif
-    }
+    } while (++k < nt);
 #if defined(CHEETAH_ENABLE_POOL_DIAG)
     if (diag_trace) {
         local_trace.join_complete_ns = read_spin_clock_ns();
@@ -3065,7 +3103,9 @@ bool PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
         g_pool_last_trace = std::move(local_trace);
     }
 #endif
-    return !consume_aborted_barriers();
+    const bool aborted = consume_aborted_barriers();
+    active_dispatches_.fetch_sub(1u, std::memory_order_release);
+    return !aborted;
 }
 
 }  // namespace cheetah_core

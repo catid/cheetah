@@ -803,7 +803,9 @@ def _canonical_name_keys_cached(
         params = ""
 
     def _clean_compact(x: str) -> str:
+        x = re.sub(r"\bconst\s+(?=[A-Za-z_:])", "CONST\x00", x)
         x = re.sub(r"\s+", "", x)
+        x = x.replace("CONST\x00", "const ")
         return _strip_default_std_tpl_args(x)
 
     norm_fn, norm_params = _canonicalize_fn_and_params_const(fn_path, params)
@@ -1043,7 +1045,6 @@ class FuncNode:
     non_tail_callees: Set[str] = field(default_factory=set)
     addr_taken_syms: Set[str] = field(default_factory=set)
     addr_taken_counts: Dict[str, int] = field(default_factory=dict)
-    has_indirect_call: bool = False
     indirect_sites: List[IndirectSite] = field(default_factory=list)
     raw_aliases: Set[str] = field(default_factory=set)
     demangled_aliases: Set[str] = field(default_factory=set)
@@ -1421,9 +1422,25 @@ def discover_target_tu_pairs(
                 errors.append(f"[{tgt}] Compiled library object missing matching .su file: {of}")
                 continue
             matched_su.add(sf)
-            s_norm = str(of).replace("\\", "/")
-            idx = s_norm.find("/src/")
-            tu_key = s_norm[idx + 1 :] if idx != -1 else of.name
+            base_tgt_nm, cfg_nm = (tgt.split("/", 1) if "/" in tgt else (tgt, ""))
+            tdir_marker = f"{base_tgt_nm}.dir"
+            of_parts = of.parts
+            tu_key = of.name
+            for idx_p in range(len(of_parts) - 1, -1, -1):
+                if of_parts[idx_p] == tdir_marker and idx_p > 0 and of_parts[idx_p - 1] == "CMakeFiles":
+                    rel_parts = list(of_parts[idx_p + 1 :])
+                    if cfg_nm and rel_parts and rel_parts[0] == cfg_nm:
+                        rel_parts = rel_parts[1:]
+                    if rel_parts:
+                        tu_key = "/".join(rel_parts)
+                    break
+            else:
+                try:
+                    rel_b = of.relative_to(build_dir).as_posix()
+                    idx_s = rel_b.find("src/")
+                    tu_key = rel_b[idx_s:] if idx_s != -1 else rel_b
+                except ValueError:
+                    tu_key = of.name
             if tu_key in pairs and pairs[tu_key][1] != of:
                 tu_key = f"{of.parent.name}/{tu_key}"
             pairs[tu_key] = (sf, of)
@@ -1435,13 +1452,20 @@ def discover_target_tu_pairs(
         if pairs:
             target_pairs[tgt] = pairs
 
-    discovered_base_tgts = {t.split("/", 1)[0] for t in target_pairs}
-    for req_t in sorted(required_base_tgts):
-        if req_t not in discovered_base_tgts:
-            errors.append(
-                f"Fail-closed: required CMake library target `{req_t}` (`CMakeFiles/{req_t}.dir`) "
-                f"is missing compiled object/.su artifacts under {build_dir}"
-            )
+    tgts_by_cfg: Dict[str, Set[str]] = {}
+    for t_full in target_pairs:
+        b_nm, c_nm = (t_full.split("/", 1) if "/" in t_full else (t_full, ""))
+        tgts_by_cfg.setdefault(c_nm, set()).add(b_nm)
+    if not tgts_by_cfg:
+        tgts_by_cfg[""] = set()
+    for cfg_k, present_base in sorted(tgts_by_cfg.items()):
+        cfg_sfx = f"/{cfg_k}" if cfg_k else ""
+        for req_t in sorted(required_base_tgts):
+            if req_t not in present_base:
+                errors.append(
+                    f"Fail-closed: required CMake library target `{req_t}{cfg_sfx}` "
+                    f"(`CMakeFiles/{req_t}.dir{cfg_sfx}`) is missing compiled object/.su artifacts under {build_dir}"
+                )
 
     if expected_srcs:
         for tgt, pairs in sorted(target_pairs.items()):
@@ -1460,7 +1484,7 @@ def _looks_mangled_itanium(sym: str) -> bool:
     return sym.startswith("_Z") or sym.startswith("__Z")
 
 
-_UNRESOLVED_MANGLED_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_$])_?_Z(?:[NKLSGTVr]|\d)[A-Za-z0-9_$]*")
+_UNRESOLVED_MANGLED_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_$])_?_Z(?:[NKLSGTVr]|\d|[a-z]{2})[A-Za-z0-9_$]+")
 
 
 def _is_valid_demangled_output(raw_sym: str, dem_str: str) -> bool:
@@ -1577,6 +1601,7 @@ class ElfObjectMeta:
     sec_func_ranges: Dict[str, List[Tuple[int, int, str]]] = field(default_factory=dict)
     cold_sec_addrs: Set[Tuple[str, int]] = field(default_factory=set)
     exec_nonempty_sections: Set[str] = field(default_factory=set)
+    func_sec_addr_sizes: Dict[Tuple[str, int], Tuple[int, str]] = field(default_factory=dict)
 
 
 def _read_elf64_shstrtab_names(obj_path: Path) -> Dict[str, str]:
@@ -1732,6 +1757,10 @@ def parse_elf_func_bodies(
             lst.append(raw_sym_col)
         meta.sec_addr_to_sym.setdefault((sec_nm, val), raw_sym_col)
         meta.sec_func_ranges.setdefault(sec_nm, []).append((val, val + max(sz, 1), raw_sym_col))
+        if sec_nm in meta.exec_nonempty_sections and sz > 0:
+            prev_sz_ent = meta.func_sec_addr_sizes.get((sec_nm, val))
+            if prev_sz_ent is None or sz > prev_sz_ent[0]:
+                meta.func_sec_addr_sizes[(sec_nm, val)] = (sz, raw_sym_col)
     return meta
 
 
@@ -1842,8 +1871,8 @@ def _is_typedef_compatible_cpp_sig(body_dem: str, rec: SuRecord) -> bool:
             continue
         r_const = ra.startswith("const") and len(ra) > 5 and not (ra[5].isalnum() or ra[5] == "_")
         b_const = ba.startswith("const") and len(ba) > 5 and not (ba[5].isalnum() or ba[5] == "_")
-        ra_core = ra[5:] if r_const else ra
-        ba_core = ba[5:] if b_const else ba
+        ra_core = ra[5:].lstrip() if r_const else ra
+        ba_core = ba[5:].lstrip() if b_const else ba
         while ra_core and ba_core and ra_core[-1] in "*&" and ra_core[-1] == ba_core[-1]:
             ra_core = ra_core[:-1]
             ba_core = ba_core[:-1]
@@ -1852,7 +1881,7 @@ def _is_typedef_compatible_cpp_sig(body_dem: str, rec: SuRecord) -> bool:
         ) or bool(re.match(r"^[A-Za-z_][\w:]*<[^<>]+>::[A-Za-z_]\w*$", ra_core))
         if not is_user_typedef_id:
             return False
-        if ra.endswith(("*", "&")) and r_const != b_const:
+        if r_const != b_const:
             return False
     return True
 
@@ -2207,22 +2236,6 @@ def parse_obj_disassembly(
             all_ks = canonical_name_keys(dem_sig, location=rec.location, include_stem=True)
             if all_ks and not all_ks[-1].startswith(("__gcc_clone_", "__clone_")):
                 su_c_stem.setdefault(all_ks[-1], []).append((idx_rec, rec))
-
-    # Count distinct compiled ELF bodies per exact canonical signature key so colliding keys
-    # (e.g. multiple local lambdas or multi-clone groups) never guess when frame sizes differ.
-    body_ids_by_exact_k: Dict[str, Set[Tuple[str, int]]] = {}
-    for hdr_s in set(raw_hdr_syms):
-        bi_h = sym_to_body.get(hdr_s)
-        bk_h: Tuple[str, int] = (bi_h[0], bi_h[1]) if bi_h is not None else ("__nobinfo__", hash(hdr_s))
-        m_cl_h = re.search(r"(?:\.(part|constprop|isra|specialized)\.(\d+))+$", hdr_s)
-        ck_h = m_cl_h.group(1) if m_cl_h else None
-        cn_h = m_cl_h.group(2) if m_cl_h else None
-        dem_h = re.sub(r"\s*\[clone \.cold(?:\.\d+)?\]$", "", dem_map.get(hdr_s, hdr_s)).replace(
-            " [deleting dtor]", ""
-        ).strip()
-        clean_dem_h = re.sub(r"\s*\[clone [^\]]*\]", "", dem_h).strip()
-        for k_h in canonical_name_keys(clean_dem_h, clone_num=cn_h, clone_kind=ck_h, include_stem=False):
-            body_ids_by_exact_k.setdefault(k_h, set()).add(bk_h)
 
     nodes: Dict[str, FuncNode] = {}
     node_su_idx: Dict[str, int] = {}
@@ -2735,6 +2748,16 @@ def parse_obj_disassembly(
                         if tmp_end_a > func_hi:
                             func_hi = tmp_end_a
 
+        exp_sz_ent = elf_meta.func_sec_addr_sizes.get((func_sec, func_lo))
+        if exp_sz_ent is not None:
+            exp_sz, exp_sym_nm = exp_sz_ent
+            if not func_insn_addrs or func_hi < func_lo + exp_sz:
+                errors.append(
+                    f"{tu_name}: Fail-closed: incomplete/truncated `{_OBJDUMP_CMD} -dr` body for ELF FUNC "
+                    f"`{exp_sym_nm}` at {func_sec}+{hex(func_lo)} (decoded {len(func_insn_addrs)} insns covering "
+                    f"{func_hi - func_lo} B, expected st_size={exp_sz} B)"
+                )
+
         jt_targets_cache: Dict[str, Optional[List[int]]] = {}
 
         def _resolve_jt_targets_in_func(jt_id: str) -> Optional[List[int]]:
@@ -2773,10 +2796,15 @@ def parse_obj_disassembly(
                     break
                 rt_e, tsec_e, radd_e = entry
                 if tsec_e != func_sec:
-                    break
+                    # A code relocation pointing to a different section before `next_anc` means this `.rodata`
+                    # table is NOT a pure intra-function switch table (e.g. function-pointer table): fail closed!
+                    jt_targets_cache[jt_id] = None
+                    return None
                 case_a = radd_e - (roff - jt_base) if rt_e in ("R_X86_64_PC32", "R_AARCH64_PREL32") else radd_e
                 if not (func_lo <= case_a < func_hi) or case_a not in func_insn_addrs:
-                    break
+                    # Entry targets outside `[func_lo, func_hi)` before `next_anc`: fail closed!
+                    jt_targets_cache[jt_id] = None
+                    return None
                 if case_a not in targets:
                     targets.append(case_a)
                 k_idx += 1
@@ -3014,20 +3042,12 @@ def parse_obj_disassembly(
                                 last_scaled_ind_jmp_idx is not None
                                 and last_scaled_ind_jmp_idx < len(p_indirect_sites)
                             ):
-                                p_indirect_sites.pop(last_scaled_ind_jmp_idx)
+                                jt_tgts_s = _resolve_jt_targets_in_func(jt_id_cur) if reachable else None
+                                if jt_tgts_s:
+                                    p_indirect_sites.pop(last_scaled_ind_jmp_idx)
+                                    for case_as in jt_tgts_s:
+                                        _record_edge(case_as)
                                 last_scaled_ind_jmp_idx = None
-                                if reachable:
-                                    jt_tgts_s = _resolve_jt_targets_in_func(jt_id_cur)
-                                    if jt_tgts_s:
-                                        for case_as in jt_tgts_s:
-                                            _record_edge(case_as)
-                                    else:
-                                        cur_ss = _snap_now()
-                                        untargeted_switch_snap = (
-                                            cur_ss
-                                            if untargeted_switch_snap is None
-                                            else _meet_prov_snap(untargeted_switch_snap, cur_ss)
-                                        )
                             continue
                         if rbase == ".text" or rbase.startswith(".text."):
                             target_addr = actual_add
@@ -3475,6 +3495,16 @@ def parse_obj_disassembly(
                                         rodata_jt_off_regs[d_aj] = jt_id_arm
                                 elif "," in ops:
                                     _clobber_reg(ops.split(",", 1)[0])
+                                    m_wb_l = re.search(r"\[(x\d+|sp)[^\]]*\]!", ops.lower()) or re.search(
+                                        r"\[(x\d+|sp)\],\s*#", ops.lower()
+                                    )
+                                    if m_wb_l:
+                                        wb_l = _arm_reg64(m_wb_l.group(1))
+                                        if wb_l == "sp":
+                                            rsp_slot_prov.clear()
+                                            rsp_jt_slots.clear()
+                                        else:
+                                            _clobber_reg(wb_l)
                             elif mnem in ("mov", "movq", "vmovq"):
                                 m_rip_m = _X86_RIP_DST_RE.match(ops)
                                 m_ld = _X86_MOV_LOAD_RE.match(ops)
@@ -3618,6 +3648,45 @@ def parse_obj_disassembly(
                                         rodata_jt_base_regs[d_reg] = new_ajt
                                 elif "," in ops:
                                     _clobber_reg(ops.split(",", 1)[0])
+                            elif mnem in ("ldp", "ldnp", "ldxp", "ldaxp", "ldpsw", "casp", "caspa", "caspl", "caspal"):
+                                a_pair = [p.strip() for p in ops.split(",")]
+                                if len(a_pair) >= 2:
+                                    _clobber_reg(a_pair[0])
+                                    _clobber_reg(a_pair[1])
+                                m_wb_p = re.search(r"\[(x\d+|sp)[^\]]*\]!", ops.lower()) or re.search(
+                                    r"\[(x\d+|sp)\],\s*#", ops.lower()
+                                )
+                                if m_wb_p:
+                                    wb_r = _arm_reg64(m_wb_p.group(1))
+                                    if wb_r == "sp":
+                                        rsp_slot_prov.clear()
+                                        rsp_jt_slots.clear()
+                                    else:
+                                        _clobber_reg(wb_r)
+                            elif mnem in ("stp", "stnp"):
+                                m_stp_sp = re.match(
+                                    r"^([wx]\d+),\s*([wx]\d+),\s*\[sp(?:,\s*#(-?(?:0x[0-9a-fA-F]+|\d+)))?\](!)?$",
+                                    ops.lower(),
+                                )
+                                if m_stp_sp:
+                                    if m_stp_sp.group(4):
+                                        rsp_slot_prov.clear()
+                                        rsp_jt_slots.clear()
+                                    else:
+                                        d_stp = int(m_stp_sp.group(3), 0) if m_stp_sp.group(3) else 0
+                                        w_stp = 8 if m_stp_sp.group(1).startswith("x") else 4
+                                        for off_s in (d_stp, d_stp + w_stp):
+                                            rsp_slot_prov.pop(off_s, None)
+                                            rsp_jt_slots.pop(off_s, None)
+                                elif "[sp]" in ops.lower():
+                                    rsp_slot_prov.clear()
+                                    rsp_jt_slots.clear()
+                                else:
+                                    m_wb_s = re.search(r"\[(x\d+)[^\]]*\]!", ops.lower()) or re.search(
+                                        r"\[(x\d+)\],\s*#", ops.lower()
+                                    )
+                                    if m_wb_s:
+                                        _clobber_reg(m_wb_s.group(1))
                             elif mnem == "str":
                                 m_as = _ARM_STR_SPILL_RE.match(ops.lower())
                                 if m_as:
@@ -3633,6 +3702,9 @@ def parse_obj_disassembly(
                                         rsp_jt_slots[disp_as] = rodata_jt_base_regs[s_reg]
                                     else:
                                         rsp_jt_slots.pop(disp_as, None)
+                                elif "[sp" in ops.lower():
+                                    rsp_slot_prov.clear()
+                                    rsp_jt_slots.clear()
                             elif mnem in ("pop", "popq") and ops.startswith("%"):
                                 _clobber_reg(ops)
                             elif (
@@ -3721,7 +3793,6 @@ def parse_obj_disassembly(
         for a_k, a_cnt in p_addr_taken_counts.items():
             cur_node.addr_taken_counts[a_k] = cur_node.addr_taken_counts.get(a_k, 0) + a_cnt
         cur_node.indirect_sites.extend(p_indirect_sites)
-        cur_node.has_indirect_call = bool(cur_node.indirect_sites)
         errors.extend(p_errors)
 
     # Stage 2c: Pair K-to-K unmatched groups that share the EXACT SAME uncollapsed const-aware signature
@@ -3908,8 +3979,8 @@ def parse_obj_disassembly(
         binfo = sym_to_body.get(rsym)
         bkey_2b: Optional[Tuple[str, int]] = (binfo[0], binfo[1]) if binfo is not None else None
         if bkey_2b is not None and bkey_2b in body_su_idx:
-            prev_idx = body_su_idx[bkey_2b]
-            _bind_node(nd, prev_idx, su_records[prev_idx], bkey_2b)
+            prev_idx, prev_fb, prev_q = body_su_idx[bkey_2b]
+            _bind_node(nd, prev_idx, su_records[prev_idx], bkey_2b, prev_fb, prev_q)
             continue
         m_cl = re.search(r"(?:\.(part|constprop|isra|specialized)\.(\d+))+$", rsym)
         c_kind = m_cl.group(1) if m_cl else None
@@ -4560,23 +4631,37 @@ def _audit_single_target_worker_stacks(
 
         if nd.indirect_sites:
             cached_unproven: Optional[Set[str]] = None
+            pool_dispatch_site_consumed = False
             for site in nd.indirect_sites:
                 is_tail_site = site.mnemonic in ("jmp", "jmpq", "b", "br")
-                if "PinnedThreadPool::worker_loop" in nd.demangled:
+                if (
+                    not pool_dispatch_site_consumed
+                    and not is_tail_site
+                    and site.proven_sym is None
+                    and site.proven_table_slot is None
+                    and "PinnedThreadPool::worker_loop" in nd.demangled
+                ):
+                    pool_dispatch_site_consumed = True
                     if worker_tasks:
                         adj[nid].update(worker_tasks)
-                        if not is_tail_site:
-                            non_tail_adj[nid].update(worker_tasks)
+                        non_tail_adj[nid].update(worker_tasks)
                     else:
                         unresolved_indirect_sites.append((nid, site))
                     continue
-                if "dispatch_subset_erased" in nd.demangled and ".specialized." not in nid:
+                if (
+                    not pool_dispatch_site_consumed
+                    and not is_tail_site
+                    and site.proven_sym is None
+                    and site.proven_table_slot is None
+                    and "dispatch_subset_erased" in nd.demangled
+                    and ".specialized." not in nid
+                ):
+                    pool_dispatch_site_consumed = True
                     if not worker_tasks:
                         unresolved_indirect_sites.append((nid, site))
                     elif not rank0_relays:
                         adj[nid].update(worker_tasks)
-                        if not is_tail_site:
-                            non_tail_adj[nid].update(worker_tasks)
+                        non_tail_adj[nid].update(worker_tasks)
                     continue
 
                 if site.proven_sym:
@@ -4890,62 +4975,6 @@ def _audit_single_target_worker_stacks(
                     if cand_tot > best_tot_bytes:
                         best_tot_bytes = cand_tot
                         best_tot_chain = comb_chain
-                elif (
-                    len(comp) == 1
-                    and mult >= 3
-                    and (
-                        "fft_serial_to_ptrs_rec" in all_nodes[u].demangled
-                        or "ifft_serial_from_ptrs_rec" in all_nodes[u].demangled
-                    )
-                    and (
-                        "exec_leaf_fft_to_ptrs" in all_nodes[w].demangled
-                        or "exec_leaf_ifft_from_ptrs" in all_nodes[w].demangled
-                    )
-                    and w_chain
-                    and any("gf256_r8_" in all_nodes[nid_c].demangled for nid_c, _, _ in w_chain)
-                ):
-                    # Radix-8 leaf (`q == 3`, `2^3 = 8` points) in `exec_leaf_fft_to_ptrs` /
-                    # `exec_leaf_ifft_from_ptrs` (`src/internal/regime1/regime1_gf256_lch.cpp:1450,1496,1733`)
-                    # fuses the final 3 dimensions (`q in {3, 2, 1}`) and returns without recursing to `q = 2`
-                    # or `q = 1`, bounding active `fft_serial_to_ptrs_rec` / `ifft_serial_from_ptrs_rec` frames
-                    # above `gf256_r8_*` to `8 - 3 + 1 = 6` (`mult - 2`), while non-Radix-8 (`q in {1, 2}`)
-                    # leaf subpaths retain the full `mult` recursion frames.
-                    u_fb = all_nodes[u].frame_bytes
-                    w_fb = all_nodes[w].frame_bytes
-                    r8_tot = u_fb * (mult - 2) + scc_worst_bytes[w_scc]
-                    r8_chain = [(u, u_fb, mult - 2)] + w_chain
-                    non_r8_sub_cost = 0
-                    non_r8_sub_chain: List[Tuple[str, int, int]] = []
-                    for v_sub in adj.get(w, ()):
-                        if "gf256_r8_" in all_nodes[v_sub].demangled:
-                            continue
-                        vs_scc = node_to_scc[v_sub]
-                        if vs_scc == w_scc:
-                            continue
-                        is_tail_sub = v_sub not in non_tail_adj.get(w, set())
-                        sub_c = (
-                            max(w_fb, scc_worst_bytes[vs_scc])
-                            if is_tail_sub
-                            else w_fb + scc_worst_bytes[vs_scc]
-                        )
-                        if sub_c > non_r8_sub_cost:
-                            non_r8_sub_cost = sub_c
-                            if is_tail_sub and scc_worst_bytes[vs_scc] >= w_fb:
-                                non_r8_sub_chain = scc_witness_chain[vs_scc]
-                            elif is_tail_sub:
-                                non_r8_sub_chain = [(w, w_fb, 1)]
-                            else:
-                                non_r8_sub_chain = [(w, w_fb, 1)] + scc_witness_chain[vs_scc]
-                    if non_r8_sub_cost == 0:
-                        non_r8_sub_cost = w_fb
-                        non_r8_sub_chain = [(w, w_fb, 1)]
-                    non_r8_tot = u_fb * mult + non_r8_sub_cost
-                    non_r8_chain = [(u, u_fb, mult)] + non_r8_sub_chain
-                    cand_tot = r8_tot if r8_tot >= non_r8_tot else non_r8_tot
-                    cand_chain = r8_chain if r8_tot >= non_r8_tot else non_r8_chain
-                    if cand_tot > best_tot_bytes:
-                        best_tot_bytes = cand_tot
-                        best_tot_chain = cand_chain
                 elif len(comp) == 1 and mult == 1 and w not in non_tail_adj.get(u, set()):
                     # Disassembly-proven tail-call jump (`jmp`/`b`/`br` with zero non-tail edges `u -> w`):
                     # `u` pops its own stack frame prior to jumping to `w`, so peak stack depth is
@@ -5165,10 +5194,16 @@ def run_self_test() -> int:
             extern const PortableKernelTable kTbl = { &small_leaf };
             struct PinnedThreadPool {
                 __attribute__((noinline)) void dispatch_subset_erased(uint32_t, ErasedSubsetTaskFn fn, void* d) {
+                    alignas(64) uint8_t dse_pad[512];
+                    dse_pad[0] = 1;
+                    asm volatile("" :: "r"(dse_pad) : "memory");
                     ThreadContext ctx{0};
                     fn(d, 0, 1, ctx);
                 }
                 __attribute__((noinline)) void worker_loop(ErasedSubsetTaskFn fn, void* d) {
+                    alignas(64) uint8_t wl_pad[512];
+                    wl_pad[0] = 2;
+                    asm volatile("" :: "r"(wl_pad) : "memory");
                     ThreadContext ctx{1};
                     fn(d, 1, 2, ctx);
                 }
@@ -5178,6 +5213,9 @@ def run_self_test() -> int:
                 cheetah_core::PinnedThreadPool* pool,
                 const cheetah_core::PortableKernelTable* kt,
                 uint8_t* p) {
+                alignas(64) uint8_t enc_pad[512];
+                enc_pad[0] = p[0];
+                asm volatile("" :: "r"(enc_pad) : "memory");
                 auto job = [&](const cheetah_core::ThreadContext&) { kt->kern(p); };
                 auto tramp = [](void* raw, uint32_t, uint32_t, const cheetah_core::ThreadContext& c) {
                     (*static_cast<decltype(job)*>(raw))(c);
@@ -5189,7 +5227,7 @@ def run_self_test() -> int:
             cxx_cmd=cxx_cmd,
         )
         ok, max_b, errs, _ = audit_worker_stacks(td, FROZEN_MAX_WORKER_STACK_BYTES)
-        if not ok or not (1920 <= max_b <= FROZEN_MAX_WORKER_STACK_BYTES):
+        if not ok or not (2800 <= max_b <= FROZEN_MAX_WORKER_STACK_BYTES):
             raise AssertionError(f"Self-test #1 (clean <=12 KiB) failed: ok={ok}, max_b={max_b}, errs={errs}")
 
     # 2. Direct call-chain where EACH frame fits (< 8 KiB) but SUM > 12,288 B -> FAIL (red-zone immune)
@@ -5444,8 +5482,13 @@ def run_self_test() -> int:
                 seen_m9.add(snm)
                 if "HeavyDtorD0Ev" in snm:
                     fb9 = 3500
-                elif "HeavyDtorD2Ev" in snm or "HeavyDtorD1Ev" in snm:
+                elif "HeavyDtorD2Ev" in snm:
                     fb9 = 4500
+                elif "HeavyDtorD1Ev" in snm:
+                    # Assign a small 1200 B frame to D1Ev: if D1Ev is a distinct non-aliased body and D0Ev failed
+                    # to reach D2Ev (or if ELF alias resolution did not propagate max(4500, 1200) = 4500 B to the
+                    # unified D1/D2 body!), total would be 4500 + 3500 + 1200 = 9200 <= 12288 and fail max9 >= 12500!
+                    fb9 = 1200
                 elif "cheetah_plan_recover_dtor" in snm:
                     fb9 = 4500
                 else:
@@ -6272,11 +6315,55 @@ def run_self_test() -> int:
                         "Self-test #23b (loop back-edge 32-bit %r12d clobber) failed to invalidate hoisted %r12 switch!"
                     )
 
+    # 24. R5 regressions: `const int*` vs `int*` typedef guard, `partial_wrap(_ZdlPv)` demangler rejection,
+    #     parent `/src/` directory manifest resolution, and per-configuration target completeness!
+    rec_const_int = SuRecord("t.o", "t.cpp:1:1", "void ns::helper(const int*)", 32, "static", False)
+    if _is_typedef_compatible_cpp_sig("ns::helper(int*)", rec_const_int):
+        raise AssertionError("Self-test #24a (`const int*` vs `int*` typedef guard) falsely matched!")
+    rec_typedef_const = SuRecord("t.o", "t.cpp:2:1", "void ns::helper(const MyIntAlias*)", 32, "static", False)
+    if not _is_typedef_compatible_cpp_sig("ns::helper(int const*)", rec_typedef_const):
+        raise AssertionError("Self-test #24b (`const MyIntAlias*` vs `int const*`) failed to match!")
+    if _is_typedef_compatible_cpp_sig("ns::helper(int*)", rec_typedef_const):
+        raise AssertionError("Self-test #24c (`const MyIntAlias*` vs non-const `int*`) falsely matched!")
+    if _is_valid_demangled_output("_Z12partial_wrapPv", "partial_wrap(_ZdlPv)"):
+        raise AssertionError("Self-test #24d (`partial_wrap(_ZdlPv)`) failed to reject unresolved operator token!")
+
+    with tempfile.TemporaryDirectory() as raw_td24:
+        # Build dir nested inside a parent `/src/` path + mismatched `cheetah/Release` vs `cheetah_internal_static/Debug`
+        nested_bdir = Path(raw_td24) / "workspace" / "src" / "cheetah_build"
+        _compile_fixture(
+            nested_bdir,
+            "extern \"C\" int cheetah_plan_encode(int x) { return x + 1; }\n",
+            cxx_cmd=cxx_cmd,
+        )
+        (nested_bdir / "cheetah_isa_manifest.json").write_text(
+            json.dumps({"tiers": {"baseline": ["src/fixture.cpp"]}}),
+            encoding="utf-8",
+        )
+        ok24p, _, errs24p, _ = audit_worker_stacks(nested_bdir, FROZEN_MAX_WORKER_STACK_BYTES)
+        if not ok24p:
+            raise AssertionError(f"Self-test #24e (parent `/src/` path manifest check) failed: {errs24p}")
+
+        # Move `cheetah` to `Release` and copy to `cheetah_internal_static/Debug` (mismatched configs -> MUST FAIL!)
+        (nested_bdir / "CMakeCache.txt").write_text("BUILD_SHARED_LIBS:BOOL=ON\nCHEETAH_BUILD_TESTS:BOOL=ON\n", encoding="utf-8")
+        rel24 = nested_bdir / "CMakeFiles" / "cheetah.dir" / "Release" / "src"
+        dbg24 = nested_bdir / "CMakeFiles" / "cheetah_internal_static.dir" / "Debug" / "src"
+        rel24.mkdir(parents=True, exist_ok=True)
+        dbg24.mkdir(parents=True, exist_ok=True)
+        for f24 in list((nested_bdir / "CMakeFiles" / "cheetah.dir" / "src").glob("fixture.cpp.*")):
+            shutil.copy2(str(f24), str(dbg24 / f24.name))
+            shutil.move(str(f24), str(rel24 / f24.name))
+        ok24f, _, errs24f, _ = audit_worker_stacks(nested_bdir, FROZEN_MAX_WORKER_STACK_BYTES)
+        if ok24f or not any("cheetah_internal_static/Release" in e for e in errs24f):
+            raise AssertionError(
+                f"Self-test #24f (mismatched Release vs Debug required targets) failed: ok={ok24f}, errs={errs24f}"
+            )
+
     print(
         f"[PASS] verify_worker_stack.py --self-test ({target_arch}, CC={' '.join(cc_cmd)}, CXX={' '.join(cxx_cmd)}): "
-        "all 23 positive & negative call-graph, recursion D_max+1, strict .su signature/const/clone/NEON, "
+        "all 24 positive & negative call-graph, recursion D_max+1, strict .su signature/const/clone/NEON, "
         "fail-closed readelf/demangler, proven-only table slot, CFG fixed-point switch, per-callsite indirect, "
-        "CMake target/manifest, ELF alias, D0->D2, VLA, and ratchet self-tests passed!"
+        "CMake per-config target/manifest, ELF alias, D0->D2, VLA, and ratchet self-tests passed!"
     )
     return 0
 

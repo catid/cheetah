@@ -1,3 +1,4 @@
+#include <cassert>
 // Strictly pure-POD 512-bit AVX-512F/BW/VL + GFNI leaf kernels for Regime 0
 // (Direct Matrix / RAID-5 / RAID-6).
 // ZERO STL containers/templates -> ZERO COMDAT symbol poisoning across baseline TUs.
@@ -3788,6 +3789,7 @@ void gf256_matmul_pkt64_acc(uint8_t* const* dsts,
                             bool row0_is_ones,
                             bool col0_is_ones) noexcept {
     if (num_dst == 0u || num_src == 0u) return;
+    assert(num_dst <= 8u && num_src <= 8u);
     uint32_t r = 0u;
     auto run_grp = [&](uint32_t r0, uint32_t rcnt) noexcept {
         uint8_t sub_col[8u * 8u];

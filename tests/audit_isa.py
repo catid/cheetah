@@ -708,36 +708,169 @@ def normalize_platform_exc_rtti_symbol(sym: str, is_macho: bool = False) -> str:
 BANNED_EXC_SECTION_RE = re.compile(r"(?:__gcc_except_tab|\.gcc_except_table(?:\.\S*)?)\b")
 
 
+def _scan_raw_elf64_exc_rtti_py(raw: bytes) -> Optional[Tuple[List[str], List[str]]]:
+    """Pure-Python ELF64 section + `.symtab`/`.dynsym` scanner so ELF64 RTTI/exception checks run on all hosts."""
+    if len(raw) < 64 or raw[:5] != b"\x7fELF\x02":
+        return None
+    end = "<" if raw[5] == 1 else (">" if raw[5] == 2 else "")
+    if not end:
+        return None
+    e_shoff = struct.unpack_from(f"{end}Q", raw, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(f"{end}HHH", raw, 58)
+    if e_shoff == 0 or e_shentsize < 64 or e_shoff + e_shentsize > len(raw):
+        return ([], [])
+    if e_shnum == 0:
+        e_shnum = struct.unpack_from(f"{end}Q", raw, e_shoff + 32)[0]
+    if e_shstrndx == 0xFFFF:
+        e_shstrndx = struct.unpack_from(f"{end}I", raw, e_shoff + 40)[0]
+    if e_shoff + e_shnum * e_shentsize > len(raw):
+        return None
+    shdrs = [
+        struct.unpack_from(f"{end}IIQQQQIIQQ", raw, e_shoff + i * e_shentsize)
+        for i in range(e_shnum)
+    ]
+    shstr = b""
+    if e_shstrndx < e_shnum:
+        s_off, s_sz = shdrs[e_shstrndx][4], shdrs[e_shstrndx][5]
+        if s_off + s_sz <= len(raw):
+            shstr = raw[s_off : s_off + s_sz]
+
+    def _cstr(blob: bytes, off: int) -> str:
+        if off < 0 or off >= len(blob):
+            return ""
+        z = blob.find(b"\x00", off)
+        b_s = blob[off:] if z == -1 else blob[off:z]
+        return b_s.decode("utf-8", errors="replace")
+
+    sec_names: List[str] = [_cstr(shstr, sh[0]) for sh in shdrs]
+    sym_names: List[str] = []
+    for sh in shdrs:
+        _, sh_type, _, _, sh_off, sh_sz, sh_link, _, _, sh_entsize = sh
+        if sh_type not in (2, 11):  # SHT_SYMTAB, SHT_DYNSYM
+            continue
+        ent_sz = sh_entsize if sh_entsize >= 24 else 24
+        if sh_link >= e_shnum or sh_off + sh_sz > len(raw):
+            continue
+        st_off, st_sz = shdrs[sh_link][4], shdrs[sh_link][5]
+        if st_off + st_sz > len(raw):
+            continue
+        strtab = raw[st_off : st_off + st_sz]
+        for pos in range(sh_off, sh_off + sh_sz - ent_sz + 1, ent_sz):
+            st_name = struct.unpack_from(f"{end}I", raw, pos)[0]
+            if st_name:
+                nm = _cstr(strtab, st_name)
+                if nm:
+                    sym_names.append(nm)
+    return (sec_names, sym_names)
+
+
+def _scan_raw_macho64_exc_rtti_py(raw: bytes) -> Optional[Tuple[List[str], List[str]]]:
+    """Pure-Python Mach-O 64-bit `LC_SEGMENT_64` + `LC_SYMTAB` scanner for host-independent self-testing."""
+    if len(raw) < 32:
+        return None
+    magic = struct.unpack_from("<I", raw, 0)[0]
+    if magic == 0xFEEDFACF:
+        end = "<"
+    elif magic == 0xCFFAEDFE:
+        end = ">"
+    else:
+        return None
+    ncmds = struct.unpack_from(f"{end}I", raw, 16)[0]
+    sec_names: List[str] = []
+    sym_names: List[str] = []
+    pos = 32
+    for _ in range(ncmds):
+        if pos + 8 > len(raw):
+            break
+        cmd, cmdsize = struct.unpack_from(f"{end}II", raw, pos)
+        if cmdsize < 8 or pos + cmdsize > len(raw):
+            break
+        if cmd == 0x19 and cmdsize >= 72:  # LC_SEGMENT_64
+            nsects = struct.unpack_from(f"{end}I", raw, pos + 64)[0]
+            s_pos = pos + 72
+            for _ in range(nsects):
+                if s_pos + 80 > pos + cmdsize:
+                    break
+                sect_raw = raw[s_pos : s_pos + 16].split(b"\x00", 1)[0]
+                sec_names.append(sect_raw.decode("utf-8", errors="replace"))
+                s_pos += 80
+        elif cmd == 0x2 and cmdsize >= 24:  # LC_SYMTAB
+            symoff, nsyms, stroff, strsize = struct.unpack_from(f"{end}IIII", raw, pos + 8)
+            if symoff + nsyms * 16 <= len(raw) and stroff + strsize <= len(raw):
+                strtab = raw[stroff : stroff + strsize]
+                for i in range(nsyms):
+                    n_strx = struct.unpack_from(f"{end}I", raw, symoff + i * 16)[0]
+                    if 0 < n_strx < len(strtab):
+                        z = strtab.find(b"\x00", n_strx)
+                        b_s = strtab[n_strx:] if z == -1 else strtab[n_strx:z]
+                        nm = b_s.decode("utf-8", errors="replace")
+                        if nm:
+                            sym_names.append(nm)
+        pos += cmdsize
+    return (sec_names, sym_names)
+
+
 def audit_no_exceptions_rtti_artifact(
     art_path: Path, label: str, errors: List[str], arch: str = "x86_64"
 ) -> None:
     """Fail closed if an object, archive, or shared library contains C++ exception tables or exc/RTTI symbols."""
     if not art_path.is_file():
         return
+    raw_bytes = art_path.read_bytes()
     art_macho = is_macho_binary(art_path)
     m_arch = macho_arch_args(arch, art_macho)
+
+    found_exc_sec = False
+    candidate_syms: List[str] = []
+
+    py_scan = _scan_raw_macho64_exc_rtti_py(raw_bytes) if art_macho else _scan_raw_elf64_exc_rtti_py(raw_bytes)
+    if py_scan is not None:
+        py_secs, py_syms = py_scan
+        if any(BANNED_EXC_SECTION_RE.search(sn) for sn in py_secs):
+            found_exc_sec = True
+        candidate_syms.extend(py_syms)
+
     if art_macho:
-        objdump_bin = verify_simd_spills.find_objdump_for_target(art_path)
-        sec = run_cmd([objdump_bin, *m_arch, "-h", str(art_path)])
-        if BANNED_EXC_SECTION_RE.search(sec):
+        try:
+            objdump_bin = verify_simd_spills.find_objdump_for_target(art_path)
+            sec = run_cmd([objdump_bin, *m_arch, "-h", str(art_path)])
+            if BANNED_EXC_SECTION_RE.search(sec):
+                found_exc_sec = True
+        except RuntimeError:
+            if py_scan is None:
+                raise
+        if found_exc_sec:
             errors.append(f"{label}: contains banned C++ exception table (__gcc_except_tab)")
     else:
-        readelf_bin = find_readelf_tool(arch)
-        sec = run_cmd([readelf_bin, "-SW", str(art_path)])
-        if BANNED_EXC_SECTION_RE.search(sec):
+        try:
+            readelf_bin = find_readelf_tool(arch)
+            sec = run_cmd([readelf_bin, "-SW", str(art_path)])
+            if BANNED_EXC_SECTION_RE.search(sec):
+                found_exc_sec = True
+        except RuntimeError:
+            if py_scan is None or sys.platform.startswith("linux"):
+                raise
+        if found_exc_sec:
             errors.append(f"{label}: contains banned C++ exception table (.gcc_except_table)")
 
-    nm_bin = find_nm_tool(arch, is_macho=art_macho)
-    nm_out = run_cmd([nm_bin, *m_arch, str(art_path)])
-    if (art_path.suffix == ".so" or ".so." in art_path.name) and not art_macho:
-        nm_out += "\n" + run_cmd([nm_bin, "-D", str(art_path)])
+    try:
+        nm_bin = find_nm_tool(arch, is_macho=art_macho)
+        nm_out = run_cmd([nm_bin, *m_arch, str(art_path)])
+        if (art_path.suffix == ".so" or ".so." in art_path.name) and not art_macho:
+            nm_out += "\n" + run_cmd([nm_bin, "-D", str(art_path)])
+        for raw_ln in nm_out.splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.endswith(":"):
+                continue
+            cols = ln.split()
+            if cols:
+                candidate_syms.append(cols[-1])
+    except RuntimeError:
+        if py_scan is None or (not art_macho and sys.platform.startswith("linux")):
+            raise
+
     bad_syms: List[str] = []
-    for raw_ln in nm_out.splitlines():
-        ln = raw_ln.strip()
-        if not ln or ln.endswith(":"):
-            continue
-        cols = ln.split()
-        sym = cols[-1] if cols else ""
+    for sym in candidate_syms:
         norm_sym = normalize_platform_exc_rtti_symbol(sym, is_macho=art_macho)
         if BANNED_EXC_RTTI_NORM_SYM_RE.match(norm_sym):
             if sym not in bad_syms:
@@ -2359,52 +2492,67 @@ cheetah_avx512.o:     file format elf64-x86-64
             failures.append(f"Required ELF readelf/nm tools missing on Linux ({host_arch})")
 
     with tempfile.TemporaryDirectory() as td_rtti:
-        if has_elf_rtti_tools:
-            clean_elf_p = Path(td_rtti) / "rtti_clean.o"
-            clean_elf_p.write_bytes(_mk_elf64_rel(host_elf_machine, [b"cheetah_clean_sym"]))
-            clean_elf_errs: List[str] = []
-            audit_no_exceptions_rtti_artifact(clean_elf_p, "rtti_clean.o", clean_elf_errs, arch=host_arch)
-            if clean_elf_errs:
-                failures.append(f"ELF RTTI FALSE POSITIVE (clean synthetic ELF64 failed): {clean_elf_errs}")
+        # Unconditional synthetic ELF64 positive + negative RTTI & `.gcc_except_table` checks on ALL hosts
+        # (backed by `_scan_raw_elf64_exc_rtti_py`, plus native `readelf`/`nm` integration when available):
+        clean_elf_p = Path(td_rtti) / "rtti_clean.o"
+        clean_elf_p.write_bytes(_mk_elf64_rel(host_elf_machine, [b"cheetah_clean_sym"]))
+        clean_elf_errs: List[str] = []
+        audit_no_exceptions_rtti_artifact(clean_elf_p, "rtti_clean.o", clean_elf_errs, arch=host_arch)
+        if clean_elf_errs:
+            failures.append(f"ELF RTTI FALSE POSITIVE (clean synthetic ELF64 failed): {clean_elf_errs}")
 
-            bad_elf_p = Path(td_rtti) / "rtti_lambda_bad.o"
-            bad_elf_p.write_bytes(
-                _mk_elf64_rel(
-                    host_elf_machine,
-                    [
-                        b"_ZTIZ3foovE3$_0",
-                        b"_ZTSZ3foovE3$_0.part.0",
-                        b"_ZTIN12_GLOBAL__N_14ImplE.0",
-                    ],
-                )
+        bad_elf_p = Path(td_rtti) / "rtti_lambda_bad.o"
+        bad_elf_p.write_bytes(
+            _mk_elf64_rel(
+                host_elf_machine,
+                [
+                    b"_ZTIZ3foovE3$_0",
+                    b"_ZTSZ3foovE3$_0.part.0",
+                    b"_ZTIN12_GLOBAL__N_14ImplE.0",
+                ],
             )
-            bad_elf_errs: List[str] = []
-            audit_no_exceptions_rtti_artifact(bad_elf_p, "rtti_lambda_bad.o", bad_elf_errs, arch=host_arch)
-            if (
-                not bad_elf_errs
-                or "_ZTIZ3foovE3$_0" not in bad_elf_errs[0]
-                or "_ZTSZ3foovE3$_0.part.0" not in bad_elf_errs[0]
-                or "_ZTIN12_GLOBAL__N_14ImplE.0" not in bad_elf_errs[0]
-            ):
-                failures.append(
-                    f"ELF RTTI FALSE NEGATIVE (synthetic ELF64 lambda/dotted RTTI escaped): {bad_elf_errs}"
-                )
+        )
+        bad_elf_errs: List[str] = []
+        audit_no_exceptions_rtti_artifact(bad_elf_p, "rtti_lambda_bad.o", bad_elf_errs, arch=host_arch)
+        if (
+            not bad_elf_errs
+            or "_ZTIZ3foovE3$_0" not in bad_elf_errs[0]
+            or "_ZTSZ3foovE3$_0.part.0" not in bad_elf_errs[0]
+            or "_ZTIN12_GLOBAL__N_14ImplE.0" not in bad_elf_errs[0]
+        ):
+            failures.append(
+                f"ELF RTTI FALSE NEGATIVE (synthetic ELF64 lambda/dotted RTTI escaped): {bad_elf_errs}"
+            )
 
-            exc_sec_elf_p = Path(td_rtti) / "exc_table_bad.o"
-            exc_sec_elf_p.write_bytes(
-                _mk_elf64_rel(host_elf_machine, [b"cheetah_clean_sym"], extra_sec_name=b".gcc_except_table")
+        exc_sec_elf_p = Path(td_rtti) / "exc_table_bad.o"
+        exc_sec_elf_p.write_bytes(
+            _mk_elf64_rel(host_elf_machine, [b"cheetah_clean_sym"], extra_sec_name=b".gcc_except_table")
+        )
+        exc_sec_errs: List[str] = []
+        audit_no_exceptions_rtti_artifact(exc_sec_elf_p, "exc_table_bad.o", exc_sec_errs, arch=host_arch)
+        if not exc_sec_errs or ".gcc_except_table" not in exc_sec_errs[0]:
+            failures.append(
+                f"ELF EXC TABLE FALSE NEGATIVE (synthetic ELF64 .gcc_except_table escaped): {exc_sec_errs}"
             )
-            exc_sec_errs: List[str] = []
-            audit_no_exceptions_rtti_artifact(exc_sec_elf_p, "exc_table_bad.o", exc_sec_errs, arch=host_arch)
-            if not exc_sec_errs or ".gcc_except_table" not in exc_sec_errs[0]:
-                failures.append(
-                    f"ELF EXC TABLE FALSE NEGATIVE (synthetic ELF64 .gcc_except_table escaped): {exc_sec_errs}"
-                )
-        elif sys.platform == "darwin":
-            macho_cputype = MACHO_CPU_TYPE_ARM64 if host_arch == "arm64" else MACHO_CPU_TYPE_X86_64
-            macho_code = struct.pack("<I", 0xD65F03C0) if host_arch == "arm64" else b"\xc3"
-            bad_macho_p = Path(td_rtti) / "rtti_lambda_macho.o"
-            bad_macho_p.write_bytes(_mk_macho64(macho_cputype, 0, macho_code, b"__ZTIZ3foovE3$_0"))
+
+        # Also exercise pure-Python ELF64 scanner directly without external tools:
+        py_elf_sec_only = _scan_raw_elf64_exc_rtti_py(exc_sec_elf_p.read_bytes())
+        py_elf_sym_only = _scan_raw_elf64_exc_rtti_py(bad_elf_p.read_bytes())
+        if py_elf_sec_only is None or ".gcc_except_table" not in py_elf_sec_only[0]:
+            failures.append(f"PURE-PY ELF64 EXC TABLE SCAN FAILED: {py_elf_sec_only}")
+        if py_elf_sym_only is None or "_ZTIZ3foovE3$_0" not in py_elf_sym_only[1]:
+            failures.append(f"PURE-PY ELF64 RTTI SYM SCAN FAILED: {py_elf_sym_only}")
+
+        # Unconditional synthetic Mach-O64 RTTI check on ALL hosts via `_scan_raw_macho64_exc_rtti_py`
+        # (plus native `objdump`/`nm` on Darwin):
+        macho_cputype = MACHO_CPU_TYPE_ARM64 if host_arch == "arm64" else MACHO_CPU_TYPE_X86_64
+        macho_code = struct.pack("<I", 0xD65F03C0) if host_arch == "arm64" else b"\xc3"
+        bad_macho_p = Path(td_rtti) / "rtti_lambda_macho.o"
+        bad_macho_p.write_bytes(_mk_macho64(macho_cputype, 0, macho_code, b"__ZTIZ3foovE3$_0"))
+        py_macho_res = _scan_raw_macho64_exc_rtti_py(bad_macho_p.read_bytes())
+        if py_macho_res is None or "__ZTIZ3foovE3$_0" not in py_macho_res[1]:
+            failures.append(f"PURE-PY MACHO64 RTTI SYM SCAN FAILED: {py_macho_res}")
+        if sys.platform == "darwin":
             bad_macho_errs: List[str] = []
             audit_no_exceptions_rtti_artifact(bad_macho_p, "rtti_lambda_macho.o", bad_macho_errs, arch=host_arch)
             if not bad_macho_errs or "__ZTIZ3foovE3$_0" not in bad_macho_errs[0]:

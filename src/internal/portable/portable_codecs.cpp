@@ -253,7 +253,7 @@ inline uint32_t compute_direct_active_threads(uint32_t K,
                                               size_t shard_bytes,
                                               PinnedThreadPool* pool,
                                               uint32_t num_dst = 1u) noexcept {
-    if (!pool || pool->num_threads() <= 1u) return 1u;
+    if (!pool || !pool->init_valid() || pool->num_threads() <= 1u) return 1u;
     const uint32_t pool_t = pool->num_threads();
     const uint64_t k_sz = std::max<uint64_t>(uint64_t{1u}, static_cast<uint64_t>(K));
     const uint64_t m_sz = std::max<uint64_t>(uint64_t{1u}, static_cast<uint64_t>(num_dst));

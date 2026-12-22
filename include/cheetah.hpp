@@ -685,16 +685,17 @@ inline bool validate_range_descriptors(R&& rng,
                                        size_t extra1_bytes = 0u,
                                        SpanEntry* span_scratch = nullptr,
                                        size_t span_scratch_cap = 0u,
-                                       bool is_self_mut_range = false) noexcept {
+                                       bool is_self_mut_range = false,
+                                       bool allow_inline_shard_slice = true) noexcept {
     using RangeRef = std::ranges::range_reference_t<R>;
     using Bare = std::remove_cvref_t<RangeRef>;
     constexpr bool kIsInlineArr = is_inline_byte_array<Bare>::value;
     constexpr bool kIsOptInlineArr = is_optional_inline_byte_array<Bare>::value;
+    constexpr size_t kNoSelfSkip = std::numeric_limits<size_t>::max();
 
     if constexpr (!std::is_reference_v<RangeRef>) {
         return true;
-    } else if constexpr (std::ranges::contiguous_range<R> &&
-                         !(kIsInlineArr || kIsOptInlineArr)) {
+    } else if constexpr (std::ranges::contiguous_range<R>) {
         const size_t cnt = std::ranges::size(rng);
         if (cnt == 0u) {
             return true;
@@ -703,40 +704,32 @@ inline bool validate_range_descriptors(R&& rng,
             return false;
         }
         const size_t total_b = cnt * sizeof(Bare);
-        const void* base = static_cast<const void*>(std::ranges::data(rng));
+        const Bare* base_elems = std::ranges::data(rng);
+        const void* base = static_cast<const void*>(base_elems);
         const uintptr_t base_u = reinterpret_cast<uintptr_t>(base);
         if (base_u > std::numeric_limits<uintptr_t>::max() - total_b) {
             return false;
         }
-        if (addr_spans_overlap(base, total_b, ws_ptr, ws_bytes) ||
-            addr_spans_overlap(base, total_b, extra0, extra0_bytes) ||
-            addr_spans_overlap(base, total_b, extra1, extra1_bytes)) {
-            return false;
+        const uintptr_t end_u = base_u + total_b;
+
+        if (!(allow_inline_shard_slice && (kIsInlineArr || kIsOptInlineArr))) {
+            if (addr_spans_overlap(base, total_b, ws_ptr, ws_bytes) ||
+                addr_spans_overlap(base, total_b, extra0, extra0_bytes) ||
+                addr_spans_overlap(base, total_b, extra1, extra1_bytes)) {
+                return false;
+            }
+            for (size_t i = 0u; i < mut_count; ++i) {
+                if ((mut_active_mask != nullptr && mut_active_mask[i] == 0u) || mut_ptrs[i] == nullptr) {
+                    continue;
+                }
+                if (addr_spans_overlap(base, total_b, mut_ptrs[i], shard_bytes)) {
+                    return false;
+                }
+            }
+            return true;
         }
-        for (size_t i = 0u; i < mut_count; ++i) {
-            if ((mut_active_mask != nullptr && mut_active_mask[i] == 0u) || mut_ptrs[i] == nullptr) {
-                continue;
-            }
-            if (addr_spans_overlap(base, total_b, mut_ptrs[i], shard_bytes)) {
-                return false;
-            }
-        }
-        return true;
-    } else {
-        if constexpr (std::ranges::contiguous_range<R> && kIsInlineArr) {
-            const size_t cnt = std::ranges::size(rng);
-            if (cnt == 0u) {
-                return true;
-            }
-            if (cnt > std::numeric_limits<size_t>::max() / sizeof(Bare)) {
-                return false;
-            }
-            const size_t total_b = cnt * sizeof(Bare);
-            const void* base = static_cast<const void*>(std::ranges::data(rng));
-            const uintptr_t base_u = reinterpret_cast<uintptr_t>(base);
-            if (base_u > std::numeric_limits<uintptr_t>::max() - total_b) {
-                return false;
-            }
+
+        if constexpr (kIsInlineArr) {
             if (sizeof(Bare) == shard_bytes) {
                 if (addr_spans_overlap(base, total_b, ws_ptr, ws_bytes) ||
                     addr_spans_overlap(base, total_b, extra0, extra0_bytes) ||
@@ -744,6 +737,15 @@ inline bool validate_range_descriptors(R&& rng,
                     return false;
                 }
                 if (!is_self_mut_range) {
+                    for (size_t i = 0u; i < mut_count; ++i) {
+                        if ((mut_active_mask != nullptr && mut_active_mask[i] == 0u) ||
+                            mut_ptrs[i] == nullptr) {
+                            continue;
+                        }
+                        if (addr_spans_overlap(base, total_b, mut_ptrs[i], shard_bytes)) {
+                            return false;
+                        }
+                    }
                     return true;
                 }
                 for (size_t i = 0u; i < mut_count; ++i) {
@@ -755,7 +757,7 @@ inline bool validate_range_descriptors(R&& rng,
                         const uintptr_t slot_lo = base_u + i * sizeof(Bare);
                         const uintptr_t slot_hi = slot_lo + sizeof(Bare);
                         const uintptr_t p_lo = reinterpret_cast<uintptr_t>(mut_ptrs[i]);
-                        if (p_lo >= slot_lo && p_lo <= slot_hi &&
+                        if (p_lo >= slot_lo && p_lo < slot_hi &&
                             shard_bytes <= (slot_hi - p_lo)) {
                             continue;
                         }
@@ -767,6 +769,101 @@ inline bool validate_range_descriptors(R&& rng,
                 return true;
             }
         }
+
+        // O(1)-per-span / O(M) linear contiguous validation for oversized inline byte arrays
+        // and std::optional<std::array<Byte, M>> (0 heap-sorts, 0 binary searches!).
+        auto elem_protected_overlaps = [&](size_t idx,
+                                           const void* q_ptr,
+                                           size_t q_len,
+                                           size_t skip_self_idx) noexcept -> bool {
+            const Bare& elem = base_elems[idx];
+            const uintptr_t e_lo = base_u + idx * sizeof(Bare);
+            const uintptr_t e_hi = e_lo + sizeof(Bare);
+            auto sub_ov = [&](uintptr_t lo, uintptr_t hi) noexcept -> bool {
+                return (lo < hi) &&
+                       addr_spans_overlap(reinterpret_cast<const void*>(lo),
+                                          static_cast<size_t>(hi - lo),
+                                          q_ptr, q_len);
+            };
+            if constexpr (kIsInlineArr) {
+                const size_t act_b = (shard_bytes <= sizeof(Bare)) ? shard_bytes : sizeof(Bare);
+                if (idx == skip_self_idx) {
+                    const uintptr_t p_lo = reinterpret_cast<uintptr_t>(q_ptr);
+                    const uintptr_t act_hi = e_lo + act_b;
+                    if (p_lo >= e_lo && p_lo < act_hi && q_len <= (act_hi - p_lo)) {
+                        return false;
+                    }
+                }
+                return sub_ov(e_lo, e_lo + act_b);
+            } else if constexpr (kIsOptInlineArr) {
+                if (!elem.has_value()) {
+                    return sub_ov(e_lo, e_hi);
+                }
+                const auto& arr = *elem;
+                const uintptr_t arr_lo = reinterpret_cast<uintptr_t>(arr.data());
+                constexpr size_t arr_cap = sizeof(arr);
+                const size_t act_b = (shard_bytes <= arr_cap) ? shard_bytes : arr_cap;
+                const uintptr_t act_hi = arr_lo + act_b;
+                if (sub_ov(e_lo, arr_lo) || sub_ov(arr_lo + arr_cap, e_hi)) {
+                    return true;
+                }
+                if (idx == skip_self_idx) {
+                    const uintptr_t p_lo = reinterpret_cast<uintptr_t>(q_ptr);
+                    if (p_lo >= arr_lo && p_lo < act_hi && q_len <= (act_hi - p_lo)) {
+                        return false;
+                    }
+                }
+                return sub_ov(arr_lo, act_hi);
+            } else {
+                return sub_ov(e_lo, e_hi);
+            }
+        };
+
+        auto span_hits_protected = [&](const void* q_ptr,
+                                       size_t q_len,
+                                       size_t skip_self_idx) noexcept -> bool {
+            if (q_ptr == nullptr || q_len == 0u ||
+                !addr_spans_overlap(base, total_b, q_ptr, q_len)) {
+                return false;
+            }
+            const uintptr_t q_lo = reinterpret_cast<uintptr_t>(q_ptr);
+            if (q_lo > std::numeric_limits<uintptr_t>::max() - q_len) {
+                return true;
+            }
+            const uintptr_t q_hi = q_lo + q_len;
+            const uintptr_t inter_lo = (q_lo > base_u) ? q_lo : base_u;
+            const uintptr_t inter_hi = (q_hi < end_u) ? q_hi : end_u;
+            const size_t i_first = static_cast<size_t>((inter_lo - base_u) / sizeof(Bare));
+            const size_t i_last = static_cast<size_t>((inter_hi - 1u - base_u) / sizeof(Bare));
+            const size_t i_cap =
+                (shard_bytes > 0u || kIsOptInlineArr)
+                    ? std::min<size_t>(i_last, i_first + 2u)
+                    : i_last;
+            for (size_t k = i_first; k <= i_cap; ++k) {
+                if (elem_protected_overlaps(k, q_ptr, q_len, skip_self_idx)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (span_hits_protected(ws_ptr, ws_bytes, kNoSelfSkip) ||
+            span_hits_protected(extra0, extra0_bytes, kNoSelfSkip) ||
+            span_hits_protected(extra1, extra1_bytes, kNoSelfSkip)) {
+            return false;
+        }
+        for (size_t i = 0u; i < mut_count; ++i) {
+            if ((mut_active_mask != nullptr && mut_active_mask[i] == 0u) ||
+                mut_ptrs[i] == nullptr) {
+                continue;
+            }
+            const size_t self_skip = (is_self_mut_range && i < cnt) ? i : kNoSelfSkip;
+            if (span_hits_protected(mut_ptrs[i], shard_bytes, self_skip)) {
+                return false;
+            }
+        }
+        return true;
+    } else {
         size_t sorted_m = 0u;
         const bool use_sorted =
             (mut_count > 16u && span_scratch != nullptr && span_scratch_cap >= mut_count);
@@ -803,7 +900,6 @@ inline bool validate_range_descriptors(R&& rng,
             }
             return true;
         };
-        constexpr size_t kNoSelfSkip = std::numeric_limits<size_t>::max();
         size_t elem_idx = 0u;
         for (auto&& elem : rng) {
             const size_t cur_idx = elem_idx++;
@@ -814,16 +910,18 @@ inline bool validate_range_descriptors(R&& rng,
                 return false;
             }
             const size_t self_skip =
-                ((kIsInlineArr || kIsOptInlineArr) && is_self_mut_range && cur_idx < mut_count)
+                (allow_inline_shard_slice && (kIsInlineArr || kIsOptInlineArr) &&
+                 is_self_mut_range && cur_idx < mut_count)
                     ? cur_idx
                     : kNoSelfSkip;
             if constexpr (kIsInlineArr) {
-                const size_t act_b = (shard_bytes <= eb) ? shard_bytes : eb;
+                const size_t act_b =
+                    (allow_inline_shard_slice && shard_bytes <= eb) ? shard_bytes : eb;
                 if (!check_active_span(e_lo, e_lo + act_b, self_skip)) {
                     return false;
                 }
             } else if constexpr (kIsOptInlineArr) {
-                if (elem.has_value()) {
+                if (allow_inline_shard_slice && elem.has_value()) {
                     const auto& arr = *elem;
                     const uintptr_t arr_lo = reinterpret_cast<uintptr_t>(arr.data());
                     constexpr size_t arr_cap = sizeof(arr);
@@ -856,38 +954,22 @@ inline Result verify_wide_bool_impl(const CheetahPlan* plan,
                                     WideOutT& out_valid,
                                     void* workspace,
                                     size_t workspace_bytes) noexcept {
-    if (!plan) {
+    if (plan == nullptr) {
         return CHEETAH_INVALID_ARGUMENT;
     }
-    auto* ov_bytes = reinterpret_cast<uint8_t*>(std::addressof(out_valid));
-    const uintptr_t ov_u = reinterpret_cast<uintptr_t>(ov_bytes);
-    if (ov_u > std::numeric_limits<uintptr_t>::max() - sizeof(WideOutT)) {
+    const auto ov_bytes =
+        std::as_writable_bytes(std::span<WideOutT, 1u>(std::addressof(out_valid), 1u));
+    const uintptr_t ov_lo = reinterpret_cast<uintptr_t>(ov_bytes.data());
+    if (ov_lo == 0u || ov_lo > std::numeric_limits<uintptr_t>::max() - sizeof(WideOutT)) {
         return CHEETAH_INVALID_ARGUMENT;
     }
-    // Probe every byte of out_valid with a deliberately misaligned dummy workspace pointer so
-    // cheetah_plan_verify checks size, support, pointer arrays, shard buffers, and full internal
-    // CheetahPlan/codec/cache state against [ov_bytes, ov_bytes + sizeof(WideOutT)) and halts
-    // cleanly at CHEETAH_BAD_ALIGNMENT before writing to out_valid or touching caller workspace.
-    alignas(64) uint8_t probe_buf[65]{};
-    void* const probe_ws = static_cast<void*>(probe_buf + 1u);
-    for (size_t b = 0u; b < sizeof(WideOutT); ++b) {
-        const Result prc = cheetah_plan_verify(
-            plan, shard_bytes, original_data, recovery_data, ov_bytes + b, probe_ws, 0u);
-        if (prc != CHEETAH_BAD_ALIGNMENT) {
-            return prc;
-        }
-    }
-    if (addr_spans_overlap(ov_bytes, sizeof(WideOutT), workspace, workspace_bytes)) {
-        if (workspace == nullptr) {
-            return CHEETAH_INVALID_ARGUMENT;
-        }
-        if ((reinterpret_cast<uintptr_t>(workspace) & size_t{63u}) != 0u) {
-            return CHEETAH_BAD_ALIGNMENT;
-        }
-        if (reinterpret_cast<uintptr_t>(workspace) >
-            std::numeric_limits<uintptr_t>::max() - workspace_bytes) {
-            return CHEETAH_INVALID_ARGUMENT;
-        }
+    const size_t k = cheetah_plan_original_count(plan);
+    const size_t r = cheetah_plan_recovery_count(plan);
+    if (validate_shard_bytes(shard_bytes, cheetah_plan_granularity(plan)) ==
+            CHEETAH_SUCCESS &&
+        (k == 0u || original_data != nullptr) &&
+        (r == 0u || recovery_data != nullptr) &&
+        (workspace_bytes == 0u || workspace != nullptr)) {
         size_t req_ws = 0u;
         const Result sws = cheetah_plan_scratch_bytes(
             plan, shard_bytes, CHEETAH_OP_VERIFY, 0u, &req_ws);
@@ -897,7 +979,17 @@ inline Result verify_wide_bool_impl(const CheetahPlan* plan,
         if (workspace_bytes < req_ws) {
             return CHEETAH_WORKSPACE_TOO_SMALL;
         }
-        return CHEETAH_INVALID_ARGUMENT;
+        for (size_t b = 0u; b < ov_bytes.size(); ++b) {
+            uint8_t* const byte_probe =
+                reinterpret_cast<uint8_t*>(std::addressof(ov_bytes[b]));
+            const uint8_t saved = *byte_probe;
+            const Result brc = cheetah_plan_verify(
+                plan, shard_bytes, original_data, recovery_data, byte_probe, workspace, workspace_bytes);
+            *byte_probe = saved;
+            if (brc != CHEETAH_SUCCESS) {
+                return brc;
+            }
+        }
     }
     uint8_t v = 0u;
     const Result rc = cheetah_plan_verify(
@@ -1382,7 +1474,8 @@ public:
                 erased, scratch.data(), scratch.size(),
                 scratch.stage_mut_.data(), w_lim, shard_bytes,
                 scratch.stage_erased_.data(), nullptr, 0u, nullptr, 0u,
-                scratch.stage_spans_.data(), scratch.stage_spans_.capacity(), false)) {
+                scratch.stage_spans_.data(), scratch.stage_spans_.capacity(),
+                /*is_self_mut_range=*/false, /*allow_inline_shard_slice=*/false)) {
             return CHEETAH_INVALID_ARGUMENT;
         }
         return cheetah_plan_recover(plan_.get(), shard_bytes,
