@@ -865,7 +865,7 @@ theorem binary_subspace_group_loss_rank_reduction :
 points $x_d$ (with $R_{\mathrm{wt}}(i) \ne 0$) by $(R_{\mathrm{wt}}(i) Q'(b_i))^{-1} b_i^j$ converts Cauchy
 syndromes into exact power-sum moments $M_j$ ($j < m$), and for injective $x$ convolving with $A(X) = \prod_{d \in
 I_{\mathrm{er}}}(X - x_d)$ annihilates $I_{\mathrm{er}}$ across $t + |I_{\mathrm{er}}| < m$; and (2) for $u \le h$
-injective active roots $\xi$ with column-spanning amplitudes $c$, no degree-$L < u$ candidate solves all $t + L <
+injective active roots $\xi$ and amplitudes $c$ where each active root has a nonzero amplitude in at least one column, no degree-$L < u$ candidate solves all $t + L <
 2h$ stacked Hankel equations and $\prod_s (X - \xi_s)$ is the unique monic degree-$u$ solution. -/
 theorem narrow_prefix_annihilated_moments_and_hankel {F : Type*} [Field F] [CharP F 2] :
     (∀ {m K : ℕ} (b : Fin m → F) (x : Fin K → F)

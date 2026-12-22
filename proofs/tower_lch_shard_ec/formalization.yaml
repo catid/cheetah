@@ -23,7 +23,7 @@ project:
     check-overlap dimension ceilings, and binary additive-subspace group-loss
     rank reduction via (I + tau_g)^2 = 0; narrow-prefix annihilated power-sum
     moments and multi-column stacked Vandermonde-Hankel uniqueness, multi-lane
-    zero-silent-miscorrection with adversarial fallback convergence and
+    zero-silent-miscorrection with adversarial conditional fallback progress and
     verified-prefix retention, scaled-Cauchy single-error Moebius ratio
     inversion, zero-point-unified shifted Forney key equations, high-rate
     zero-tail degree equivalence, 1-multiply Frobenius Newton-reciprocal
@@ -65,7 +65,7 @@ sources:
       ceilings and binary additive-subspace group-loss rank reduction via
       (I + tau_g)^2 = 0, narrow-prefix annihilated moments and stacked
       multi-column Hankel uniqueness, multi-lane zero-silent-miscorrection with
-      adversarial fallback convergence and monotonic prefix retention,
+      adversarial conditional fallback progress and monotonic prefix retention,
       scaled-Cauchy Moebius inversion, zero-inclusive shifted Forney key
       equations, high-rate zero-tail degree equivalence, F_{32}/F_{16}
       subfield-GCD root isolation, and symbolic GF(256) non-vacuity witnesses.
@@ -221,7 +221,7 @@ status:
     ceilings; binary additive-subspace group-loss rank reduction via
     (I + tau_g)^2 = 0; narrow-prefix annihilated power-sum moments and
     multi-column stacked Vandermonde-Hankel uniqueness; multi-lane adversarial
-    fallback convergence and monotonic verified-prefix retention; and
+    conditional fallback progress and monotonic verified-prefix retention; and
     1-multiply Frobenius Newton-reciprocal doubling, F_{32}/F_{16} subfield-GCD
     root isolation, and basis-escape binary trace splitting. Hardware SIMD
     instruction-count models, recursive product-tree operation counts, and
@@ -305,7 +305,7 @@ review:
     and zero-virtual-padding recovery, Pascal 0x11D <-> 0x11B conjugation and
     7-point Toom-2.5, transposed Cauchy U^T and coupled group-loss rank
     reduction (previously noted as unformalized in Ch. 5b), narrow-prefix
-    stacked Hankel, multi-lane fallback convergence with monotonic prefix
+    stacked Hankel, multi-lane conditional fallback progress with monotonic prefix
     retention, and Frobenius Newton / subfield-GCD / basis-escape trace root
     splitting. Solution modules verified end-to-end with zero warnings (lake build Solution TowerLchShardEc --wfail; Challenge.lean carries only the 35 intentional sorry stubs)
     and three-kernel replay (Lean default kernel, nanoda, and con-ron).
@@ -478,7 +478,7 @@ alignment:
       module: "Challenge"
       status: "proved"
       note: "In characteristic 2, proves Cauchy-to-Vandermonde prefix moment extraction, known-data-erasure convolution annihilation, and degree-minimality (L < u inconsistency) plus monic locator uniqueness (L = u) of the stacked multi-column Hankel system."
-    - source: "Part VI (Theorem 6.1(2) in Ch. 7 §6.1): Multi-Lane Adversarial Fallback Convergence and Monotonic Verified-Prefix Retention"
+    - source: "Part VI (Theorem 6.1(2) in Ch. 7 §6.1): Multi-Lane Adversarial Conditional Fallback Progress and Monotonic Verified-Prefix Retention"
       lean: "TowerLchShardEc.multiLane_adversarial_fallback_step_and_prefix_retention"
       module: "Challenge"
       status: "proved"
