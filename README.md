@@ -1,4 +1,4 @@
-# <img src="docs/logo.svg" alt="Cheetah logo" width="64" height="64" align="absmiddle">&nbsp; Cheetah — Reed–Solomon Error Correction
+# <img src="docs/logo.svg" alt="Cheetah logo" width="64" height="64" align="absmiddle">&nbsp; Cheetah — Fast Reed–Solomon Error Correction
 
 Traditional `GF(256)` Reed–Solomon libraries cap stripes at `255` shards, slow down quadratically (`O(K·R)`) as block counts grow, force `64`-byte padding onto odd packet payloads, and rely on external checksums to catch silent bit-rot.
 
