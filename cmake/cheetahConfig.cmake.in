@@ -1,7 +1,9 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
-find_dependency(Threads)
+if(NOT @CHEETAH_ARCH_WASM32@)
+    find_dependency(Threads)
+endif()
 
 if(NOT TARGET cheetah::cheetah)
     include("${CMAKE_CURRENT_LIST_DIR}/cheetahTargets.cmake")

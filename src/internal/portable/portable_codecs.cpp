@@ -114,6 +114,7 @@ inline uint32_t isa_tier_from_portable_table(const PortableKernelTable* kt) noex
     if (std::strcmp(kt->isa_name, "SVE2") == 0) return static_cast<uint32_t>(CHEETAH_ISA_SVE2);
     if (std::strcmp(kt->isa_name, "NEON_SHA3") == 0) return static_cast<uint32_t>(CHEETAH_ISA_NEON_SHA3);
     if (std::strcmp(kt->isa_name, "NEON") == 0) return static_cast<uint32_t>(CHEETAH_ISA_NEON);
+    if (std::strcmp(kt->isa_name, "WASM_SIMD128") == 0) return static_cast<uint32_t>(CHEETAH_ISA_WASM_SIMD128);
     return static_cast<uint32_t>(CHEETAH_ISA_SCALAR);
 }
 
@@ -7320,6 +7321,10 @@ const PortableKernelTable* get_portable_kernels_for_isa(CheetahCpuIsa isa) noexc
         case CHEETAH_ISA_SVE2:
             return cheetah_internal::arm64_has_sve2() ? &get_portable_kernels_sve2() : nullptr;
 # endif
+#endif
+#if defined(__wasm__) && (defined(CHEETAH_HAS_WASM_SIMD128) || defined(__wasm_simd128__))
+        case CHEETAH_ISA_WASM_SIMD128:
+            return &get_portable_kernels_wasm_simd128();
 #endif
         default:
             return nullptr;

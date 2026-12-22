@@ -69,6 +69,10 @@ const ShardECKernelTable& get_shard_ec_kernels(uint32_t isa_tier) noexcept {
                        : get_shard_ec_kernels_neon_armv80();
 # endif
 #endif
+#if defined(__wasm__) && (defined(CHEETAH_HAS_WASM_SIMD128) || defined(__wasm_simd128__))
+        case CHEETAH_ISA_WASM_SIMD128:
+            return get_shard_ec_kernels_wasm_simd128();
+#endif
         case CHEETAH_ISA_SCALAR:
         default:
             return get_shard_ec_kernels_scalar();
@@ -16954,7 +16958,8 @@ struct UpdateParityTinyMeta {
     constexpr uint8_t sym_bytes_val() const noexcept { return static_cast<uint8_t>(bits >> 3u); }
     constexpr uint16_t pkt_val() const noexcept { return (bits == 32u) ? uint16_t{128u} : uint16_t{64u}; }
 };
-static_assert(sizeof(UpdateParityTinyMeta) == 32u + sizeof(void*) + sizeof(size_t));
+static_assert(sizeof(UpdateParityTinyMeta) == 32u + sizeof(void*) + sizeof(size_t),
+              "UpdateParityTinyMeta must stay 48 B (64-bit) / 40 B (32-bit)");
 
 static inline uint32_t upd_mini_inv_at(const UpdateParityTinyMeta& meta, uint32_t idx) noexcept {
     if (meta.bits == 8u) {
@@ -17259,12 +17264,13 @@ struct UpdPreflightSlot {
     uint32_t shard_index;
     uint32_t pad0;
 };
-static_assert(sizeof(UpdPreflightSlot) == 16u + 3u * sizeof(void*) + sizeof(size_t));
+static_assert(sizeof(UpdPreflightSlot) == 16u + 3u * sizeof(void*) + sizeof(size_t),
+              "UpdPreflightSlot must stay 48 B (64-bit) / 32 B (32-bit)");
 
 union UpdSlot56 {
     UpdPreflightSlot pre;
     UpdateParityTinyMeta meta;
-    UpdSlot56() noexcept : pre{} {}
+    UpdSlot56() noexcept : meta{} {}
 };
 static_assert(sizeof(UpdSlot56) == sizeof(UpdateParityTinyMeta));
 
@@ -17844,6 +17850,7 @@ CHEETAH_NOINLINE void pu_gf8_mac_rmw_4out(uint32_t isa_tier,
                                           bool row0_is_ones,
                                           size_t len) noexcept {
     if (num_dst == 0u || num_src == 0u || len == 0u) return;
+    (void)isa_tier;
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
 # if defined(CHEETAH_HAS_AVX512_GFNI)
     if (isa_tier == 6u) {
@@ -17898,6 +17905,12 @@ CHEETAH_NOINLINE void pu_gf8_mac_rmw_4out(uint32_t isa_tier,
 # endif
     if (isa_tier == 5u || isa_tier == 8u || isa_tier == 9u) {
         portable::gf8_mac_rmw_4out_neon_armv80(
+            dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
+        return;
+    }
+#elif defined(__wasm__) && (defined(CHEETAH_HAS_WASM_SIMD128) || defined(__wasm_simd128__))
+    if (isa_tier == 10u) {
+        portable::gf8_mac_rmw_4out_wasm_simd128(
             dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
         return;
     }

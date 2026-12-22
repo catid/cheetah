@@ -435,6 +435,10 @@ const ShardECKernelTable& get_shard_ec_kernels_sve2() noexcept;
 # endif
 #endif
 
+#if defined(__wasm__) && (defined(CHEETAH_HAS_WASM_SIMD128) || defined(__wasm_simd128__))
+const ShardECKernelTable& get_shard_ec_kernels_wasm_simd128() noexcept;
+#endif
+
 // Runtime ISA dispatch by numeric CheetahCpuIsa value:
 //   1 = CHEETAH_ISA_SCALAR, 2 = CHEETAH_ISA_SSSE3, 3 = CHEETAH_ISA_AVX2,
 //   4 = CHEETAH_ISA_AVX2_GFNI, 5 = CHEETAH_ISA_NEON, 6 = CHEETAH_ISA_AVX512_GFNI,

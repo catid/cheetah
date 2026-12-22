@@ -383,7 +383,7 @@ inline CheetahResult validate_options(const CheetahOptions* opts, CheetahOptions
         return CHEETAH_INVALID_ARGUMENT;
     }
     if (raw_isa < static_cast<IsaInt>(CHEETAH_ISA_AUTO) ||
-        raw_isa > static_cast<IsaInt>(CHEETAH_ISA_SVE2)) {
+        raw_isa > static_cast<IsaInt>(CHEETAH_ISA_WASM_SIMD128)) {
         return CHEETAH_INVALID_ARGUMENT;
     }
     if (raw_nt < static_cast<NtInt>(CHEETAH_NT_AUTO) ||

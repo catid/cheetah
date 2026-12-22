@@ -53,6 +53,9 @@ inline uint32_t sec_isa_tier_from_r2b32_name(const char* name) noexcept {
     if (std::strcmp(name, "AVX2_GFNI") == 0) return 4u;
     if (std::strcmp(name, "AVX2") == 0) return 3u;
     if (std::strcmp(name, "SSSE3") == 0) return 2u;
+#if defined(CHEETAH_HAS_WASM_SIMD128)
+    if (std::strcmp(name, "WASM_SIMD128") == 0) return 10u;
+#endif
     if (std::strcmp(name, "SVE2") == 0) return 9u;
     if (std::strcmp(name, "NEON_SHA3") == 0) return 8u;
     if (std::strcmp(name, "NEON") == 0) return 5u;
@@ -111,8 +114,12 @@ inline uint64_t parse_cache_size_bytes_r2b32(const char* s) noexcept {
 #endif
 
 inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
-    constexpr uint64_t kMinL3 = uint64_t{256u} * 1024u;
     constexpr uint64_t kDefL3 = uint64_t{32u} * 1024u * 1024u;
+#if defined(__wasm__)
+    // Avoid sysfs, fork tracking and libc++ atomic wait on the serial target.
+    return OnlineHwInfoR2b32{1u, kDefL3};
+#else
+    constexpr uint64_t kMinL3 = uint64_t{256u} * 1024u;
     // States: 0 = uninitialized, (pid << 2) | 1 = probing in pid, 2 = published.
     // Constant-initialized .bss storage: ZERO .init_array, fork-recoverable if a sibling
     // thread was probing across fork(), coherent publication, single sysfs walk under contention.
@@ -320,6 +327,7 @@ inline OnlineHwInfoR2b32 cached_online_hw_info_r2b32() noexcept {
     s_state.store(0ull, std::memory_order_release);
     s_state.notify_all();
     return out;
+#endif
 }
 
 inline uint32_t next_pow2_u32(uint32_t v) noexcept {

@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <thread>
+#if !defined(__wasm__)
+# include <thread>
+#endif
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -16,7 +18,7 @@
 #if defined(__linux__)
 # include <pthread.h>
 # include <sched.h>
-#elif !defined(_WIN32)
+#elif !defined(_WIN32) && !defined(__wasm__)
 # include <pthread.h>
 #endif
 
@@ -47,6 +49,8 @@ inline void cpu_relax() noexcept {
     __asm__ __volatile__("yield" ::: "memory");
 #elif defined(_M_ARM64)
     __yield();
+#elif defined(__wasm__)
+    ((void)0);
 #else
     std::this_thread::yield();
 #endif
@@ -761,7 +765,7 @@ private:
         uint32_t tid = 0u;
         bool pin_caller = false;
         bool started = false;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__wasm__)
         uintptr_t handle = 0u;
 #else
         pthread_t handle{};

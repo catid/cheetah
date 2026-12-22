@@ -1,0 +1,487 @@
+// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+// BSD-3-Clause License — see License.md.
+//
+// Freestanding zero-import, zero-copy ESM wrapper for Cheetah-RS WebAssembly (SIMD128 & Scalar).
+// Supports all 4 MDS Reed-Solomon engines (DIRECT, GF256_LCH, PHILCH16, PHILCH32), O(R*S)
+// incremental parity updates, and Shard-EC silent bit-rot error location & correction.
+
+export const CHEETAH_RESULT = Object.freeze({
+  SUCCESS: 0,
+  NEED_MORE_DATA: -1,
+  INVALID_ARGUMENT: -2,
+  INVALID_COUNTS: -3,
+  INVALID_SIZE: -4,
+  BAD_ALIGNMENT: -5,
+  WORKSPACE_TOO_SMALL: -6,
+  UNSUPPORTED: -7,
+  PLATFORM_UNSUPPORTED: -8,
+  OUT_OF_MEMORY: -9,
+  INTERNAL_ERROR: -10,
+  UNCORRECTABLE: -11,
+});
+
+export const CHEETAH_ENGINE = Object.freeze({
+  AUTO: 0,
+  DIRECT: 1,
+  GF256_LCH: 2,
+  PHILCH16: 3,
+  PHILCH32: 4,
+});
+
+export const CHEETAH_ISA = Object.freeze({
+  AUTO: 0,
+  SCALAR: 1,
+  SSSE3: 2,
+  AVX2: 3,
+  AVX2_GFNI: 4,
+  NEON: 5,
+  AVX512_GFNI: 6,
+  AVX512: 7,
+  NEON_SHA3: 8,
+  SVE2: 9,
+  WASM_SIMD128: 10,
+});
+
+export const CHEETAH_NT = Object.freeze({
+  AUTO: 0,
+  OFF: 1,
+  ALWAYS: 2,
+});
+
+export const CHEETAH_OP = Object.freeze({
+  ENCODE: 1 << 0,
+  RECOVER: 1 << 1,
+  VERIFY: 1 << 2,
+  LOCATE: 1 << 3,
+  CORRECT: 1 << 4,
+  UPDATE: 1 << 5,
+  ALL: 0x3f,
+});
+
+export const CHEETAH_RECOVER_FLAGS = Object.freeze({
+  DATA_ONLY: 0,
+  ALL: 1,
+  PREVALIDATED: 1 << 7,
+});
+
+export const CHEETAH_CORRECT_FLAGS = Object.freeze({
+  DATA_ONLY: 0,
+  ALL: 1,
+  COLLABORATIVE_IRS: 4,
+  PREVALIDATED: 1 << 7,
+});
+
+export const CHEETAH_ALIGNMENT = 64;
+
+const TEXT_DEC = new TextDecoder("utf-8");
+
+function readCString(u8, ptr) {
+  if (!ptr) return "";
+  let end = ptr;
+  while (u8[end] !== 0) end++;
+  return TEXT_DEC.decode(u8.subarray(ptr, end));
+}
+
+export class CheetahWasmModule {
+  constructor(instance, module) {
+    this.instance = instance;
+    this.module = module;
+    this.exports = instance.exports;
+    if (typeof this.exports._initialize === "function") {
+      this.exports._initialize();
+    }
+    this._buf = null;
+    this._u8 = null;
+    this._dv = null;
+    this._refreshViews();
+  }
+
+  _refreshViews() {
+    const buf = this.exports.memory.buffer;
+    if (buf !== this._buf) {
+      this._buf = buf;
+      this._u8 = new Uint8Array(buf);
+      this._dv = new DataView(buf);
+    }
+  }
+
+  get memoryBuffer() {
+    this._refreshViews();
+    return this._buf;
+  }
+
+  get heapU8() {
+    this._refreshViews();
+    return this._u8;
+  }
+
+  get dataView() {
+    this._refreshViews();
+    return this._dv;
+  }
+
+  view(ptr, len) {
+    this._refreshViews();
+    return this._u8.subarray(ptr, ptr + len);
+  }
+
+  allocAligned(bytes) {
+    if (bytes === 0) return 0;
+    const ptr = this.exports.cheetah_alloc_aligned(bytes >>> 0) >>> 0;
+    if (ptr === 0) {
+      throw new Error(`cheetah_alloc_aligned(${bytes}) failed`);
+    }
+    return ptr;
+  }
+
+  freeAligned(ptr) {
+    if (ptr) {
+      this.exports.cheetah_free_aligned(ptr >>> 0);
+    }
+  }
+
+  detectedIsa() {
+    return this.exports.cheetah_detected_isa() >>> 0;
+  }
+
+  resultString(rc) {
+    return readCString(this.heapU8, this.exports.cheetah_result_string(rc | 0) >>> 0);
+  }
+
+  engineName(engine) {
+    return readCString(this.heapU8, this.exports.cheetah_engine_name(engine >>> 0) >>> 0);
+  }
+
+  isaName(isa) {
+    return readCString(this.heapU8, this.exports.cheetah_isa_name(isa >>> 0) >>> 0);
+  }
+
+  createStripe(originalCount, recoveryCount, shardBytes, options = {}) {
+    return new CheetahStripeSession(this, originalCount, recoveryCount, shardBytes, options);
+  }
+}
+
+export async function loadCheetahWasm(source) {
+  let bytes;
+  if (source instanceof Uint8Array || source instanceof ArrayBuffer) {
+    bytes = source;
+  } else if (typeof Response !== "undefined" && source instanceof Response) {
+    bytes = await source.arrayBuffer();
+  } else if (typeof source === "string" || source instanceof URL) {
+    if (typeof process !== "undefined" && process.versions?.node) {
+      const { readFile } = await import("node:fs/promises");
+      bytes = await readFile(source);
+    } else {
+      const resp = await fetch(source);
+      if (!resp.ok) throw new Error(`Failed to fetch ${source}: ${resp.status}`);
+      bytes = await resp.arrayBuffer();
+    }
+  } else {
+    throw new TypeError("loadCheetahWasm expected path, URL, Response, ArrayBuffer, or Uint8Array");
+  }
+  const mod = await WebAssembly.compile(bytes);
+  const inst = await WebAssembly.instantiate(mod, {});
+  return new CheetahWasmModule(inst, mod);
+}
+
+/**
+ * Reusable zero-copy, zero-hot-allocation stripe session holding a CheetahPlan,
+ * 64-byte-aligned workspace, and N = K + R 64-byte-aligned shard buffers in WASM memory.
+ */
+export class CheetahStripeSession {
+  constructor(wasm, K, R, shardBytes, options = {}) {
+    this.wasm = wasm;
+    this.K = K >>> 0;
+    this.R = R >>> 0;
+    this.N = (this.K + this.R) >>> 0;
+    this.shardBytes = shardBytes >>> 0;
+    this.shardPitch = Math.max(64, (this.shardBytes + 63) & ~63);
+    this.maxUpdates = Math.min(this.K, Math.max(1, options.maxUpdates ?? Math.min(this.K, 16)));
+
+    // Meta scratch block (64B aligned):
+    //   [0..28)    CheetahOptions
+    //   [32..36)   CheetahPlan* out_plan
+    //   [36..40)   size_t out_scratch
+    //   [40..44)   uint8_t out_valid + pad
+    //   [44..64)   CheetahErrorReport (20 B)
+    //   [64..64 + 4*N)     uint32_t error_indices[N]
+    //   [.. + 4*K)         const void* orig_ptrs[K]
+    //   [.. + 4*R)         void* rec_ptrs[R]
+    //   [.. + 4*N)         void* all_ptrs[N]
+    //   [.. + 12*U)        CheetahParityUpdate[maxUpdates]
+    //   [.. + N)           uint8_t erased[N]
+    const errIdxOff = 64;
+    const origPtrsOff = errIdxOff + this.N * 4;
+    const recPtrsOff = origPtrsOff + this.K * 4;
+    const allPtrsOff = recPtrsOff + Math.max(1, this.R) * 4;
+    const updArrOff = allPtrsOff + this.N * 4;
+    const erasedOff = updArrOff + this.maxUpdates * 12;
+    const metaBytes = (erasedOff + this.N + 63) & ~63;
+
+    this._metaPtr = wasm.allocAligned(metaBytes);
+    this._planPtr = 0;
+    this._wsPtr = 0;
+    this._shardsPtr = 0;
+    this._updBufPtr = 0;
+
+    try {
+      const dv = wasm.dataView;
+      const u8 = wasm.heapU8;
+      u8.fill(0, this._metaPtr, this._metaPtr + metaBytes);
+
+      dv.setUint32(this._metaPtr + 0, options.engine ?? CHEETAH_ENGINE.AUTO, true);
+      dv.setUint32(this._metaPtr + 4, options.cpuIsa ?? CHEETAH_ISA.AUTO, true);
+      dv.setUint32(this._metaPtr + 8, 1, true); // 1T WASM
+      dv.setUint32(this._metaPtr + 12, 0, true);
+      dv.setUint32(this._metaPtr + 16, options.ntPolicy ?? CHEETAH_NT.AUTO, true);
+      dv.setUint32(this._metaPtr + 20, this.shardBytes, true);
+      dv.setUint32(this._metaPtr + 24, 0, true);
+
+      const rc =
+        wasm.exports.cheetah_plan_create(this.K, this.R, this._metaPtr, this._metaPtr + 32) | 0;
+      if (rc !== CHEETAH_RESULT.SUCCESS) {
+        throw new Error(`cheetah_plan_create failed: ${wasm.resultString(rc)} (${rc})`);
+      }
+      this._planPtr = wasm.dataView.getUint32(this._metaPtr + 32, true);
+
+      const opMask =
+        this.R > 0
+          ? CHEETAH_OP.ALL
+          : CHEETAH_OP.ENCODE | CHEETAH_OP.RECOVER;
+      const scRc =
+        wasm.exports.cheetah_plan_scratch_bytes(
+          this._planPtr,
+          this.shardBytes,
+          opMask,
+          this.maxUpdates,
+          this._metaPtr + 36
+        ) | 0;
+      if (scRc !== CHEETAH_RESULT.SUCCESS) {
+        throw new Error(`cheetah_plan_scratch_bytes failed: ${wasm.resultString(scRc)} (${scRc})`);
+      }
+      this.workspaceBytes = wasm.dataView.getUint32(this._metaPtr + 36, true);
+      if (this.workspaceBytes > 0) {
+        this._wsPtr = wasm.allocAligned(this.workspaceBytes);
+      }
+
+      this._shardsPtr = wasm.allocAligned(this.N * this.shardPitch);
+      this._updBufPtr = wasm.allocAligned(this.maxUpdates * 2 * this.shardPitch);
+
+      this._validPtr = this._metaPtr + 40;
+      this._reportPtr = this._metaPtr + 44;
+      this._errIdxPtr = this._metaPtr + errIdxOff;
+      this._origPtrsPtr = this._metaPtr + origPtrsOff;
+      this._recPtrsPtr = this._metaPtr + recPtrsOff;
+      this._allPtrsPtr = this._metaPtr + allPtrsOff;
+      this._updArrPtr = this._metaPtr + updArrOff;
+      this._erasedPtr = this._metaPtr + erasedOff;
+
+      // Populate stationary pointer arrays once (zero hot-path pointer marshaling!)
+      const dv2 = wasm.dataView;
+      for (let i = 0; i < this.K; i++) {
+        const p = this._shardsPtr + i * this.shardPitch;
+        dv2.setUint32(this._origPtrsPtr + i * 4, p, true);
+        dv2.setUint32(this._allPtrsPtr + i * 4, p, true);
+      }
+      for (let r = 0; r < this.R; r++) {
+        const p = this._shardsPtr + (this.K + r) * this.shardPitch;
+        dv2.setUint32(this._recPtrsPtr + r * 4, p, true);
+        dv2.setUint32(this._allPtrsPtr + (this.K + r) * 4, p, true);
+      }
+    } catch (e) {
+      this.destroy();
+      throw e;
+    }
+  }
+
+  get engine() {
+    return this.wasm.exports.cheetah_plan_engine(this._planPtr) >>> 0;
+  }
+
+  get isa() {
+    return this.wasm.exports.cheetah_plan_isa(this._planPtr) >>> 0;
+  }
+
+  get engineDetail() {
+    return readCString(
+      this.wasm.heapU8,
+      this.wasm.exports.cheetah_plan_engine_detail(this._planPtr) >>> 0
+    );
+  }
+
+  get granularity() {
+    return this.wasm.exports.cheetah_plan_granularity(this._planPtr) >>> 0;
+  }
+
+  /** Direct zero-copy `Uint8Array` view of shard `idx` (`0..K-1` data, `K..K+R-1` parity). */
+  shardView(idx) {
+    if (idx < 0 || idx >= this.N) throw new RangeError(`shard index ${idx} out of [0, ${this.N})`);
+    return this.wasm.view(this._shardsPtr + idx * this.shardPitch, this.shardBytes);
+  }
+
+  /** Direct zero-copy `Uint8Array` view of the N-byte erasure mask (`0` = present, `1` = erased). */
+  erasedMaskView() {
+    return this.wasm.view(this._erasedPtr, this.N);
+  }
+
+  encode() {
+    const rc =
+      this.wasm.exports.cheetah_plan_encode(
+        this._planPtr,
+        this.shardBytes,
+        this._origPtrsPtr,
+        this.R > 0 ? this._recPtrsPtr : 0,
+        this._wsPtr,
+        this.workspaceBytes
+      ) | 0;
+    if (rc !== CHEETAH_RESULT.SUCCESS) {
+      throw new Error(`cheetah_plan_encode failed: ${this.wasm.resultString(rc)} (${rc})`);
+    }
+  }
+
+  recover(flags = CHEETAH_RECOVER_FLAGS.ALL) {
+    const rc =
+      this.wasm.exports.cheetah_plan_recover(
+        this._planPtr,
+        this.shardBytes,
+        this._allPtrsPtr,
+        this._erasedPtr,
+        flags >>> 0,
+        this._wsPtr,
+        this.workspaceBytes
+      ) | 0;
+    if (rc !== CHEETAH_RESULT.SUCCESS) {
+      throw new Error(`cheetah_plan_recover failed: ${this.wasm.resultString(rc)} (${rc})`);
+    }
+  }
+
+  verify() {
+    const rc =
+      this.wasm.exports.cheetah_plan_verify(
+        this._planPtr,
+        this.shardBytes,
+        this._origPtrsPtr,
+        this._recPtrsPtr,
+        this._validPtr,
+        this._wsPtr,
+        this.workspaceBytes
+      ) | 0;
+    if (rc !== CHEETAH_RESULT.SUCCESS) {
+      throw new Error(`cheetah_plan_verify failed: ${this.wasm.resultString(rc)} (${rc})`);
+    }
+    return this.wasm.heapU8[this._validPtr] === 1;
+  }
+
+  locate(hasErasures = true) {
+    const dv = this.wasm.dataView;
+    dv.setUint32(this._reportPtr + 0, this._errIdxPtr, true);
+    dv.setUint32(this._reportPtr + 4, this.N, true);
+    dv.setUint32(this._reportPtr + 8, 0, true);
+    dv.setUint32(this._reportPtr + 12, 0, true);
+    dv.setUint32(this._reportPtr + 16, 0, true);
+    const rc =
+      this.wasm.exports.cheetah_plan_locate(
+        this._planPtr,
+        this.shardBytes,
+        this._allPtrsPtr,
+        hasErasures ? this._erasedPtr : 0,
+        this._reportPtr,
+        this._wsPtr,
+        this.workspaceBytes
+      ) | 0;
+    if (rc !== CHEETAH_RESULT.SUCCESS) {
+      return { ok: false, status: rc, numErrors: 0, numErasures: 0, errorIndices: [] };
+    }
+    const dv2 = this.wasm.dataView;
+    const numErrors = dv2.getUint32(this._reportPtr + 8, true);
+    const numErasures = dv2.getUint32(this._reportPtr + 12, true);
+    const count = Math.min(numErrors, this.N);
+    const errorIndices = [];
+    for (let i = 0; i < count; i++) {
+      errorIndices.push(dv2.getUint32(this._errIdxPtr + i * 4, true));
+    }
+    return { ok: true, status: rc, numErrors, numErasures, errorIndices };
+  }
+
+  correct(flags = CHEETAH_CORRECT_FLAGS.ALL, hasErasures = true) {
+    const dv = this.wasm.dataView;
+    dv.setUint32(this._reportPtr + 0, this._errIdxPtr, true);
+    dv.setUint32(this._reportPtr + 4, this.N, true);
+    dv.setUint32(this._reportPtr + 8, 0, true);
+    dv.setUint32(this._reportPtr + 12, 0, true);
+    dv.setUint32(this._reportPtr + 16, 0, true);
+    const rc =
+      this.wasm.exports.cheetah_plan_correct(
+        this._planPtr,
+        this.shardBytes,
+        this._allPtrsPtr,
+        hasErasures ? this._erasedPtr : 0,
+        flags >>> 0,
+        this._reportPtr,
+        this._wsPtr,
+        this.workspaceBytes
+      ) | 0;
+    if (rc !== CHEETAH_RESULT.SUCCESS) {
+      return { ok: false, status: rc, numErrors: 0, numErasures: 0, errorIndices: [] };
+    }
+    const dv2 = this.wasm.dataView;
+    const numErrors = dv2.getUint32(this._reportPtr + 8, true);
+    const numErasures = dv2.getUint32(this._reportPtr + 12, true);
+    const count = Math.min(numErrors, this.N);
+    const errorIndices = [];
+    for (let i = 0; i < count; i++) {
+      errorIndices.push(dv2.getUint32(this._errIdxPtr + i * 4, true));
+    }
+    return { ok: true, status: rc, numErrors, numErasures, errorIndices };
+  }
+
+  updateParity(updates) {
+    if (updates.length > this.maxUpdates) {
+      throw new RangeError(`updates.length (${updates.length}) > maxUpdates (${this.maxUpdates})`);
+    }
+    const u8 = this.wasm.heapU8;
+    const dv = this.wasm.dataView;
+    for (let i = 0; i < updates.length; i++) {
+      const u = updates[i];
+      const oldSlot = this._updBufPtr + (2 * i + 0) * this.shardPitch;
+      const newSlot = this._updBufPtr + (2 * i + 1) * this.shardPitch;
+      let oldPtr = 0;
+      if (u.oldData) {
+        u8.set(u.oldData, oldSlot);
+        oldPtr = oldSlot;
+      }
+      u8.set(u.newData, newSlot);
+      dv.setUint32(this._updArrPtr + i * 12 + 0, oldPtr, true);
+      dv.setUint32(this._updArrPtr + i * 12 + 4, newSlot, true);
+      dv.setUint32(this._updArrPtr + i * 12 + 8, u.originalIndex >>> 0, true);
+    }
+    const rc =
+      this.wasm.exports.cheetah_plan_update_parity(
+        this._planPtr,
+        this.shardBytes,
+        this._updArrPtr,
+        updates.length >>> 0,
+        this._recPtrsPtr,
+        this._wsPtr,
+        this.workspaceBytes
+      ) | 0;
+    if (rc !== CHEETAH_RESULT.SUCCESS) {
+      throw new Error(`cheetah_plan_update_parity failed: ${this.wasm.resultString(rc)} (${rc})`);
+    }
+  }
+
+  destroy() {
+    if (this._planPtr) {
+      this.wasm.exports.cheetah_plan_destroy(this._planPtr);
+      this._planPtr = 0;
+    }
+    this.wasm.freeAligned(this._updBufPtr);
+    this._updBufPtr = 0;
+    this.wasm.freeAligned(this._shardsPtr);
+    this._shardsPtr = 0;
+    this.wasm.freeAligned(this._wsPtr);
+    this._wsPtr = 0;
+    this.wasm.freeAligned(this._metaPtr);
+    this._metaPtr = 0;
+  }
+}

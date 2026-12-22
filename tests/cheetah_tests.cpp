@@ -329,7 +329,8 @@ void test_abi_and_diagnostics() {
     CHECK(std::strcmp(cheetah_isa_name(CHEETAH_ISA_AVX512), "AVX512") == 0);
     CHECK(std::strcmp(cheetah_isa_name(CHEETAH_ISA_NEON_SHA3), "NEON_SHA3") == 0);
     CHECK(std::strcmp(cheetah_isa_name(CHEETAH_ISA_SVE2), "SVE2") == 0);
-    CHECK(std::strcmp(cheetah_isa_name(static_cast<CheetahCpuIsa>(10)), "UNKNOWN_ISA") == 0);
+    CHECK(std::strcmp(cheetah_isa_name(CHEETAH_ISA_WASM_SIMD128), "WASM_SIMD128") == 0);
+    CHECK(std::strcmp(cheetah_isa_name(static_cast<CheetahCpuIsa>(11)), "UNKNOWN_ISA") == 0);
 
     CHECK(cheetah_alloc_aligned(0u) == nullptr);
     cheetah_free_aligned(nullptr);

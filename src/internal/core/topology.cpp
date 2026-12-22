@@ -29,7 +29,7 @@
 #  include <sys/rseq.h>
 # endif
 # include <unistd.h>
-#elif defined(__unix__) || defined(__APPLE__)
+#elif (defined(__unix__) || defined(__APPLE__)) && !defined(__wasm__)
 # include <pthread.h>
 # if defined(__APPLE__)
 #  include <pthread/qos.h>
@@ -416,7 +416,11 @@ bool read_apple_sysctl_string(const char* name, char* buf, size_t cap) noexcept 
 
 HardwareTopology make_fallback_topology() {
     HardwareTopology topo{};
+#if defined(__wasm__)
+    const unsigned hc = 1u;
+#else
     const unsigned hc = std::max(1u, std::thread::hardware_concurrency());
+#endif
     topo.num_logical_cpus = static_cast<int>(hc);
     topo.num_physical_cores = static_cast<int>(hc);
     topo.num_ccds = 1;
@@ -794,6 +798,8 @@ void cheetah_atfork_child() noexcept {
 uint32_t current_process_id() noexcept {
 #if defined(_WIN32)
     return static_cast<uint32_t>(::_getpid());
+#elif defined(__wasm__)
+    return 1u;
 #else
     return static_cast<uint32_t>(::getpid());
 #endif
@@ -849,7 +855,11 @@ bool sync_fork_epoch_for_pid(std::atomic<uint64_t>& epoch_pid_state,
             ++wait_iters;
             cpu_relax();
         } else {
+            #if defined(__wasm__)
+            cpu_relax();
+#else
             std::this_thread::yield();
+#endif
         }
         cur = epoch_pid_state.load(std::memory_order_acquire);
     }
@@ -892,7 +902,11 @@ bool rearm_wipe_marker(std::atomic<uint32_t>* marker, uint64_t wait_limit_ms) no
             ++wait_iters;
             cpu_relax();
         } else {
+            #if defined(__wasm__)
+            cpu_relax();
+#else
             std::this_thread::yield();
+#endif
         }
         cur = marker->load(std::memory_order_acquire);
     }
@@ -946,7 +960,11 @@ bool ensure_fork_tracking_registered_with_state(
             ++wait_iters;
             cpu_relax();
         } else {
+            #if defined(__wasm__)
+            cpu_relax();
+#else
             std::this_thread::yield();
+#endif
         }
         expected = 0ull;
     }
@@ -992,7 +1010,13 @@ bool ensure_fork_tracking_registered_slow() noexcept {
             }
         }
 #endif
+#if defined(__wasm__)
+        (void)&cheetah_atfork_prepare_pid_fallback;
+        (void)&cheetah_atfork_child;
+        return 0;
+#else
         return ::pthread_atfork(&cheetah_atfork_prepare_pid_fallback, nullptr, &cheetah_atfork_child);
+#endif
     };
     if (!ensure_fork_tracking_registered_with_state(
             g_atfork_state, current_process_id(), current_fork_epoch(),
@@ -2057,7 +2081,11 @@ bool SpinBarrier::try_arrive_and_wait() noexcept {
             for (;;) {
 #if !defined(__linux__)
                 if (elapsed_ns >= yield_after_ns) {
-                    std::this_thread::yield();
+                    #if defined(__wasm__)
+            cpu_relax();
+#else
+            std::this_thread::yield();
+#endif
                 }
 #endif
                 for (uint32_t s = 0u; s < kFastSpinChunk; ++s) {
@@ -2512,7 +2540,9 @@ void PinnedThreadPool::init_pool_nothrow(const int* cpus,
                     }
                     for (uint32_t i = 0u; i < launched; ++i) {
                         if (self->workers_[i].started) {
-#if defined(_WIN32)
+#if defined(__wasm__)
+                            ((void)0);
+#elif defined(_WIN32)
                             HANDLE h = reinterpret_cast<HANDLE>(self->workers_[i].handle);
                             if (h != nullptr) {
                                 (void)WaitForSingleObject(h, INFINITE);
@@ -2580,7 +2610,9 @@ void PinnedThreadPool::init_pool_nothrow(const int* cpus,
             wslot.tid = tid;
             wslot.pin_caller = pin_caller_thread;
             wslot.started = false;
-#if defined(_WIN32)
+#if defined(__wasm__)
+            return;
+#elif defined(_WIN32)
             const uintptr_t h =
                 _beginthreadex(nullptr, 0u, &PinnedThreadPool::worker_thread_entry, &wslot, 0u, nullptr);
             if (h == 0u) {
@@ -2726,7 +2758,9 @@ PinnedThreadPool::~PinnedThreadPool() {
             }
             for (uint32_t i = 0u; i < launched_workers_; ++i) {
                 if (workers_[i].started) {
-#if defined(_WIN32)
+#if defined(__wasm__)
+                    ((void)0);
+#elif defined(_WIN32)
                     HANDLE h = reinterpret_cast<HANDLE>(workers_[i].handle);
                     if (h != nullptr) {
                         (void)WaitForSingleObject(h, INFINITE);
@@ -2828,7 +2862,11 @@ void PinnedThreadPool::worker_loop(uint32_t tid,
             uint64_t elapsed_ns = 0ULL;
             for (;;) {
                 if (!worker_pinning_ok && elapsed_ns >= worker_yield_after_ns) {
-                    std::this_thread::yield();
+                    #if defined(__wasm__)
+            cpu_relax();
+#else
+            std::this_thread::yield();
+#endif
                 }
                 for (int s = 0; s < kSpinCheckChunk; ++s) {
                     if (slot.wake_epoch.load(std::memory_order_acquire) != seen_epoch) {
@@ -3130,7 +3168,11 @@ bool PinnedThreadPool::dispatch_subset_erased(uint32_t active_t,
                     uint64_t elapsed_ns = 0ULL;
                     while (cur != target) {
                         if (!is_pinned && elapsed_ns >= yield_after_ns) {
-                            std::this_thread::yield();
+                            #if defined(__wasm__)
+            cpu_relax();
+#else
+            std::this_thread::yield();
+#endif
                         }
                         for (uint32_t s = 0u; cur != target && s < kDoneFastChunk; ++s) {
                             cpu_relax();

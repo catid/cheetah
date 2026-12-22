@@ -416,7 +416,18 @@ int main(void) {
     /* Shared external CheetahThreadPool across multiple plans */
     CheetahThreadPool* shared_pool = NULL;
     C11_CHECK(cheetah_thread_pool_create(2u, CHEETAH_SPIN_HOLD_OFF, &shared_pool) == CHEETAH_SUCCESS);
-    C11_CHECK(cheetah_thread_pool_num_threads(shared_pool) == 2u);
+#if defined(__wasm__)
+    const uint32_t expected_threads = 1u;
+# if defined(CHEETAH_HAS_WASM_SIMD128)
+    C11_CHECK(host_isa == CHEETAH_ISA_WASM_SIMD128);
+    C11_CHECK(strcmp(cheetah_isa_name(host_isa), "WASM_SIMD128") == 0);
+# else
+    C11_CHECK(host_isa == CHEETAH_ISA_SCALAR);
+# endif
+#else
+    const uint32_t expected_threads = 2u;
+#endif
+    C11_CHECK(cheetah_thread_pool_num_threads(shared_pool) == expected_threads);
 
     const uint32_t K = 12u;
     const uint32_t R = 4u;
@@ -432,8 +443,8 @@ int main(void) {
     C11_CHECK(cheetah_plan_create(K, R, &opts, &plan) == CHEETAH_SUCCESS);
     C11_CHECK(cheetah_plan_create(8u, 2u, &opts, &plan2) == CHEETAH_SUCCESS);
     C11_CHECK(cheetah_plan_isa(plan) == host_isa);
-    C11_CHECK(cheetah_plan_num_threads(plan) == 2u);
-    C11_CHECK(cheetah_plan_num_threads(plan2) == 2u);
+    C11_CHECK(cheetah_plan_num_threads(plan) == expected_threads);
+    C11_CHECK(cheetah_plan_num_threads(plan2) == expected_threads);
     C11_CHECK(cheetah_plan_engine_detail(plan) != NULL);
 
     size_t ws_bytes = 0u;

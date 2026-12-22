@@ -852,12 +852,13 @@ void test_bug13_xfer05_cpuid_and_avx512_api() {
     CHECK(std::strcmp(cheetah_isa_name(CHEETAH_ISA_AVX512), "AVX512") == 0);
     CHECK(std::strcmp(cheetah_isa_name(CHEETAH_ISA_NEON_SHA3), "NEON_SHA3") == 0);
     CHECK(std::strcmp(cheetah_isa_name(CHEETAH_ISA_SVE2), "SVE2") == 0);
-    CHECK(std::strcmp(cheetah_isa_name(static_cast<CheetahCpuIsa>(10)), "UNKNOWN_ISA") == 0);
+    CHECK(std::strcmp(cheetah_isa_name(CHEETAH_ISA_WASM_SIMD128), "WASM_SIMD128") == 0);
+    CHECK(std::strcmp(cheetah_isa_name(static_cast<CheetahCpuIsa>(11)), "UNKNOWN_ISA") == 0);
     CHECK(std::strcmp(cheetah_engine_name(CHEETAH_ENGINE_PHILCH16), "PHILCH16") == 0);
     CHECK(std::strcmp(cheetah_engine_name(CHEETAH_ENGINE_PHILCH32), "PHILCH32") == 0);
 
     CheetahOptions bad_opts = cheetah_options_default();
-    bad_opts.cpu_isa = static_cast<CheetahCpuIsa>(10);
+    bad_opts.cpu_isa = static_cast<CheetahCpuIsa>(11);
     PlanGuard bad_pg;
     CHECK(cheetah_test_v2::plan_create_s(8u, 4u, 256u, &bad_opts, &bad_pg.plan) == CHEETAH_INVALID_ARGUMENT);
 

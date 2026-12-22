@@ -210,7 +210,8 @@ CheetahCpuIsa resolve_isa_from_caps(CheetahCpuIsa requested, uint32_t caps) noex
     if (caps & kCapArm64Sve2)  return CHEETAH_ISA_SVE2;
     if (caps & kCapArm64Sha3)  return CHEETAH_ISA_NEON_SHA3;
     if (caps & kCapNeon)       return CHEETAH_ISA_NEON;
-    if (caps & kCapSsse3)      return CHEETAH_ISA_SSSE3;
+    if (caps & kCapSsse3)        return CHEETAH_ISA_SSSE3;
+    if (caps & kCapWasmSimd128)  return CHEETAH_ISA_WASM_SIMD128;
     return CHEETAH_ISA_SCALAR;
 }
 
@@ -387,6 +388,8 @@ uint32_t probe_host_isa_caps() noexcept {
     caps |= kCapNeon;
 #  endif
 # endif  // CHEETAH_HAS_NEON
+#elif defined(__wasm__) && (defined(CHEETAH_HAS_WASM_SIMD128) || defined(__wasm_simd128__))
+    caps |= kCapWasmSimd128;
 #endif
 
     return caps;
@@ -421,7 +424,8 @@ bool isa_is_available(CheetahCpuIsa isa) noexcept {
         case static_cast<IsaInt>(CHEETAH_ISA_AVX512_GFNI): return (caps & kCapAvx512Gfni) != 0u;
         case static_cast<IsaInt>(CHEETAH_ISA_AVX512):      return (caps & kCapAvx512) != 0u;
         case static_cast<IsaInt>(CHEETAH_ISA_NEON_SHA3):   return (caps & kCapArm64Sha3) != 0u;
-        case static_cast<IsaInt>(CHEETAH_ISA_SVE2):        return (caps & kCapArm64Sve2) != 0u;
+        case static_cast<IsaInt>(CHEETAH_ISA_SVE2):         return (caps & kCapArm64Sve2) != 0u;
+        case static_cast<IsaInt>(CHEETAH_ISA_WASM_SIMD128): return (caps & kCapWasmSimd128) != 0u;
         default:                                           return false;
     }
 }
@@ -532,7 +536,8 @@ CHEETAH_EXPORT const char* cheetah_isa_name(CheetahCpuIsa isa) {
         case static_cast<IsaInt>(CHEETAH_ISA_AVX512_GFNI): return "AVX512_GFNI";
         case static_cast<IsaInt>(CHEETAH_ISA_AVX512):      return "AVX512";
         case static_cast<IsaInt>(CHEETAH_ISA_NEON_SHA3):   return "NEON_SHA3";
-        case static_cast<IsaInt>(CHEETAH_ISA_SVE2):        return "SVE2";
+        case static_cast<IsaInt>(CHEETAH_ISA_SVE2):         return "SVE2";
+        case static_cast<IsaInt>(CHEETAH_ISA_WASM_SIMD128): return "WASM_SIMD128";
         default:                                           return "UNKNOWN_ISA";
     }
 }

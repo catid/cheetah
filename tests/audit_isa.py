@@ -313,7 +313,7 @@ IGNORED_LINKER_DYNSYMS = frozenset({"_init", "_fini", "_edata", "_end", "__bss_s
 
 VALID_TIERS = frozenset({
     "baseline", "ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni",
-    "neon", "neon_pmull", "neon_sha3", "sve2",
+    "neon", "neon_pmull", "neon_sha3", "sve2", "wasm_simd128",
 })
 
 MACHO_MH_MAGIC_32 = 0xFEEDFACE
@@ -894,7 +894,7 @@ def discover_optional_target_objects(
         if not cfg_dir.is_dir():
             return None
         search_root = cfg_dir
-    objs = sorted(search_root.rglob("*.o"))
+    objs = sorted([*search_root.rglob("*.o"), *search_root.rglob("*.obj")])
     return (search_root, objs) if objs else None
 
 
@@ -911,7 +911,7 @@ def discover_cheetah_objects(build_dir: Path, config: Optional[str]) -> Tuple[Pa
                 f"Requested --config '{config}' object directory not found: {cfg_dir}"
             )
         search_root = cfg_dir
-    objs = sorted(search_root.rglob("*.o"))
+    objs = sorted([*search_root.rglob("*.o"), *search_root.rglob("*.obj")])
     return search_root, objs
 
 
@@ -919,6 +919,8 @@ def object_rel_source(search_root: Path, obj_path: Path) -> str:
     rel = obj_path.relative_to(search_root).as_posix()
     if rel.endswith(".o"):
         rel = rel[:-2]
+    elif rel.endswith(".obj"):
+        rel = rel[:-4]
     return rel
 
 
@@ -3255,6 +3257,8 @@ def run_audit(args: argparse.Namespace) -> int:
     arch, src_to_tier = load_isa_manifest(manifest_path)
     if arch == "aarch64":
         arch = "arm64"
+    if arch == "wasm32":
+        return run_wasm_audit(args, build_dir, source_dir, src_to_tier)
     if arch not in ("x86_64", "arm64", "macos_universal"):
         print(
             f"ERROR: manifest arch is '{arch}' (this ELF/Mach-O ISA auditor targets x86_64, arm64, and macos_universal builds)",
@@ -3551,6 +3555,285 @@ def run_audit(args: argparse.Namespace) -> int:
 
 
 
+
+WASM_SIMD_MNEM_RE = re.compile(
+    r"^(?:v128\.|i8x16\.|u8x16\.|i16x8\.|u16x8\.|i32x4\.|u32x4\.|i64x2\.|u64x2\.|f32x4\.|f64x2\.)"
+)
+WASM_FLOAT_MNEM_RE = re.compile(
+    r"^(?:f32\.|f64\.|f32x4\.|f64x2\.|i32\.trunc_.*f(?:32|64)|i64\.trunc_.*f(?:32|64)|"
+    r"i32\.reinterpret_f32|i64\.reinterpret_f64|f32\.reinterpret_i32|f64\.reinterpret_i64)"
+)
+WASM_DISASM_INSN_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s+([A-Za-z0-9_.]+)"
+)
+
+
+def _find_wasm_llvm_tool(base: str) -> str:
+    for cand in (f"{base}-20", f"{base}-19", f"{base}-18", base):
+        if shutil.which(cand) is not None:
+            return cand
+    raise RuntimeError(f"Required LLVM WASM tool {base!r} not found on PATH")
+
+
+def _wasm_uleb128(buf: bytes, pos: int) -> Tuple[int, int]:
+    val = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+
+
+def _wasm_linking_init_funcs(data: bytes) -> int:
+    pos = 8
+    init_count = 0
+    while pos < len(data):
+        sec_id = data[pos]
+        pos += 1
+        sec_len, pos = _wasm_uleb128(data, pos)
+        sec_end = pos + sec_len
+        if sec_id == 0:
+            p = pos
+            nlen, p = _wasm_uleb128(data, p)
+            name = data[p:p + nlen].decode("utf-8", errors="replace")
+            p += nlen
+            if name == "linking" and p < sec_end:
+                _ver, p = _wasm_uleb128(data, p)
+                while p < sec_end:
+                    sub_id = data[p]
+                    p += 1
+                    sub_len, p = _wasm_uleb128(data, p)
+                    sub_end = p + sub_len
+                    if sub_id == 6:
+                        cnt, _ = _wasm_uleb128(data, p)
+                        init_count += cnt
+                    p = sub_end
+        pos = sec_end
+    return init_count
+
+
+def _is_wasm_relaxed_simd(raw_hex: str, mnem: str) -> bool:
+    if "relaxed" in mnem:
+        return True
+    bs = [int(x, 16) for x in raw_hex.split()]
+    if bs and bs[0] == 0xFD and len(bs) > 1:
+        subop, _ = _wasm_uleb128(bytes(bs[1:]), 0)
+        if 0x100 <= subop <= 0x11F:
+            return True
+    return False
+
+
+def _parse_wasm_imports_exports(wasm_path: Path) -> Tuple[List[Tuple[str, str, int]], Dict[str, int]]:
+    data = wasm_path.read_bytes()
+    if len(data) < 8 or data[:8] != b"\x00asm\x01\x00\x00\x00":
+        raise RuntimeError(f"Invalid WebAssembly magic/version in {wasm_path}")
+    pos = 8
+    imports: List[Tuple[str, str, int]] = []
+    exports: Dict[str, int] = {}
+    while pos < len(data):
+        sec_id = data[pos]
+        pos += 1
+        sec_len, pos = _wasm_uleb128(data, pos)
+        sec_end = pos + sec_len
+        p = pos
+        if sec_id == 2:
+            cnt, p = _wasm_uleb128(data, p)
+            for _ in range(cnt):
+                mlen, p = _wasm_uleb128(data, p)
+                mname = data[p:p + mlen].decode("utf-8", errors="replace")
+                p += mlen
+                flen, p = _wasm_uleb128(data, p)
+                fname = data[p:p + flen].decode("utf-8", errors="replace")
+                p += flen
+                kind = data[p]
+                p += 1
+                if kind == 0:
+                    _, p = _wasm_uleb128(data, p)
+                elif kind == 1:
+                    p += 1
+                    flags, p = _wasm_uleb128(data, p)
+                    _, p = _wasm_uleb128(data, p)
+                    if flags & 1:
+                        _, p = _wasm_uleb128(data, p)
+                elif kind == 2:
+                    flags, p = _wasm_uleb128(data, p)
+                    _, p = _wasm_uleb128(data, p)
+                    if flags & 1:
+                        _, p = _wasm_uleb128(data, p)
+                elif kind == 3:
+                    p += 2
+                imports.append((mname, fname, kind))
+        elif sec_id == 7:
+            cnt, p = _wasm_uleb128(data, p)
+            for _ in range(cnt):
+                nlen, p = _wasm_uleb128(data, p)
+                name = data[p:p + nlen].decode("utf-8", errors="replace")
+                p += nlen
+                kind = data[p]
+                p += 1
+                _, p = _wasm_uleb128(data, p)
+                exports[name] = kind
+        pos = sec_end
+    return imports, exports
+
+
+def run_wasm_audit(args: argparse.Namespace, build_dir: Path, source_dir: Path, src_to_tier: Dict[str, str]) -> int:
+    objdump = _find_wasm_llvm_tool("llvm-objdump")
+    nm_bin = _find_wasm_llvm_tool("llvm-nm")
+    search_root, objs = discover_cheetah_objects(build_dir, args.config)
+    if not objs:
+        print(f"ERROR: no library .o/.obj files found under {search_root}", file=sys.stderr)
+        return 2
+
+    errors: List[str] = []
+    seen_sources: Set[str] = set()
+    counts_by_tier: Dict[str, int] = {}
+    total_insns = 0
+
+    for obj in objs:
+        rel_src = object_rel_source(search_root, obj)
+        tier = src_to_tier.get(rel_src)
+        if tier is None:
+            errors.append(f"Unclassified library object file (not in cheetah_isa_manifest.json): {rel_src}")
+            continue
+        if tier not in ("baseline", "wasm_simd128"):
+            errors.append(f"Unexpected non-WASM tier {tier!r} in wasm32 build: {rel_src}")
+            continue
+        obj_bytes = obj.read_bytes()
+        if obj_bytes[:8] != b"\x00asm\x01\x00\x00\x00":
+            errors.append(f"Non-WASM/LTO-bitcode object in wasm32 build: {obj}")
+            continue
+        n_init = _wasm_linking_init_funcs(obj_bytes)
+        if n_init > 0:
+            errors.append(f"Forbidden WASM_INIT_FUNCS ({n_init}) in WASM {tier} object {obj.name}")
+        ht_out = run_cmd([objdump, "-h", "-t", str(obj)])
+        for ln in ht_out.splitlines():
+            if ".init_array" in ln or "__wasm_call_ctors" in ln:
+                errors.append(f"Static constructor in WASM {tier} object {obj.name}: {ln.strip()}")
+            if tier != "baseline":
+                m_sym = re.match(r"^[0-9a-fA-F]+\s+([lwg! ])([w ])\s+([A-Za-z ]*F)\s+CODE\s+[0-9a-fA-F]+\s+(\S+)", ln)
+                if m_sym and ("w" in (m_sym.group(1) + m_sym.group(2))):
+                    errors.append(f"Weak/COMDAT FUNC {m_sym.group(4)!r} in WASM {tier} object {obj.name}")
+        nm_out = run_cmd([nm_bin, str(obj)])
+        for ln in nm_out.splitlines():
+            if BANNED_EXC_RTTI_NORM_SYM_RE.search(ln):
+                errors.append(f"Exception/RTTI symbol in {obj.name}: {ln.strip()}")
+                break
+            if args.hooks_off and POOL_DIAG_SYMBOL_RE.search(ln):
+                errors.append(f"Hooks-OFF pool-diag leak in {obj.name}: {ln.strip()}")
+                break
+        dis_out = run_cmd([objdump, "-d", str(obj)])
+        insns = 0
+        simd_cnt = 0
+        swiz_cnt = 0
+        float_cnt = 0
+        leak_cnt = 0
+        for ln in dis_out.splitlines():
+            m_in = WASM_DISASM_INSN_RE.match(ln)
+            if not m_in:
+                continue
+            raw_hex, mnem = m_in.group(1), m_in.group(2)
+            fb = int(raw_hex.split()[0], 16)
+            insns += 1
+            if "kernels_" in obj.name and fb != 0x1B and WASM_FLOAT_MNEM_RE.match(mnem):
+                float_cnt += 1
+                if float_cnt <= 5:
+                    errors.append(f"Unexpected float instruction {mnem!r} in integer-only kernel TU {obj.name}")
+            if (fb == 0xFD) or WASM_SIMD_MNEM_RE.match(mnem):
+                simd_cnt += 1
+                if mnem in ("i8x16.swizzle", "i8x16.relaxed_swizzle"):
+                    swiz_cnt += 1
+                if _is_wasm_relaxed_simd(raw_hex, mnem):
+                    errors.append(f"Unexpected Relaxed-SIMD opcode {mnem!r} ({raw_hex}) in default WASM {tier} object {obj.name}")
+                if tier == "baseline":
+                    leak_cnt += 1
+                    if leak_cnt <= 5:
+                        errors.append(f"WASM baseline SIMD128 leak {mnem!r} in {obj.name}")
+        if insns == 0:
+            errors.append(f"Decoded 0 instructions in {obj.name}")
+        if tier == "wasm_simd128" and (simd_cnt == 0 or swiz_cnt == 0):
+            errors.append(f"wasm_simd128 leaf {obj.name} missing SIMD128/swizzle (simd={simd_cnt}, swizzle={swiz_cnt})")
+        if args.verbose:
+            print(f"  [WASM-{tier:12s}] {obj.name:36s} insns={insns:7d} simd={simd_cnt:6d} swizzle={swiz_cnt:4d}")
+        total_insns += insns
+        seen_sources.add(rel_src)
+        counts_by_tier[tier] = counts_by_tier.get(tier, 0) + 1
+
+    missing_objs = sorted(set(src_to_tier.keys()) - seen_sources)
+    if missing_objs:
+        errors.append(f"Missing expected manifested objects in {search_root}: {missing_objs}")
+
+    header_exports = parse_header_exports(source_dir / "include" / "cheetah.h")
+    if len(header_exports) != EXPECTED_PUBLIC_EXPORT_COUNT:
+        errors.append(f"Expected {EXPECTED_PUBLIC_EXPORT_COUNT} C ABI exports in cheetah.h, found {len(header_exports)}")
+
+    for wasm_mod, exp_simd in [
+        *((m, True) for m in getattr(args, "wasm_simd_module", [])),
+        *((m, False) for m in getattr(args, "wasm_scalar_module", [])),
+    ]:
+        wp = Path(wasm_mod).resolve()
+        if not wp.is_file():
+            errors.append(f"WASM module not found: {wp}")
+            continue
+        imports, exports = _parse_wasm_imports_exports(wp)
+        if imports:
+            errors.append(f"{wp.name}: expected 0 host imports, found {len(imports)}: {imports[:5]}")
+        fn_exports = sorted(k for k, kind in exports.items() if kind == 0)
+        cheetah_fns = sorted(k for k in fn_exports if k not in {"malloc", "free", "_initialize"})
+        exp_sorted = sorted(header_exports)
+        if cheetah_fns != exp_sorted:
+            missing = sorted(set(exp_sorted) - set(cheetah_fns))
+            extra = sorted(set(cheetah_fns) - set(exp_sorted))
+            errors.append(f"{wp.name}: C ABI export mismatch (got {len(cheetah_fns)}, expected {len(exp_sorted)}; missing={missing[:5]}, extra={extra[:5]})")
+        for req_fn in ("malloc", "free"):
+            if exports.get(req_fn) != 0:
+                errors.append(f"{wp.name}: missing exported {req_fn!r}")
+        if exports.get("memory") != 2:
+            errors.append(f"{wp.name}: missing exported linear memory")
+        dis_out = run_cmd([objdump, "-d", str(wp)])
+        m_insns = 0
+        m_simd = 0
+        m_swiz = 0
+        m_flt = 0
+        for ln in dis_out.splitlines():
+            m_in = WASM_DISASM_INSN_RE.match(ln)
+            if not m_in:
+                continue
+            raw_hex, mnem = m_in.group(1), m_in.group(2)
+            fb = int(raw_hex.split()[0], 16)
+            m_insns += 1
+            if (fb == 0xFD) or WASM_SIMD_MNEM_RE.match(mnem):
+                m_simd += 1
+                if mnem in ("i8x16.swizzle", "i8x16.relaxed_swizzle"):
+                    m_swiz += 1
+                if _is_wasm_relaxed_simd(raw_hex, mnem):
+                    errors.append(f"{wp.name}: unexpected Relaxed-SIMD opcode {mnem!r} ({raw_hex}) in baseline SIMD128 module")
+        if exp_simd and (m_simd == 0 or m_swiz == 0):
+            errors.append(f"{wp.name}: expected SIMD128+swizzle, got simd={m_simd}, swizzle={m_swiz}")
+        if (not exp_simd) and m_simd != 0:
+            errors.append(f"{wp.name}: scalar WASM module leaked {m_simd} SIMD128 instructions")
+        if args.verbose:
+            print(f"  [WASM-MODULE ] {wp.name:36s} size={wp.stat().st_size}B imports={len(imports)} c_exports={len(cheetah_fns)} insns={m_insns} simd={m_simd} swizzle={m_swiz}")
+        total_insns += m_insns
+
+    if errors:
+        print(f"FAIL: Cheetah wasm32 ISA audit found {len(errors)} violation(s) in {build_dir}:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    tier_summary = ", ".join(f"{t}={counts_by_tier[t]}" for t in ("baseline", "wasm_simd128") if counts_by_tier.get(t, 0) > 0)
+    print(
+        f"PASS: Cheetah wasm32 ISA audit clean ({build_dir}) — tiers[{tier_summary}], "
+        f"0 baseline SIMD128 leaks, 0 float ops, 0 COMDAT/weak/.init_array, "
+        f"abi={len(header_exports)}/{EXPECTED_PUBLIC_EXPORT_COUNT}, {total_insns:,} insns scanned."
+    )
+    return 0
+
+
 def run_object_map_audit(tsv_path: Path, verbose: bool) -> int:
     if not tsv_path.is_file():
         print(f"ERROR: --object-map TSV not found: {tsv_path}", file=sys.stderr)
@@ -3674,6 +3957,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Disassemble built executables/libcheetah.so and verify zero SIMD/EVEX leaks outside leaf functions.",
     )
+    parser.add_argument("--wasm-simd-module", action="append", default=[], help="Linked Cheetah SIMD128 .wasm module to audit.")
+    parser.add_argument("--wasm-scalar-module", action="append", default=[], help="Linked Cheetah Scalar .wasm module to audit.")
     parser.add_argument(
         "--linked-elf",
         action="append",

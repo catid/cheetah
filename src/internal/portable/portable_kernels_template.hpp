@@ -4540,6 +4540,186 @@ struct PortableKernelImpl {
         }
         for (; i < count; ++i) dst[i] = pk_tower32_mul(dst[i], src[i], alpha, beta);
     }
+#elif defined(CHEETAH_PK_IMPL_WASM_SIMD128)
+    static CHEETAH_FORCE_INLINE v128_t pk_wasm_simd128_gf8_mul_dyn(v128_t a, v128_t b) noexcept {
+        const v128_t zero = wasm_i8x16_splat(0);
+        const v128_t poly = wasm_i8x16_splat(0x1D);
+        v128_t p = wasm_v128_and(wasm_i8x16_gt(zero, b), a);
+        for (int bit = 6; bit >= 0; --bit) {
+            b = wasm_i8x16_add(b, b);
+            const v128_t hi_p = wasm_i8x16_gt(zero, p);
+            p = wasm_v128_xor(wasm_i8x16_add(p, p), wasm_v128_and(hi_p, poly));
+            p = wasm_v128_xor(p, wasm_v128_and(wasm_i8x16_gt(zero, b), a));
+        }
+        return p;
+    }
+
+    static CHEETAH_FORCE_INLINE void pk_wasm_simd128_mul16_dyn(
+        v128_t a0, v128_t a1, v128_t b0, v128_t b1, uint8_t alpha,
+        v128_t& o0, v128_t& o1) noexcept {
+        const v128_t p0 = pk_wasm_simd128_gf8_mul_dyn(a0, b0);
+        const v128_t ab1 = pk_wasm_simd128_gf8_mul_dyn(a1, b1);
+        const v128_t p1 = wasm_simd128_gf_mul_vec(
+            ab1,
+            wasm_v128_load(static_cast<const void*>(kSplitNibbleTbl.lo[alpha])),
+            wasm_v128_load(static_cast<const void*>(kSplitNibbleTbl.hi[alpha])),
+            wasm_i8x16_splat(0x0F));
+        const v128_t p2 = pk_wasm_simd128_gf8_mul_dyn(wasm_v128_xor(a0, a1), wasm_v128_xor(b0, b1));
+        o0 = wasm_v128_xor(p0, p1);
+        o1 = wasm_v128_xor(p0, p2);
+    }
+
+    static CHEETAH_FORCE_INLINE void pk_wasm_simd128_mul16_const(
+        v128_t lo, v128_t hi, uint8_t k0, uint8_t k1, uint8_t k2,
+        v128_t& o0, v128_t& o1) noexcept {
+        const v128_t m0f = wasm_i8x16_splat(0x0F);
+        const v128_t s = wasm_v128_xor(lo, hi);
+        const v128_t p0 = wasm_simd128_gf_mul_vec(
+            lo,
+            wasm_v128_load(static_cast<const void*>(kSplitNibbleTbl.lo[k0])),
+            wasm_v128_load(static_cast<const void*>(kSplitNibbleTbl.hi[k0])), m0f);
+        const v128_t p1 = wasm_simd128_gf_mul_vec(
+            hi,
+            wasm_v128_load(static_cast<const void*>(kSplitNibbleTbl.lo[k1])),
+            wasm_v128_load(static_cast<const void*>(kSplitNibbleTbl.hi[k1])), m0f);
+        const v128_t p2 = wasm_simd128_gf_mul_vec(
+            s,
+            wasm_v128_load(static_cast<const void*>(kSplitNibbleTbl.lo[k2])),
+            wasm_v128_load(static_cast<const void*>(kSplitNibbleTbl.hi[k2])), m0f);
+        o0 = wasm_v128_xor(p0, p1);
+        o1 = wasm_v128_xor(p0, p2);
+    }
+
+    static CHEETAH_NOINLINE void sec_pointwise_mul_gf8(uint8_t* __restrict dst,
+                                                       const uint8_t* __restrict src,
+                                                       size_t count) noexcept {
+        size_t i = 0u;
+        for (; i + 16u <= count; i += 16u) {
+            const v128_t a = wasm_v128_load(static_cast<const void*>(dst + i));
+            const v128_t b = wasm_v128_load(static_cast<const void*>(src + i));
+            wasm_v128_store(static_cast<void*>(dst + i), pk_wasm_simd128_gf8_mul_dyn(a, b));
+        }
+        for (; i < count; ++i) dst[i] = pk_gf256_mul(dst[i], src[i]);
+    }
+
+    static CHEETAH_NOINLINE void sec_pointwise_mul_gf16(uint16_t* __restrict dst,
+                                                        const uint16_t* __restrict src,
+                                                        size_t count,
+                                                        uint8_t alpha) noexcept {
+        const v128_t shuf_de = wasm_i8x16_make(
+            0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+        const v128_t shuf_re = wasm_i8x16_make(
+            0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
+        size_t i = 0u;
+        for (; count - i >= 16u; i += 16u) {
+            const v128_t ta0 = wasm_i8x16_swizzle(
+                wasm_v128_load(static_cast<const void*>(dst + i)), shuf_de);
+            const v128_t ta1 = wasm_i8x16_swizzle(
+                wasm_v128_load(static_cast<const void*>(dst + i + 8u)), shuf_de);
+            const v128_t a0 = wasm_i64x2_shuffle(ta0, ta1, 0, 2);
+            const v128_t a1 = wasm_i64x2_shuffle(ta0, ta1, 1, 3);
+            const v128_t tb0 = wasm_i8x16_swizzle(
+                wasm_v128_load(static_cast<const void*>(src + i)), shuf_de);
+            const v128_t tb1 = wasm_i8x16_swizzle(
+                wasm_v128_load(static_cast<const void*>(src + i + 8u)), shuf_de);
+            const v128_t b0 = wasm_i64x2_shuffle(tb0, tb1, 0, 2);
+            const v128_t b1 = wasm_i64x2_shuffle(tb0, tb1, 1, 3);
+            v128_t r0, r1;
+            pk_wasm_simd128_mul16_dyn(a0, a1, b0, b1, alpha, r0, r1);
+            wasm_v128_store(static_cast<void*>(dst + i),
+                             wasm_i8x16_swizzle(wasm_i64x2_shuffle(r0, r1, 0, 2), shuf_re));
+            wasm_v128_store(static_cast<void*>(dst + i + 8u),
+                             wasm_i8x16_swizzle(wasm_i64x2_shuffle(r0, r1, 1, 3), shuf_re));
+        }
+        for (; i < count; ++i) dst[i] = pk_tower_mul(dst[i], src[i], alpha);
+    }
+
+    static CHEETAH_NOINLINE void sec_pointwise_mul_gf32(uint32_t* __restrict dst,
+                                                        const uint32_t* __restrict src,
+                                                        size_t count,
+                                                        uint8_t alpha,
+                                                        uint16_t beta) noexcept {
+        const uint8_t bk0 = static_cast<uint8_t>(beta & 0xFFu);
+        const uint8_t b1_byte = static_cast<uint8_t>(beta >> 8u);
+        const uint8_t bk1 = pk_gf256_mul(alpha, b1_byte);
+        const uint8_t bk2 = static_cast<uint8_t>(bk0 ^ b1_byte);
+        const v128_t shuf = wasm_i8x16_make(
+            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        size_t i = 0u;
+        for (; count - i >= 16u; i += 16u) {
+            const v128_t as0 = wasm_i8x16_swizzle(
+                wasm_v128_load(static_cast<const void*>(dst + i)), shuf);
+            const v128_t as1 = wasm_i8x16_swizzle(
+                wasm_v128_load(static_cast<const void*>(dst + i + 4u)), shuf);
+            const v128_t as2 = wasm_i8x16_swizzle(
+                wasm_v128_load(static_cast<const void*>(dst + i + 8u)), shuf);
+            const v128_t as3 = wasm_i8x16_swizzle(
+                wasm_v128_load(static_cast<const void*>(dst + i + 12u)), shuf);
+            const v128_t at0 = wasm_i32x4_shuffle(as0, as1, 0, 4, 1, 5);
+            const v128_t at1 = wasm_i32x4_shuffle(as0, as1, 2, 6, 3, 7);
+            const v128_t at2 = wasm_i32x4_shuffle(as2, as3, 0, 4, 1, 5);
+            const v128_t at3 = wasm_i32x4_shuffle(as2, as3, 2, 6, 3, 7);
+            wasm_v128_store(static_cast<void*>(dst + i), wasm_i64x2_shuffle(at0, at2, 0, 2));
+            wasm_v128_store(static_cast<void*>(dst + i + 4u), wasm_i64x2_shuffle(at0, at2, 1, 3));
+            wasm_v128_store(static_cast<void*>(dst + i + 8u), wasm_i64x2_shuffle(at1, at3, 0, 2));
+            wasm_v128_store(static_cast<void*>(dst + i + 12u), wasm_i64x2_shuffle(at1, at3, 1, 3));
+
+            const v128_t bs0 = wasm_i8x16_swizzle(
+                wasm_v128_load(static_cast<const void*>(src + i)), shuf);
+            const v128_t bs1 = wasm_i8x16_swizzle(
+                wasm_v128_load(static_cast<const void*>(src + i + 4u)), shuf);
+            const v128_t bs2 = wasm_i8x16_swizzle(
+                wasm_v128_load(static_cast<const void*>(src + i + 8u)), shuf);
+            const v128_t bs3 = wasm_i8x16_swizzle(
+                wasm_v128_load(static_cast<const void*>(src + i + 12u)), shuf);
+            const v128_t bt0 = wasm_i32x4_shuffle(bs0, bs1, 0, 4, 1, 5);
+            const v128_t bt1 = wasm_i32x4_shuffle(bs0, bs1, 2, 6, 3, 7);
+            const v128_t bt2 = wasm_i32x4_shuffle(bs2, bs3, 0, 4, 1, 5);
+            const v128_t bt3 = wasm_i32x4_shuffle(bs2, bs3, 2, 6, 3, 7);
+            const v128_t b0 = wasm_i64x2_shuffle(bt0, bt2, 0, 2);
+            const v128_t b1 = wasm_i64x2_shuffle(bt0, bt2, 1, 3);
+            const v128_t b2 = wasm_i64x2_shuffle(bt1, bt3, 0, 2);
+            const v128_t b3 = wasm_i64x2_shuffle(bt1, bt3, 1, 3);
+
+            v128_t p0_lo, p0_hi;
+            pk_wasm_simd128_mul16_dyn(wasm_v128_load(static_cast<const void*>(dst + i)),
+                               wasm_v128_load(static_cast<const void*>(dst + i + 4u)),
+                               b0, b1, alpha, p0_lo, p0_hi);
+            const v128_t hi_a0 = wasm_v128_load(static_cast<const void*>(dst + i + 8u));
+            const v128_t hi_a1 = wasm_v128_load(static_cast<const void*>(dst + i + 12u));
+            v128_t t_lo, t_hi, p1_lo, p1_hi;
+            pk_wasm_simd128_mul16_dyn(hi_a0, hi_a1, b2, b3, alpha, t_lo, t_hi);
+            pk_wasm_simd128_mul16_const(t_lo, t_hi, bk0, bk1, bk2, p1_lo, p1_hi);
+            const v128_t sa0 = wasm_v128_xor(
+                wasm_v128_load(static_cast<const void*>(dst + i)), hi_a0);
+            const v128_t sa1 = wasm_v128_xor(
+                wasm_v128_load(static_cast<const void*>(dst + i + 4u)), hi_a1);
+            const v128_t sb0 = wasm_v128_xor(b0, b2);
+            const v128_t sb1 = wasm_v128_xor(b1, b3);
+            wasm_v128_store(static_cast<void*>(dst + i), wasm_v128_xor(p0_lo, p1_lo));
+            wasm_v128_store(static_cast<void*>(dst + i + 4u), wasm_v128_xor(p0_hi, p1_hi));
+
+            v128_t p2_lo, p2_hi;
+            pk_wasm_simd128_mul16_dyn(sa0, sa1, sb0, sb1, alpha, p2_lo, p2_hi);
+            const v128_t r0 = wasm_v128_load(static_cast<const void*>(dst + i));
+            const v128_t r1 = wasm_v128_load(static_cast<const void*>(dst + i + 4u));
+            const v128_t r2 = wasm_v128_xor(p0_lo, p2_lo);
+            const v128_t r3 = wasm_v128_xor(p0_hi, p2_hi);
+            const v128_t q0 = wasm_i32x4_shuffle(r0, r1, 0, 4, 1, 5);
+            const v128_t q1 = wasm_i32x4_shuffle(r0, r1, 2, 6, 3, 7);
+            const v128_t q2 = wasm_i32x4_shuffle(r2, r3, 0, 4, 1, 5);
+            const v128_t q3 = wasm_i32x4_shuffle(r2, r3, 2, 6, 3, 7);
+            wasm_v128_store(static_cast<void*>(dst + i),
+                             wasm_i8x16_swizzle(wasm_i64x2_shuffle(q0, q2, 0, 2), shuf));
+            wasm_v128_store(static_cast<void*>(dst + i + 4u),
+                             wasm_i8x16_swizzle(wasm_i64x2_shuffle(q0, q2, 1, 3), shuf));
+            wasm_v128_store(static_cast<void*>(dst + i + 8u),
+                             wasm_i8x16_swizzle(wasm_i64x2_shuffle(q1, q3, 0, 2), shuf));
+            wasm_v128_store(static_cast<void*>(dst + i + 12u),
+                             wasm_i8x16_swizzle(wasm_i64x2_shuffle(q1, q3, 1, 3), shuf));
+        }
+        for (; i < count; ++i) dst[i] = pk_tower32_mul(dst[i], src[i], alpha, beta);
+    }
 #elif defined(CHEETAH_PK_IMPL_NEON)
 #if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__AARCH64EB__)
     static CHEETAH_NOINLINE void sec_pointwise_mul_gf8(uint8_t* __restrict dst,
@@ -5070,6 +5250,26 @@ struct PortableKernelImpl {
             _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
                 _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i)), x0));
         }
+#elif defined(CHEETAH_PK_IMPL_WASM_SIMD128)
+        for (; i + 32u <= len; i += 32u) {
+            const v128_t x0 = wasm_v128_xor(
+                wasm_v128_load(static_cast<const void*>(a + i)),
+                wasm_v128_load(static_cast<const void*>(b + i)));
+            const v128_t x1 = wasm_v128_xor(
+                wasm_v128_load(static_cast<const void*>(a + i + 16u)),
+                wasm_v128_load(static_cast<const void*>(b + i + 16u)));
+            wasm_v128_store(static_cast<void*>(dst + i),
+                wasm_v128_xor(wasm_v128_load(static_cast<const void*>(dst + i)), x0));
+            wasm_v128_store(static_cast<void*>(dst + i + 16u),
+                wasm_v128_xor(wasm_v128_load(static_cast<const void*>(dst + i + 16u)), x1));
+        }
+        for (; i + 16u <= len; i += 16u) {
+            const v128_t x0 = wasm_v128_xor(
+                wasm_v128_load(static_cast<const void*>(a + i)),
+                wasm_v128_load(static_cast<const void*>(b + i)));
+            wasm_v128_store(static_cast<void*>(dst + i),
+                wasm_v128_xor(wasm_v128_load(static_cast<const void*>(dst + i)), x0));
+        }
 #elif defined(CHEETAH_PK_IMPL_NEON)
         for (; i + 64u <= len; i += 64u) {
             vst1q_u8(dst + i, neon_xor3(vld1q_u8(dst + i), vld1q_u8(a + i), vld1q_u8(b + i)));
@@ -5230,6 +5430,49 @@ struct PortableKernelImpl {
                     _mm_xor_si128(_mm_shuffle_epi8(l2_lo, lo_nib), _mm_shuffle_epi8(l2_hi, hi_nib)));
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(d3 + i),
                     _mm_xor_si128(_mm_shuffle_epi8(l3_lo, lo_nib), _mm_shuffle_epi8(l3_hi, hi_nib)));
+            }
+        }
+#elif defined(CHEETAH_PK_IMPL_WASM_SIMD128)
+        const v128_t l0_lo = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[cs[0]].lo));
+        const v128_t l0_hi = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[cs[0]].hi));
+        const v128_t l1_lo = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[cs[1]].lo));
+        const v128_t l1_hi = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[cs[1]].hi));
+        const v128_t l2_lo = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[cs[2]].lo));
+        const v128_t l2_hi = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[cs[2]].hi));
+        const v128_t l3_lo = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[cs[3]].lo));
+        const v128_t l3_hi = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[cs[3]].hi));
+        const v128_t mask_0f = wasm_i8x16_splat(0x0F);
+        if (xor_acc) {
+            for (; i + 16u <= len; i += 16u) {
+                const v128_t s = wasm_v128_load(static_cast<const void*>(src + i));
+                const v128_t lo_nib = wasm_v128_and(s, mask_0f);
+                const v128_t hi_nib = wasm_u8x16_shr(s, 4);
+                wasm_v128_store(static_cast<void*>(d0 + i),
+                    wasm_v128_xor(wasm_v128_load(static_cast<const void*>(d0 + i)),
+                        wasm_v128_xor(wasm_i8x16_swizzle(l0_lo, lo_nib), wasm_i8x16_swizzle(l0_hi, hi_nib))));
+                wasm_v128_store(static_cast<void*>(d1 + i),
+                    wasm_v128_xor(wasm_v128_load(static_cast<const void*>(d1 + i)),
+                        wasm_v128_xor(wasm_i8x16_swizzle(l1_lo, lo_nib), wasm_i8x16_swizzle(l1_hi, hi_nib))));
+                wasm_v128_store(static_cast<void*>(d2 + i),
+                    wasm_v128_xor(wasm_v128_load(static_cast<const void*>(d2 + i)),
+                        wasm_v128_xor(wasm_i8x16_swizzle(l2_lo, lo_nib), wasm_i8x16_swizzle(l2_hi, hi_nib))));
+                wasm_v128_store(static_cast<void*>(d3 + i),
+                    wasm_v128_xor(wasm_v128_load(static_cast<const void*>(d3 + i)),
+                        wasm_v128_xor(wasm_i8x16_swizzle(l3_lo, lo_nib), wasm_i8x16_swizzle(l3_hi, hi_nib))));
+            }
+        } else {
+            for (; i + 16u <= len; i += 16u) {
+                const v128_t s = wasm_v128_load(static_cast<const void*>(src + i));
+                const v128_t lo_nib = wasm_v128_and(s, mask_0f);
+                const v128_t hi_nib = wasm_u8x16_shr(s, 4);
+                wasm_v128_store(static_cast<void*>(d0 + i),
+                    wasm_v128_xor(wasm_i8x16_swizzle(l0_lo, lo_nib), wasm_i8x16_swizzle(l0_hi, hi_nib)));
+                wasm_v128_store(static_cast<void*>(d1 + i),
+                    wasm_v128_xor(wasm_i8x16_swizzle(l1_lo, lo_nib), wasm_i8x16_swizzle(l1_hi, hi_nib)));
+                wasm_v128_store(static_cast<void*>(d2 + i),
+                    wasm_v128_xor(wasm_i8x16_swizzle(l2_lo, lo_nib), wasm_i8x16_swizzle(l2_hi, hi_nib)));
+                wasm_v128_store(static_cast<void*>(d3 + i),
+                    wasm_v128_xor(wasm_i8x16_swizzle(l3_lo, lo_nib), wasm_i8x16_swizzle(l3_hi, hi_nib)));
             }
         }
 #elif defined(CHEETAH_PK_IMPL_NEON)
@@ -5439,6 +5682,41 @@ struct PortableKernelImpl {
                             _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dp + i + 32u + h)), rhi));
                     } else {
                         _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + i + 32u + h), rhi);
+                    }
+                }
+            }
+        }
+#elif defined(CHEETAH_PK_IMPL_WASM_SIMD128)
+        const v128_t mask_0f = wasm_i8x16_splat(0x0F);
+        for (size_t i = 0u; i + 64u <= len; i += 64u) {
+            for (size_t h = 0u; h < 32u; h += 16u) {
+                const K4* kp = &ck;
+                ((void)kp);
+                const v128_t xl = wasm_v128_load(static_cast<const void*>(src + i + h));
+                const v128_t xh = wasm_v128_load(static_cast<const void*>(src + i + 32u + h));
+                const v128_t xs = wasm_v128_xor(xl, xh);
+                const v128_t xl_lo = wasm_v128_and(xl, mask_0f);
+                const v128_t xl_hi = wasm_u8x16_shr(xl, 4);
+                const v128_t xh_lo = wasm_v128_and(xh, mask_0f);
+                const v128_t xh_hi = wasm_u8x16_shr(xh, 4);
+                const v128_t xs_lo = wasm_v128_and(xs, mask_0f);
+                const v128_t xs_hi = wasm_u8x16_shr(xs, 4);
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    uint8_t* dp = dsts[k];
+                    const v128_t p0 = wasm_simd128_gf_mul_nibbles(xl_lo, xl_hi, kp->k0[k]);
+                    const v128_t rlo = wasm_v128_xor(p0, wasm_simd128_gf_mul_nibbles(xh_lo, xh_hi, kp->k1[k]));
+                    if (xor_acc) {
+                        wasm_v128_store(static_cast<void*>(dp + i + h),
+                            wasm_v128_xor(wasm_v128_load(static_cast<const void*>(dp + i + h)), rlo));
+                    } else {
+                        wasm_v128_store(static_cast<void*>(dp + i + h), rlo);
+                    }
+                    const v128_t rhi = wasm_v128_xor(p0, wasm_simd128_gf_mul_nibbles(xs_lo, xs_hi, kp->k2[k]));
+                    if (xor_acc) {
+                        wasm_v128_store(static_cast<void*>(dp + i + 32u + h),
+                            wasm_v128_xor(wasm_v128_load(static_cast<const void*>(dp + i + 32u + h)), rhi));
+                    } else {
+                        wasm_v128_store(static_cast<void*>(dp + i + 32u + h), rhi);
                     }
                 }
             }

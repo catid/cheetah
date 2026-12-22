@@ -204,4 +204,11 @@ void gf8_mac_rmw_4out_sve2(uint8_t* const dsts[4], uint32_t num_dst,
 # endif
 #endif
 
+#if defined(__wasm__) && (defined(CHEETAH_HAS_WASM_SIMD128) || defined(__wasm_simd128__))
+const PortableKernelTable& get_portable_kernels_wasm_simd128() noexcept;
+void gf8_mac_rmw_4out_wasm_simd128(uint8_t* const dsts[4], uint32_t num_dst,
+                                   const uint8_t* const* srcs, uint32_t num_src,
+                                   const uint8_t* row_major_mat, bool row0_is_ones, size_t len) noexcept;
+#endif
+
 }  // namespace cheetah_core::portable

@@ -168,7 +168,8 @@ enum {
     CHEETAH_ISA_AVX512_GFNI = 6, /* x86-64 AVX-512F/BW/VL/DQ + GFNI backend (512-bit ZMM, 32 regs). */
     CHEETAH_ISA_AVX512      = 7, /* x86-64 AVX-512F/BW/VL/DQ split-nibble LUT backend (no GFNI). */
     CHEETAH_ISA_NEON_SHA3   = 8, /* ARMv8.2-A NEON + FEAT_SHA3 (EOR3 / BCAX) 128-bit backend. */
-    CHEETAH_ISA_SVE2        = 9  /* ARMv9 SVE2 + FEAT_SHA3 VLA backend (128-bit .. 2048-bit). */
+    CHEETAH_ISA_SVE2        = 9, /* ARMv9 SVE2 + FEAT_SHA3 VLA backend (128-bit .. 2048-bit). */
+    CHEETAH_ISA_WASM_SIMD128 = 10 /* WebAssembly SIMD128 128-bit i8x16.swizzle split-nibble LUT backend. */
 #if defined(__cplusplus) || defined(__swift__)
 } CheetahCpuIsa;
 #else
