@@ -1649,8 +1649,54 @@ CheetahResult validate_encode_large_fused_fast(const CheetahPlan* plan,
          rec_disjoint_err == CHEETAH_SUCCESS &&
          (dmode == DMode::Asc || dmode == DMode::Desc || dmode == DMode::SortedStack));
 
+    const uintptr_t max_orig_lo = std::numeric_limits<uintptr_t>::max() - buffer_bytes;
+    const uintptr_t ws_hi = ws_span.lo + ws_span.len;
+    const uintptr_t rec_hi = w_max + buffer_bytes;
+
     auto scan_slice = [&](uint32_t ib, uint32_t ie, CheetahResult& out_shard_err,
                           bool& out_disjoint_fail) noexcept {
+        if (ib < ie && buffer_bytes > 0u) [[likely]] {
+            uintptr_t mn0 = std::numeric_limits<uintptr_t>::max(), mn1 = mn0;
+            uintptr_t mx0 = 0u, mx1 = 0u;
+            uint32_t i = ib;
+            for (; i + 4u <= ie; i += 4u) {
+                const uintptr_t u0 = reinterpret_cast<uintptr_t>(original_data[i + 0u]) - uintptr_t{1u};
+                const uintptr_t u1 = reinterpret_cast<uintptr_t>(original_data[i + 1u]) - uintptr_t{1u};
+                const uintptr_t u2 = reinterpret_cast<uintptr_t>(original_data[i + 2u]) - uintptr_t{1u};
+                const uintptr_t u3 = reinterpret_cast<uintptr_t>(original_data[i + 3u]) - uintptr_t{1u};
+                const uintptr_t mn_a = (u0 < u1) ? u0 : u1;
+                const uintptr_t mn_b = (u2 < u3) ? u2 : u3;
+                const uintptr_t mx_a = (u0 > u1) ? u0 : u1;
+                const uintptr_t mx_b = (u2 > u3) ? u2 : u3;
+                if (mn_a < mn0) mn0 = mn_a;
+                if (mn_b < mn1) mn1 = mn_b;
+                if (mx_a > mx0) mx0 = mx_a;
+                if (mx_b > mx1) mx1 = mx_b;
+            }
+            uintptr_t mn = (mn0 < mn1) ? mn0 : mn1;
+            uintptr_t mx = (mx0 > mx1) ? mx0 : mx1;
+            for (; i < ie; ++i) {
+                const uintptr_t u = reinterpret_cast<uintptr_t>(original_data[i]) - uintptr_t{1u};
+                if (u < mn) mn = u;
+                if (u > mx) mx = u;
+            }
+            if (mx < max_orig_lo) [[likely]] {
+                if (!do_disjoint) {
+                    out_shard_err = CHEETAH_SUCCESS;
+                    out_disjoint_fail = false;
+                    return;
+                }
+                const uintptr_t o_lo = mn + uintptr_t{1u};
+                const uintptr_t o_hi = mx + uintptr_t{1u} + buffer_bytes;
+                const bool ws_clear = (ws_span.len == 0u) || !(o_lo < ws_hi && ws_span.lo < o_hi);
+                const bool rec_clear = !(o_lo < rec_hi && w_min < o_hi);
+                if (ws_clear && rec_clear) [[likely]] {
+                    out_shard_err = CHEETAH_SUCCESS;
+                    out_disjoint_fail = false;
+                    return;
+                }
+            }
+        }
         CheetahResult local_err = CHEETAH_SUCCESS;
         bool local_df = false;
         for (uint32_t i = ib; i < ie; ++i) {
@@ -2628,6 +2674,183 @@ CheetahResult recover_plan_small80(const CheetahPlan* plan,
     return map_codec_status(st);
 }
 
+CHEETAH_NOINLINE CheetahResult recover_plan_small32(const CheetahPlan* plan,
+                                                    size_t shard_bytes,
+                                                    void* const* shards,
+                                                    const uint8_t* erased,
+                                                    bool recover_all,
+                                                    bool prevalidated,
+                                                    void* workspace,
+                                                    uint8_t* ws_base,
+                                                    size_t workspace_bytes,
+                                                    size_t req_ws) noexcept {
+    const uint32_t K = plan->original_count;
+    const uint32_t R = plan->recovery_count;
+    const uint32_t N = plan->total_count;
+    CheetahResult rc = CHEETAH_SUCCESS;
+            using namespace cheetah_core::overlap;
+            ByteSpan shards_arr{};
+            if (!shards || !erased ||
+                !ptr_array_span(shards, N, shards_arr) ||
+                !span_valid(erased, N)) [[unlikely]] {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            const uintptr_t max_valid_addr = std::numeric_limits<uintptr_t>::max() - shard_bytes;
+            uint8_t* stack_shards[32];
+            uint8_t stack_mask[32];
+            uint32_t erased_orig = 0u;
+            uint32_t erased_rec = 0u;
+            uint32_t W = 0u;
+            uint32_t read_cnt = 0u;
+            uintptr_t read_min = std::numeric_limits<uintptr_t>::max();
+            uintptr_t read_max = 0u;
+            uintptr_t w_min = std::numeric_limits<uintptr_t>::max();
+            uintptr_t w_max = 0u;
+            uintptr_t prev_w = 0u;
+            bool bad_writable = false;
+            bool mono_asc = true;
+            bool mono_desc = true;
+
+            for (uint32_t i = 0u; i < K; ++i) {
+                void* const p = shards[i];
+                stack_shards[i] = static_cast<uint8_t*>(p);
+                const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+                if (erased[i] != 0u) {
+                    stack_mask[i] = uint8_t{1u};
+                    ++erased_orig;
+                    if ((u - uintptr_t{1u}) >= max_valid_addr) [[unlikely]] {
+                        bad_writable = true;
+                    } else {
+                        if (W > 0u) {
+                            if (!(u > prev_w && (u - prev_w) >= shard_bytes)) mono_asc = false;
+                            if (!(prev_w > u && (prev_w - u) >= shard_bytes)) mono_desc = false;
+                        }
+                        if (u < w_min) w_min = u;
+                        if (u > w_max) w_max = u;
+                        ++W;
+                        prev_w = u;
+                    }
+                } else {
+                    stack_mask[i] = uint8_t{0u};
+                    if ((u - uintptr_t{1u}) >= max_valid_addr) [[unlikely]] {
+                        return CHEETAH_INVALID_ARGUMENT;
+                    }
+                    if (u < read_min) read_min = u;
+                    if (u > read_max) read_max = u;
+                    ++read_cnt;
+                }
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                const uint32_t idx = K + r;
+                void* const p = shards[idx];
+                const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+                if (erased[idx] != 0u) {
+                    stack_mask[idx] = uint8_t{1u};
+                    stack_shards[idx] = recover_all ? static_cast<uint8_t*>(p) : nullptr;
+                    ++erased_rec;
+                    if (recover_all) {
+                        if ((u - uintptr_t{1u}) >= max_valid_addr) [[unlikely]] {
+                            bad_writable = true;
+                        } else {
+                            if (W > 0u) {
+                                if (!(u > prev_w && (u - prev_w) >= shard_bytes)) mono_asc = false;
+                                if (!(prev_w > u && (prev_w - u) >= shard_bytes)) mono_desc = false;
+                            }
+                            if (u < w_min) w_min = u;
+                            if (u > w_max) w_max = u;
+                            ++W;
+                            prev_w = u;
+                        }
+                    }
+                } else {
+                    stack_mask[idx] = uint8_t{0u};
+                    stack_shards[idx] = static_cast<uint8_t*>(p);
+                    if ((u - uintptr_t{1u}) >= max_valid_addr) [[unlikely]] {
+                        return CHEETAH_INVALID_ARGUMENT;
+                    }
+                    if (u < read_min) read_min = u;
+                    if (u > read_max) read_max = u;
+                    ++read_cnt;
+                }
+            }
+
+            if (erased_orig + erased_rec > R) [[unlikely]] {
+                return CHEETAH_NEED_MORE_DATA;
+            }
+            if (bad_writable) [[unlikely]] {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            if (!workspace && (req_ws > 0u || workspace_bytes > 0u)) [[unlikely]] {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            if (workspace != nullptr && !is_aligned64(workspace)) [[unlikely]] {
+                return CHEETAH_BAD_ALIGNMENT;
+            }
+            if (workspace != nullptr && !span_valid(workspace, workspace_bytes)) [[unlikely]] {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            if (workspace_bytes < req_ws) [[unlikely]] {
+                return CHEETAH_WORKSPACE_TOO_SMALL;
+            }
+
+            if (!prevalidated) {
+                const ByteSpan erased_arr = make_span(erased, N);
+                const ByteSpan plan_span = make_span(plan, sizeof(CheetahPlan));
+                const ByteSpan ws_span =
+                    (workspace != nullptr && workspace_bytes > 0u)
+                        ? make_span(workspace, workspace_bytes)
+                        : ByteSpan{};
+                auto bbox_hits = [shard_bytes](uintptr_t b_min, uintptr_t b_max, ByteSpan sp) noexcept -> bool {
+                    if (sp.len == 0u) return false;
+                    return b_min < (sp.lo + sp.len) && sp.lo < (b_max + shard_bytes);
+                };
+                bool fast_disjoint_ok = true;
+                if (ws_span.len > 0u) {
+                    if (spans_overlap(ws_span, plan_span) ||
+                        spans_overlap(ws_span, shards_arr) ||
+                        spans_overlap(ws_span, erased_arr)) [[unlikely]] {
+                        return CHEETAH_INVALID_ARGUMENT;
+                    }
+                    if ((read_cnt > 0u && bbox_hits(read_min, read_max, ws_span)) ||
+                        (W > 0u && bbox_hits(w_min, w_max, ws_span))) [[unlikely]] {
+                        fast_disjoint_ok = false;
+                    }
+                }
+                if (fast_disjoint_ok && W > 0u) {
+                    if (bbox_hits(w_min, w_max, plan_span) ||
+                        bbox_hits(w_min, w_max, shards_arr) ||
+                        bbox_hits(w_min, w_max, erased_arr) ||
+                        !(mono_asc || mono_desc) ||
+                        (read_cnt > 0u && !bboxes_disjoint(w_min, w_max, read_min, read_max, shard_bytes))) [[unlikely]] {
+                        fast_disjoint_ok = false;
+                    }
+                }
+                if (!fast_disjoint_ok) [[unlikely]] {
+                    uint32_t eo_tmp = 0u, er_tmp = 0u;
+                    rc = validate_recover_unified(plan, shard_bytes, shards, erased, recover_all,
+                                                  false, workspace, workspace_bytes, req_ws,
+                                                  eo_tmp, er_tmp);
+                    if (rc != CHEETAH_SUCCESS) return rc;
+                }
+            }
+
+            if (W == 0u) {
+                return CHEETAH_SUCCESS;
+            }
+            NonOwningWorkspaceView view(ws_base, workspace_bytes);
+            const DecodeMode mode =
+                recover_all ? DecodeMode::RecoverAllErased : DecodeMode::RecoverDataOnly;
+            const CheetahThreadPool* const bank = plan->pool_bank();
+            if (!bank) [[likely]] {
+                return map_codec_status(
+                    plan->codec->decode(stack_shards, stack_mask, shard_bytes, view.ws, nullptr, mode));
+            }
+            PoolLeaseGuard lease(bank);
+            return map_codec_status(
+                plan->codec->decode(stack_shards, stack_mask, shard_bytes, view.ws, lease.ptr, mode));
+
+}
+
 CHEETAH_EXPORT CheetahResult cheetah_plan_recover(const CheetahPlan* plan,
                                                   size_t shard_bytes,
                                                   void* const* shards,
@@ -2666,6 +2889,14 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_recover(const CheetahPlan* plan,
             }
         }
 
+        const size_t prefix = plan->staging_prefix_bytes;
+        uint8_t* ws_base = static_cast<uint8_t*>(workspace);
+
+        if (N <= 32u && prefix == 0u && R > 0u && plan->codec) [[likely]] {
+            return recover_plan_small32(plan, shard_bytes, shards, erased, recover_all,
+                                        prevalidated, workspace, ws_base, workspace_bytes, req_ws);
+        }
+
         uint32_t erased_orig = 0u;
         uint32_t erased_rec = 0u;
         rc = validate_recover_unified(plan, shard_bytes, shards, erased, recover_all, prevalidated,
@@ -2676,8 +2907,6 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_recover(const CheetahPlan* plan,
             return CHEETAH_SUCCESS;
         }
 
-        const size_t prefix = plan->staging_prefix_bytes;
-        uint8_t* ws_base = static_cast<uint8_t*>(workspace);
         if (prefix == 0u) {
             return recover_plan_small80(
                 plan, shard_bytes, shards, erased, recover_all, ws_base, workspace_bytes);

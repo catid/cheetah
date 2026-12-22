@@ -36,6 +36,29 @@ inline bool r0_should_use_nt_force_only(size_t shard_bytes,
     return (nt_policy == 2u) && (shard_bytes >= size_t{64u});
 }
 
+inline bool r0_should_use_nt_single_pass(uint32_t num_src,
+                                         size_t shard_bytes,
+                                         size_t hw_l3_per_ccd,
+                                         PinnedThreadPool* pool,
+                                         uint8_t nt_policy,
+                                         uint32_t src_batch_cap) noexcept {
+    if (nt_policy == 1u) return false;
+    if (nt_policy == 2u) return shard_bytes >= size_t{64u};
+    if (num_src > src_batch_cap || shard_bytes < size_t{262144u}) return false;
+    const uint32_t eff_ccds =
+        (pool != nullptr && pool->num_threads() > 1u)
+            ? std::max<uint32_t>(1u, pool->num_active_ccds())
+            : 1u;
+    const uint64_t per_ccd =
+        (hw_l3_per_ccd >= (1ULL << 20)) ? static_cast<uint64_t>(hw_l3_per_ccd) : (32ULL << 20);
+    const uint64_t team_l3_bytes =
+        (static_cast<uint64_t>(eff_ccds) > std::numeric_limits<uint64_t>::max() / per_ccd)
+            ? std::numeric_limits<uint64_t>::max()
+            : static_cast<uint64_t>(eff_ccds) * per_ccd;
+    const uint64_t working_shards = static_cast<uint64_t>(num_src) + 1ULL;
+    return static_cast<uint64_t>(shard_bytes) > (team_l3_bytes / working_shards);
+}
+
 inline bool r0_should_use_nt(uint32_t N,
                              size_t shard_bytes,
                              size_t hw_l3_per_ccd,
@@ -1665,15 +1688,17 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
     }
 
     const size_t cb = cfg_.chunk_bytes;
-    const bool use_nt_force = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy);
+    [[maybe_unused]] const bool use_nt_force = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy);
     if (is_raid5_fastpath_) {
+        const bool use_nt_r5 = r0_should_use_nt_single_pass(
+            cfg_.K, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy, kSourceBatch);
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 for (uint32_t jb = 0; jb < cfg_.K; jb += kSourceBatch) {
                     const uint32_t jcnt = std::min(kSourceBatch, cfg_.K - jb);
                     raid5_xor_stripe(parity_shards[0], data_shards + jb, jcnt, off + sub, slen,
-                                     jb == 0, use_nt_force && (jb + jcnt == cfg_.K));
+                                     jb == 0, use_nt_r5 && (jb + jcnt == cfg_.K));
                 }
             }
         });
@@ -1742,15 +1767,17 @@ CodecStatus Regime0DirectGF256::encode_prevalidated(const uint8_t* const* data_u
         return CodecStatus::Ok;
     }
     const size_t cb = cfg_.chunk_bytes;
-    const bool use_nt_force = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy);
+    [[maybe_unused]] const bool use_nt_force = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy);
     if (is_raid5_fastpath_) {
+        const bool use_nt_r5 = r0_should_use_nt_single_pass(
+            cfg_.K, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy, kSourceBatch);
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 for (uint32_t jb = 0; jb < cfg_.K; jb += kSourceBatch) {
                     const uint32_t jcnt = std::min(kSourceBatch, cfg_.K - jb);
                     raid5_xor_stripe(par_u8[0], data_u8 + jb, jcnt, off + sub, slen, jb == 0,
-                                     use_nt_force && (jb + jcnt == cfg_.K));
+                                     use_nt_r5 && (jb + jcnt == cfg_.K));
                 }
             }
         });
@@ -1809,6 +1836,92 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool,
                                        DecodeMode mode) const {
+    if ((pool == nullptr || pool->num_threads() <= 1u) &&
+        valid_ && shards && erased_mask &&
+        cfg_.N <= 32u && cfg_.M >= 3u && cfg_.M <= 8u &&
+        !is_raid5_fastpath_ && !is_raid6_fastpath_ &&
+        (mode == DecodeMode::RecoverDataOnly || mode == DecodeMode::RecoverAllErased)) [[likely]] {
+        const size_t req_ws = Regime0DirectGF256::workspace_bytes(shard_bytes);
+        if (req_ws != kWorkspaceOverflow && workspace.capacity_bytes() >= req_ws &&
+            (req_ws == 0u || (workspace.data() && is_aligned64_ptr(workspace.data())))) [[likely]] {
+            const bool recover_all = (mode == DecodeMode::RecoverAllErased);
+            uint32_t erased_data[8];
+            uint32_t surv_data[32];
+            uint32_t surv_parity[8];
+            uint32_t ed = 0u, sd = 0u, ep = 0u, sp = 0u;
+            for (uint32_t i = 0u; i < cfg_.K; ++i) {
+                if (!shards[i]) return CodecStatus::InvalidArguments;
+                if (erased_mask[i] != 0u) {
+                    if (ed >= cfg_.M) return CodecStatus::TooManyErasures;
+                    erased_data[ed++] = i;
+                } else {
+                    surv_data[sd++] = i;
+                }
+            }
+            for (uint32_t r = 0u; r < cfg_.M; ++r) {
+                const uint32_t idx = cfg_.K + r;
+                if (erased_mask[idx] != 0u) {
+                    if (ed + ep >= cfg_.M) return CodecStatus::TooManyErasures;
+                    if (recover_all && !shards[idx]) return CodecStatus::InvalidArguments;
+                    ++ep;
+                } else {
+                    if (!shards[idx]) return CodecStatus::InvalidArguments;
+                    surv_parity[sp++] = r;
+                }
+            }
+            if (sp < ed) return CodecStatus::TooManyErasures;
+            if (ed + ep == 0u || shard_bytes == 0u || (!recover_all && ed == 0u)) {
+                return CodecStatus::Ok;
+            }
+            const size_t cb = cfg_.chunk_bytes;
+            if (ed == 1u && (!recover_all || ep == 0u) && row0_ones_ && surv_parity[0] == 0u) {
+                const uint32_t ea = erased_data[0];
+                const bool use_nt_ed1 = r0_should_use_nt_single_pass(
+                    sd + 1u, shard_bytes, hw_l3_bytes_per_ccd_, nullptr, cfg_.nt_policy, kSourceBatch);
+                if (sd == 0u) {
+                    copy_buf_to_stripe(shards[ea], shards[cfg_.K], shard_bytes, use_nt_ed1);
+                } else {
+                    const uint8_t* s_ptrs[32];
+                    for (uint32_t c = 0u; c < sd; ++c) s_ptrs[c] = shards[surv_data[c]];
+                    s_ptrs[sd] = shards[cfg_.K];
+                    const uint32_t scnt = sd + 1u;
+                    for (size_t sub = 0u; sub < shard_bytes; sub += cb) {
+                        const size_t slen = std::min(cb, shard_bytes - sub);
+                        raid5_xor_stripe(shards[ea], s_ptrs, scnt, sub, slen, true, use_nt_ed1);
+                    }
+                }
+                return CodecStatus::Ok;
+            }
+            const uint32_t ep_regen = recover_all ? ep : 0u;
+            const uint32_t total_dst = ed + ep_regen;
+            if (ed > 0u && !(ed == 2u && row0_ones_ && surv_parity[0] == 0u) &&
+                sd > 0u && total_dst <= 8u && is_norm_cauchy_ && ep_regen == 0u) [[likely]] {
+                alignas(64) uint8_t merged_mat[8u * 32u];
+                if (gf256_build_cauchy_merged_repair_gfni(
+                        merged_mat, erased_data, ed, surv_data, sd, surv_parity, cfg_.K)) [[likely]] {
+                    const uint8_t* m_src[32];
+                    for (uint32_t c = 0u; c < sd; ++c) m_src[c] = shards[surv_data[c]];
+                    for (uint32_t a = 0u; a < ed; ++a) m_src[sd + a] = shards[cfg_.K + surv_parity[a]];
+                    uint8_t* m_dst[8];
+                    for (uint32_t b = 0u; b < ed; ++b) m_dst[b] = shards[erased_data[b]];
+                    bool m_row0_ones = true;
+                    for (uint32_t j = 0u; j < cfg_.K; ++j) {
+                        if (merged_mat[j] != 1u) { m_row0_ones = false; break; }
+                    }
+                    bool m_col0_ones = true;
+                    for (uint32_t r = 0u; r < ed; ++r) {
+                        if (merged_mat[static_cast<size_t>(r) * cfg_.K] != 1u) { m_col0_ones = false; break; }
+                    }
+                    const bool use_nt = r0_should_use_nt(
+                        cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, nullptr, cfg_.nt_policy);
+                    gf256_matmul_dispatch_range(
+                        m_dst, ed, m_src, cfg_.K, merged_mat, 0u, shard_bytes, cb,
+                        m_row0_ones, m_col0_ones, use_nt);
+                    return CodecStatus::Ok;
+                }
+            }
+        }
+    }
     return exec_repair_main(shards, erased_mask, shard_bytes, workspace, pool, mode);
 }
 
@@ -1893,7 +2006,8 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_main(uint8_t* const
         for (uint32_t i = 0; i < cfg_.N; ++i) {
             if (i != target) srcs_buf[scnt++] = shards[i];
         }
-        const bool use_nt = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy);
+        const bool use_nt = r0_should_use_nt_single_pass(
+            scnt, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy, kSourceBatch);
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
@@ -2121,8 +2235,8 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_gen(uint8_t* const*
     bool parity_regenerated = false;
     const bool use_nt =
         r0_should_use_nt(cfg_.N, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy);
-    const bool use_nt_data = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy) &&
-                             !(mode == DecodeMode::RecoverAllErased && ep > 0u);
+    const bool no_ep_regen = !(mode == DecodeMode::RecoverAllErased && ep > 0u);
+    const bool use_nt_data = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy) && no_ep_regen;
 
     if (ed > 0) {
         if (sp < ed) {
@@ -2132,10 +2246,14 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_gen(uint8_t* const*
 
         if (ed == 1u) {
             const uint32_t ea = erased_data[0];
+            const bool use_nt_ed1 =
+                r0_should_use_nt_single_pass(sd + 1u, shard_bytes, hw_l3_bytes_per_ccd_, pool,
+                                             cfg_.nt_policy, kSourceBatch) &&
+                no_ep_regen;
             if (row0_ones && surv_parity[0] == 0u) {
                 if (sd == 0u) {
                     run_stripe_parallel(1u, shard_bytes, pool, [&](size_t off, size_t len) {
-                        copy_buf_to_stripe(shards[ea] + off, shards[cfg_.K] + off, len, use_nt_data);
+                        copy_buf_to_stripe(shards[ea] + off, shards[cfg_.K] + off, len, use_nt_ed1);
                     });
                 } else {
                     for (uint32_t c = 0u; c < sd; ++c) srcs_buf[c] = shards[surv_data[c]];
@@ -2147,7 +2265,7 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_gen(uint8_t* const*
                             for (uint32_t jb = 0u; jb < scnt; jb += kSourceBatch) {
                                 const uint32_t jcnt = std::min(kSourceBatch, scnt - jb);
                                 raid5_xor_stripe(shards[ea], srcs_buf + jb, jcnt, off + sub, slen,
-                                                 jb == 0u, use_nt_data && (jb + jcnt == scnt));
+                                                 jb == 0u, use_nt_ed1 && (jb + jcnt == scnt));
                             }
                         }
                     });
@@ -2170,7 +2288,7 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_gen(uint8_t* const*
                 run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
                     gf256_matmul_dispatch_range(dst1, 1u, srcs_buf, scnt, coefs_buf, off, len, cb,
                                                 /*row0_is_ones=*/false, /*col0_is_ones=*/false,
-                                                /*nt_store=*/use_nt_data);
+                                                /*nt_store=*/use_nt_ed1);
                 });
                 handled_fast = true;
             }
@@ -3198,15 +3316,17 @@ CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
     }
 
     const size_t cb = cfg_.chunk_bytes;
-    const bool use_nt_force = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy);
+    [[maybe_unused]] const bool use_nt_force = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy);
     if (is_raid5_fastpath_) {
+        const bool use_nt_r5 = r0_should_use_nt_single_pass(
+            cfg_.K, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy, kSourceBatch);
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 for (uint32_t jb = 0; jb < cfg_.K; jb += kSourceBatch) {
                     const uint32_t jcnt = std::min(kSourceBatch, cfg_.K - jb);
                     raid5_xor_stripe(parity_shards[0], data_shards + jb, jcnt, off + sub, slen,
-                                     jb == 0, use_nt_force && (jb + jcnt == cfg_.K));
+                                     jb == 0, use_nt_r5 && (jb + jcnt == cfg_.K));
                 }
             }
         });
@@ -3243,15 +3363,17 @@ CodecStatus Regime0DirectGF65536::encode_prevalidated(const uint8_t* const* data
         return CodecStatus::Ok;
     }
     const size_t cb = cfg_.chunk_bytes;
-    const bool use_nt_force = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy);
+    [[maybe_unused]] const bool use_nt_force = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy);
     if (is_raid5_fastpath_) {
+        const bool use_nt_r5 = r0_should_use_nt_single_pass(
+            cfg_.K, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy, kSourceBatch);
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
                 for (uint32_t jb = 0; jb < cfg_.K; jb += kSourceBatch) {
                     const uint32_t jcnt = std::min(kSourceBatch, cfg_.K - jb);
                     raid5_xor_stripe(par_u8[0], data_u8 + jb, jcnt, off + sub, slen, jb == 0,
-                                     use_nt_force && (jb + jcnt == cfg_.K));
+                                     use_nt_r5 && (jb + jcnt == cfg_.K));
                 }
             }
         });
@@ -3366,7 +3488,8 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF65536::exec_repair_main(uint8_t* con
         for (uint32_t i = 0; i < cfg_.N; ++i) {
             if (i != target) srcs_buf[scnt++] = shards[i];
         }
-        const bool use_nt = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy);
+        const bool use_nt = r0_should_use_nt_single_pass(
+            scnt, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy, kSourceBatch);
         run_stripe_parallel(cfg_.K, shard_bytes, pool, [&](size_t off, size_t len) {
             for (size_t sub = 0; sub < len; sub += cb) {
                 const size_t slen = std::min(cb, len - sub);
@@ -4509,7 +4632,8 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
         case DirectDataExecKind::Row0SingleXor: {
             const uint32_t ea = plan.desc.erased_data_indices[0];
             const bool use_nt_d =
-                r0_should_use_nt_force_only(shard_bytes, self->cfg_.nt_policy) &&
+                r0_should_use_nt_single_pass(K, shard_bytes, self->hw_l3_bytes_per_ccd_, pool,
+                                             self->cfg_.nt_policy, kSourceBatch) &&
                 (pay->par_kind == DirectParExecKind::None);
             if (sd == 0u) {
                 const uint32_t src_idx = plan.desc.selected_survivor_indices[0];
@@ -5111,7 +5235,8 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
         case DirectDataExecKind::Row0SingleXor: {
             const uint32_t ea = plan.desc.erased_data_indices[0];
             const bool use_nt_d =
-                r0_should_use_nt_force_only(shard_bytes, self->cfg_.nt_policy) &&
+                r0_should_use_nt_single_pass(K, shard_bytes, self->hw_l3_bytes_per_ccd_, pool,
+                                             self->cfg_.nt_policy, kSourceBatch) &&
                 (pay->par_kind == DirectParExecKind::None);
             if (sd == 0u) {
                 const uint32_t src_idx = plan.desc.selected_survivor_indices[0];

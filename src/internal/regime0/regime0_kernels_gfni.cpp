@@ -354,6 +354,14 @@ CHEETAH_NOINLINE void copy_shard_avx2(uint8_t* dst, const uint8_t* src, size_t b
     }
 }
 
+static CHEETAH_NOINLINE void raid5_xor_stripe_core(uint8_t* __restrict dst,
+                                                   const uint8_t* const* __restrict srcs,
+                                                   uint32_t num_src,
+                                                   size_t offset,
+                                                   size_t len,
+                                                   bool first_batch,
+                                                   bool nt_store) noexcept;
+
 CHEETAH_NOINLINE void raid5_xor_stripe(uint8_t* __restrict dst,
                                                 const uint8_t* const* __restrict srcs,
                                                 uint32_t num_src,
@@ -365,16 +373,26 @@ CHEETAH_NOINLINE void raid5_xor_stripe(uint8_t* __restrict dst,
         if (first_batch && len > 0) std::memset(dst + offset, 0, len);
         return;
     }
-    if (num_src > 8u && len >= 1024u &&
+    if (!nt_store && num_src > 8u && len >= 1024u &&
         matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3])) [[unlikely]] {
         for (uint32_t jb = 0u; jb < num_src; ) {
             const uint32_t jcnt = min_u32(8u, num_src - jb);
-            raid5_xor_stripe(dst, srcs + jb, jcnt, offset, len, first_batch && (jb == 0u),
-                             nt_store && (jb + jcnt == num_src));
+            raid5_xor_stripe_core(dst, srcs + jb, jcnt, offset, len, first_batch && (jb == 0u),
+                                  false);
             jb += jcnt;
         }
         return;
     }
+    raid5_xor_stripe_core(dst, srcs, num_src, offset, len, first_batch, nt_store);
+}
+
+static CHEETAH_NOINLINE void raid5_xor_stripe_core(uint8_t* __restrict dst,
+                                                   const uint8_t* const* __restrict srcs,
+                                                   uint32_t num_src,
+                                                   size_t offset,
+                                                   size_t len,
+                                                   bool first_batch,
+                                                   bool nt_store) noexcept {
     const bool use_nt64 = nt_store && (((reinterpret_cast<uintptr_t>(dst) + offset) & size_t{63u}) == 0u);
 
     size_t pos = 0;

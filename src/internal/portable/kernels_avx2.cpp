@@ -22,6 +22,12 @@ void gf8_mac_rmw_4out_avx2(uint8_t* const dsts[4], uint32_t num_dst,
         dsts, num_dst, srcs, num_src, row_major_mat, row0_is_ones, len);
 }
 
+void gf8_mac_rmw_1src_8out_avx2(uint8_t* const dsts[8], uint32_t num_dst,
+                                const uint8_t* src, const uint8_t* src_xor,
+                                const uint8_t* coeffs, bool row0_is_ones, size_t len) noexcept {
+    Avx2LutOps::gf8_mac_rmw_1src_8out(dsts, num_dst, src, src_xor, coeffs, row0_is_ones, len);
+}
+
 }  // namespace cheetah_core::portable
 
 namespace cheetah_core::shard_ec {

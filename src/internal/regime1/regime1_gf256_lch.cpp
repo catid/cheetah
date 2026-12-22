@@ -3779,17 +3779,15 @@ struct Regime1GF256LCH::Impl {
 #endif
             const bool eff_nt = allow_nt && effective_nt_for(shard_bytes, pool) &&
                                 all_ptrs_aligned64_at(parity_shards, M, 0u, nullptr);
-            const size_t strip1p = (chunk_bytes > 0u && chunk_bytes <= 4096u)
+            const size_t strip_cap1p = (M <= 4u) ? size_t{4096u} : size_t{2048u};
+            const size_t strip1p = (chunk_bytes > 0u && chunk_bytes <= strip_cap1p)
                                        ? static_cast<size_t>(chunk_bytes)
-                                       : size_t{4096u};
+                                       : strip_cap1p;
             auto eval_range = [&](size_t off, size_t len) noexcept {
-                if (has_col_lch_mat_ && !eff_nt) {
-                    for (size_t sub = 0u; sub < len; sub += strip1p) {
-                        const size_t take = std::min(strip1p, len - sub);
-                        r0_kns_lch::gf256_encode_1pass_pretransposed(
-                            parity_shards, M, data_shards, K, lch_col_mat_,
-                            off + sub, take, lch_row0_ones_, lch_col0_ones_);
-                    }
+                if (has_col_lch_mat_ && !eff_nt && len <= size_t{4096u}) {
+                    r0_kns_lch::gf256_encode_1pass_pretransposed(
+                        parity_shards, M, data_shards, K, lch_col_mat_,
+                        off, len, lch_row0_ones_, lch_col0_ones_);
                 } else {
                     r0_kns_lch::gf256_matmul_dispatch_range(
                         parity_shards, M, data_shards, K, lch_row_mat_,
@@ -5383,7 +5381,7 @@ struct Regime1GF256LCH::Impl {
                                                            uint32_t e_d,
                                                            size_t off,
                                                            size_t len) const {
-        if (bws.hoisted_small) [[likely]] {
+        if (bws.hoisted_small && bws.bp.num_grps > 1u) {
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
             namespace r0_kns_bary = cheetah_core::r0_avx512_gfni;
 #else
@@ -5393,6 +5391,12 @@ struct Regime1GF256LCH::Impl {
                 bws.dsts, e_d, bws.surv_ptrs_small, bws.s_pos, bws.coeffs_small,
                 off, len, bws.eff_strip, /*row0_is_ones=*/false, /*col0_is_ones=*/false,
                 bws.eff_nt);
+            return;
+        }
+        if (bws.hoisted_small && bws.bp.num_grps == 1u && bws.s_pos <= bws.sb_step) [[likely]] {
+            dispatch_bary_group_gf8(bws.dsts, bws.bp.gn[0], bws.surv_ptrs_small, bws.coeffs_small,
+                                    bws.s_pos, off, len, true, bws.eff_nt);
+            if (bws.eff_nt) sfence_x86();
             return;
         }
         const uint8_t* b_srcs[16];
@@ -5453,7 +5457,7 @@ struct Regime1GF256LCH::Impl {
         uint8_t* log_N = cur;
         cur += align64(static_cast<size_t>(kMaxBaryE) * sizeof(uint8_t));
         static_assert(sizeof(R1BaryOneshotWs) <= size_t{2048u}, "R1BaryOneshotWs fits in bary_meta");
-        auto* bws = new (static_cast<void*>(cur)) R1BaryOneshotWs{};
+        auto* bws = new (static_cast<void*>(cur)) R1BaryOneshotWs;
         bws->surv_log_D = surv_log_D;
         bws->surv_slots = surv_slots;
         bws->log_N = log_N;
@@ -5503,29 +5507,45 @@ struct Regime1GF256LCH::Impl {
         uint8_t* coeffs_small = bws->coeffs_small;
         const bool hoisted_small = (s_pos <= 32u);
         if (hoisted_small) {
-            for (uint32_t s = 0u; s < s_pos; ++s) {
-                const uint32_t slot = surv_slots[s];
-                const uint32_t cs = coord_of_shard(slot);
-                surv_ptrs_small[s] = shards[slot];
-                const uint32_t inv_ld = kModulus8 - surv_log_D[s];
-                for (uint32_t m = 0u; m < e_d; ++m) {
-                    const uint32_t lg = static_cast<uint32_t>(log_N[m]) + inv_ld +
-                                        (kModulus8 - subspace_log[c_erased[m] ^ cs]);
-                    coeffs_small[static_cast<size_t>(m) * s_pos + s] =
-                        kGF256Tables.exp_table[mod_255_u32(lg)];
+            if (bp.num_grps > 1u) {
+                for (uint32_t s = 0u; s < s_pos; ++s) {
+                    const uint32_t slot = surv_slots[s];
+                    const uint32_t cs = coord_of_shard(slot);
+                    surv_ptrs_small[s] = shards[slot];
+                    const uint32_t inv_ld = kModulus8 - surv_log_D[s];
+                    for (uint32_t m = 0u; m < e_d; ++m) {
+                        const uint32_t lg = static_cast<uint32_t>(log_N[m]) + inv_ld +
+                                            (kModulus8 - subspace_log[c_erased[m] ^ cs]);
+                        coeffs_small[static_cast<size_t>(m) * s_pos + s] =
+                            kGF256Tables.exp_table[mod_255_u32(lg)];
+                    }
+                }
+            } else {
+                for (uint32_t s = 0u; s < s_pos; ++s) {
+                    const uint32_t slot = surv_slots[s];
+                    const uint32_t cs = coord_of_shard(slot);
+                    surv_ptrs_small[s] = shards[slot];
+                    for (uint32_t gi = 0u; gi < bp.num_grps; ++gi) {
+                        compute_bary_group_coeffs(
+                            cs, surv_log_D[s], c_erased, log_N,
+                            bp.goff[gi], bp.goff[gi] + bp.gn[gi],
+                            coeffs_small + static_cast<size_t>(s_pos) * bp.cbyte_off[gi] +
+                                static_cast<size_t>(s) * bp.gstride[gi]);
+                    }
                 }
             }
         }
 
         const size_t strip_cap = (e_d <= 4u) ? size_t{4096u} : size_t{2048u};
         const size_t strip = std::min(shard_bytes, strip_cap) & ~size_t(63u);
+        const bool eff_nt = (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u)
+                                ? false
+                                : effective_nt_for(shard_bytes, pool);
         bws->s_pos = s_pos;
         bws->sb_step = (s_pos <= 16u) ? 16u : 8u;
         bws->eff_strip = std::max<size_t>(64u, strip);
         bws->hoisted_small = hoisted_small;
-        bws->eff_nt = (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u)
-                          ? false
-                          : effective_nt_for(shard_bytes, pool);
+        bws->eff_nt = eff_nt;
         return bws;
     }
 
@@ -8307,9 +8327,16 @@ struct Regime1GF256LCH::Impl {
         const auto& surv_idx = plan.desc.selected_survivor_indices;
         const Bary84Plan bp = make_bary84_plan(ed);
         const uint32_t sb_step = (K <= 16u) ? 16u : 8u;
-        uint8_t* dsts[kMaxBaryE] = {};
+        uint8_t* dsts[kMaxBaryE];
         for (uint32_t m = 0u; m < ed; ++m) dsts[m] = shards[plan.desc.erased_data_indices[m]];
         const uint8_t* b_srcs[16];
+        if (bp.num_grps == 1u && K <= sb_step) [[likely]] {
+            for (uint32_t u = 0u; u < K; ++u) b_srcs[u] = shards[surv_idx[u]];
+            dispatch_bary_group_gf8(dsts, bp.gn[0], b_srcs, pay.bary_group_coeffs.data(),
+                                    K, off, len, true, eff_nt);
+            if (eff_nt) sfence_x86();
+            return;
+        }
         for (size_t sub = 0u; sub < len; sub += eff_strip) {
             const size_t slen = std::min(eff_strip, len - sub);
             for (uint32_t sb = 0u; sb < K; sb += sb_step) {

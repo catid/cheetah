@@ -2764,6 +2764,72 @@ struct Regime2BTowerLCH::Impl {
                                    uint32_t in_lim,
                                    uint8_t ptr_load_mode = 0u) const noexcept {
         if (in_lim == 0u || q > 16u) return;
+        if (q == 0u) {
+            ifft_leaf_from_ptrs(dst, base_ptrs, skip_mask, valid_count, local_off,
+                                byte_off, 0u, shift, stride, 0u, false, false, ptr_load_mode);
+            return;
+        }
+        if (q <= 6u && in_lim >= (uint32_t{1} << q)) [[likely]] {
+            uint32_t step0 = 1u;
+            bool f4_0 = false, sub_0 = false;
+            choose_step(q, shift, step0, f4_0, sub_0);
+            if (q == step0) {
+                ifft_leaf_from_ptrs(dst, base_ptrs, skip_mask, valid_count, local_off,
+                                    byte_off, q, shift, stride, step0, f4_0, sub_0, ptr_load_mode);
+                return;
+            }
+            const uint32_t q1 = q - step0;
+            const uint32_t sz1 = uint32_t{1} << q1;
+            const uint32_t n1 = uint32_t{1} << step0;
+            for (uint32_t s1 = 0u; s1 < n1; ++s1) {
+                uint8_t* d1 = dst + static_cast<size_t>(s1 * sz1) * stride;
+                const uint32_t lo1 = local_off + s1 * sz1;
+                const uint32_t sh1 = shift + s1 * sz1;
+                uint32_t step1 = 1u;
+                bool f4_1 = false, sub_1 = false;
+                choose_step(q1, sh1, step1, f4_1, sub_1);
+                if (q1 == step1) {
+                    ifft_leaf_from_ptrs(d1, base_ptrs, skip_mask, valid_count, lo1,
+                                        byte_off, q1, sh1, stride, step1, f4_1, sub_1, ptr_load_mode);
+                } else {
+                    const uint32_t q2 = q1 - step1;
+                    const uint32_t sz2 = uint32_t{1} << q2;
+                    const uint32_t n2 = uint32_t{1} << step1;
+                    for (uint32_t s2 = 0u; s2 < n2; ++s2) {
+                        uint8_t* d2 = d1 + static_cast<size_t>(s2 * sz2) * stride;
+                        const uint32_t lo2 = lo1 + s2 * sz2;
+                        const uint32_t sh2 = sh1 + s2 * sz2;
+                        uint32_t step2 = 1u;
+                        bool f4_2 = false, sub_2 = false;
+                        choose_step(q2, sh2, step2, f4_2, sub_2);
+                        if (q2 == step2) {
+                            ifft_leaf_from_ptrs(d2, base_ptrs, skip_mask, valid_count, lo2,
+                                                byte_off, q2, sh2, stride, step2, f4_2, sub_2,
+                                                ptr_load_mode);
+                        } else {
+                            const uint32_t q3 = q2 - step2;
+                            const uint32_t sz3 = uint32_t{1} << q3;
+                            const uint32_t n3 = uint32_t{1} << step2;
+                            for (uint32_t s3 = 0u; s3 < n3; ++s3) {
+                                uint8_t* d3 = d2 + static_cast<size_t>(s3 * sz3) * stride;
+                                const uint32_t lo3 = lo2 + s3 * sz3;
+                                const uint32_t sh3 = sh2 + s3 * sz3;
+                                uint32_t step3 = 1u;
+                                bool f4_3 = false, sub_3 = false;
+                                choose_step(q3, sh3, step3, f4_3, sub_3);
+                                ifft_leaf_from_ptrs(d3, base_ptrs, skip_mask, valid_count, lo3,
+                                                    byte_off, q3, sh3, stride, step3, f4_3, sub_3,
+                                                    ptr_load_mode);
+                            }
+                            exec_top_ifft_step(d2, q2, sh2, stride, step2, f4_2, sub_2);
+                        }
+                    }
+                    exec_top_ifft_step(d1, q1, sh1, stride, step1, f4_1, sub_1);
+                }
+            }
+            exec_top_ifft_step(dst, q, shift, stride, step0, f4_0, sub_0);
+            return;
+        }
         struct Frame {
             uint8_t* dst;
             uint32_t local_off;

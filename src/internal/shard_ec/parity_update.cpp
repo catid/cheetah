@@ -675,7 +675,7 @@ CHEETAH_NOINLINE bool try_execute_bulk_panel_1src_gf8(const PuPanelExecCtx* c,
                                                       size_t t_hi) noexcept {
     if (t_lo >= t_hi || c->bulk_bytes == 0u || c->r_cnt == 0u || c->u_cnt != 1u ||
         c->desc->field_bits != 8u ||
-        !(c->isa_tier == 4u || c->isa_tier == 6u || c->isa_tier == 7u)) {
+        !(c->isa_tier == 3u || c->isa_tier == 4u || c->isa_tier == 6u || c->isa_tier == 7u)) {
         return false;
     }
     const size_t off_begin = t_lo * kUpdateTileBytes;
@@ -698,26 +698,28 @@ CHEETAH_NOINLINE bool try_execute_bulk_panel_1src_gf8(const PuPanelExecCtx* c,
             if (detail_pu_leaf::pu_kt_or_reduce(*c->kt, base_a + pos, tile4k) == 0u) {
                 continue;
             }
-            const uint8_t* src1[1] = {base_a + pos};
-            for (uint32_t rl = 0u; rl < c->r_cnt; rl += 4u) {
-                const uint32_t r_take = std::min<uint32_t>(4u, c->r_cnt - rl);
+            for (uint32_t rl = 0u; rl < c->r_cnt; rl += 8u) {
+                const uint32_t r_take = std::min<uint32_t>(8u, c->r_cnt - rl);
                 const uint32_t r = c->r_lo + rl;
-                uint8_t* dsts4[4] = {nullptr, nullptr, nullptr, nullptr};
-                uint8_t coeffs4[4] = {};
+                uint8_t* dsts8[8] = {};
+                uint8_t coeffs8[8] = {};
                 for (uint32_t k = 0u; k < r_take; ++k) {
-                    dsts4[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + pos;
-                    coeffs4[k] = static_cast<uint8_t>(c->coeff_panel[rl + k]);
+                    dsts8[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + pos;
+                    coeffs8[k] = static_cast<uint8_t>(c->coeff_panel[rl + k]);
                 }
                 const bool r0_ones = (c->row0_is_ones && c->r_lo == 0u && rl == 0u);
-                detail_pu_leaf::pu_gf8_mac_rmw_4out(
-                    c->isa_tier, *c->kt, dsts4, r_take,
-                    src1, 1u, coeffs4, r0_ones, tile4k);
+                detail_pu_leaf::pu_gf8_mac_rmw_1src_8out(
+                    c->isa_tier, *c->kt, dsts8, r_take, base_a + pos, nullptr, coeffs8, r0_ones, tile4k);
             }
         }
         return true;
     }
 
-    constexpr size_t max_coalesce = size_t{32768u};
+    const size_t max_coalesce =
+        (c->isa_tier == 3u &&
+         (static_cast<size_t>(c->r_cnt) + (is_rep ? 2u : 1u)) * worker_bytes > size_t{786432u})
+            ? kUpdateTileBytes
+            : size_t{32768u};
     size_t pos = off_begin;
     while (pos < off_end) {
         const size_t tile4k = std::min<size_t>(kUpdateTileBytes, off_end - pos);

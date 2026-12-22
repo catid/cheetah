@@ -17648,6 +17648,11 @@ CHEETAH_NOINLINE void pu_gf8_mac_rmw_1src_8out(uint32_t isa_tier,
             dsts, num_dst, src, src_xor, coeffs, row0_is_ones, len);
         return;
     }
+    if (isa_tier == 3u) {
+        portable::gf8_mac_rmw_1src_8out_avx2(
+            dsts, num_dst, src, src_xor, coeffs, row0_is_ones, len);
+        return;
+    }
 #endif
     if (src_xor != nullptr) {
         uint8_t xor_stage[64];

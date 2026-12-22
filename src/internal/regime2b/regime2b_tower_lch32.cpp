@@ -2451,6 +2451,10 @@ struct Regime2BTowerLCH32::Impl {
                                       uint32_t root_shift,
                                       size_t stride) const noexcept {
         if (root_q == 0u || root_q > kMaxPhiLCH32Dim) return;
+        if (root_q < 2u || static_cast<size_t>(uint32_t{1} << root_q) * stride <= kL1ResidentBytes) [[likely]] {
+            fft_rec_st_leaf(root_slab, root_q, root_shift, stride);
+            return;
+        }
         struct Task {
             uint32_t sub_idx;
             uint8_t q;
@@ -2602,6 +2606,10 @@ struct Regime2BTowerLCH32::Impl {
                                        uint32_t root_shift,
                                        size_t stride) const noexcept {
         if (root_q == 0u || root_q > kMaxPhiLCH32Dim) return;
+        if (root_q < 2u || static_cast<size_t>(uint32_t{1} << root_q) * stride <= kL1ResidentBytes) [[likely]] {
+            ifft_rec_st_leaf(root_slab, root_q, root_shift, stride);
+            return;
+        }
         struct Task {
             uint32_t sub_idx;
             uint8_t q;
