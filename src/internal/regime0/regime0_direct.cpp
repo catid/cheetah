@@ -1852,7 +1852,9 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
             for (uint32_t i = 0u; i < cfg_.K; ++i) {
                 if (!shards[i]) return CodecStatus::InvalidArguments;
                 if (erased_mask[i] != 0u) {
-                    if (ed >= cfg_.M) return CodecStatus::TooManyErasures;
+                    if (ed >= cfg_.M) {
+                        return exec_repair_main(shards, erased_mask, shard_bytes, workspace, pool, mode);
+                    }
                     erased_data[ed++] = i;
                 } else {
                     surv_data[sd++] = i;
@@ -1861,7 +1863,9 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
             for (uint32_t r = 0u; r < cfg_.M; ++r) {
                 const uint32_t idx = cfg_.K + r;
                 if (erased_mask[idx] != 0u) {
-                    if (ed + ep >= cfg_.M) return CodecStatus::TooManyErasures;
+                    if (ed + ep >= cfg_.M) {
+                        return exec_repair_main(shards, erased_mask, shard_bytes, workspace, pool, mode);
+                    }
                     if (recover_all && !shards[idx]) return CodecStatus::InvalidArguments;
                     ++ep;
                 } else {
@@ -3316,7 +3320,6 @@ CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
     }
 
     const size_t cb = cfg_.chunk_bytes;
-    [[maybe_unused]] const bool use_nt_force = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy);
     if (is_raid5_fastpath_) {
         const bool use_nt_r5 = r0_should_use_nt_single_pass(
             cfg_.K, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy, kSourceBatch);
@@ -3363,7 +3366,6 @@ CodecStatus Regime0DirectGF65536::encode_prevalidated(const uint8_t* const* data
         return CodecStatus::Ok;
     }
     const size_t cb = cfg_.chunk_bytes;
-    [[maybe_unused]] const bool use_nt_force = r0_should_use_nt_force_only(shard_bytes, cfg_.nt_policy);
     if (is_raid5_fastpath_) {
         const bool use_nt_r5 = r0_should_use_nt_single_pass(
             cfg_.K, shard_bytes, hw_l3_bytes_per_ccd_, pool, cfg_.nt_policy, kSourceBatch);

@@ -1652,61 +1652,92 @@ struct Avx2LutOps {
         constexpr int kMulRows = Rows - kMulStart;
         static_assert(Rows >= 1 && kMulRows <= 5, "<= 15 YMMs live -> 0 spills");
         const __m256i mask_0f = _mm256_set1_epi8(0x0F);
-        __m256i t_lo[(kMulRows > 0) ? kMulRows : 1];
-        __m256i t_hi[(kMulRows > 0) ? kMulRows : 1];
-        if constexpr (kMulRows > 0) {
-            for (int m = 0; m < kMulRows; ++m) {
-                const uint8_t c = coeffs[kMulStart + m];
-                t_lo[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].lo);
-                t_hi[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].hi);
-            }
-        }
         size_t pos = 0u;
         if constexpr (kMulRows <= 4) {
-            for (; pos + 64u <= len; pos += 64u) {
+            if (len >= 64u) {
+                __m256i t_lo[(kMulRows > 0) ? kMulRows : 1];
+                __m256i t_hi[(kMulRows > 0) ? kMulRows : 1];
+                if constexpr (kMulRows > 0) {
+                    for (int m = 0; m < kMulRows; ++m) {
+                        const uint8_t c = coeffs[kMulStart + m];
+                        t_lo[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].lo);
+                        t_hi[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].hi);
+                    }
+                }
+                for (; pos + 64u <= len; pos += 64u) {
+                    __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos));
+                    __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos + 32u));
+                    if constexpr (HasXorSrc) {
+                        x0 = _mm256_xor_si256(x0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos)));
+                        x1 = _mm256_xor_si256(x1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos + 32u)));
+                    }
+                    if constexpr (Row0Ones) {
+                        uint8_t* __restrict d0 = dsts[0] + pos;
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0),
+                            _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0)), x0));
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + 32u),
+                            _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + 32u)), x1));
+                    }
+                    if constexpr (kMulRows > 0) {
+                        const __m256i lo0 = _mm256_and_si256(x0, mask_0f);
+                        const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
+                        const __m256i lo1 = _mm256_and_si256(x1, mask_0f);
+                        const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
+                        for (int m = 0; m < kMulRows; ++m) {
+                            uint8_t* __restrict dr = dsts[kMulStart + m] + pos;
+                            const __m256i p0 = _mm256_xor_si256(_mm256_shuffle_epi8(t_lo[m], lo0),
+                                                                _mm256_shuffle_epi8(t_hi[m], hi0));
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dr),
+                                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dr)), p0));
+                            const __m256i p1 = _mm256_xor_si256(_mm256_shuffle_epi8(t_lo[m], lo1),
+                                                                _mm256_shuffle_epi8(t_hi[m], hi1));
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dr + 32u),
+                                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dr + 32u)), p1));
+                        }
+                    }
+                }
+            }
+            if (pos + 32u <= len) {
                 __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos));
-                __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos + 32u));
                 if constexpr (HasXorSrc) {
                     x0 = _mm256_xor_si256(x0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos)));
-                    x1 = _mm256_xor_si256(x1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos + 32u)));
                 }
                 if constexpr (Row0Ones) {
                     uint8_t* __restrict d0 = dsts[0] + pos;
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0),
                         _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0)), x0));
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + 32u),
-                        _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + 32u)), x1));
                 }
                 if constexpr (kMulRows > 0) {
+                    const uint8_t* pc = avx2_pin_ptr(coeffs);
                     const __m256i lo0 = _mm256_and_si256(x0, mask_0f);
                     const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
-                    const __m256i lo1 = _mm256_and_si256(x1, mask_0f);
-                    const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
                     for (int m = 0; m < kMulRows; ++m) {
                         uint8_t* __restrict dr = dsts[kMulStart + m] + pos;
-                        const __m256i p0 = _mm256_xor_si256(_mm256_shuffle_epi8(t_lo[m], lo0),
-                                                            _mm256_shuffle_epi8(t_hi[m], hi0));
+                        const __m256i p0 = avx2_gf_mul_nibbles(lo0, hi0, pc[kMulStart + m]);
                         _mm256_storeu_si256(reinterpret_cast<__m256i*>(dr),
                             _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dr)), p0));
-                        const __m256i p1 = _mm256_xor_si256(_mm256_shuffle_epi8(t_lo[m], lo1),
-                                                            _mm256_shuffle_epi8(t_hi[m], hi1));
-                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dr + 32u),
-                            _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dr + 32u)), p1));
                     }
                 }
+                pos += 32u;
             }
-        }
-        for (; pos + 32u <= len; pos += 32u) {
-            __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos));
-            if constexpr (HasXorSrc) {
-                x0 = _mm256_xor_si256(x0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos)));
+        } else {
+            __m256i t_lo[kMulRows];
+            __m256i t_hi[kMulRows];
+            for (int m = 0; m < kMulRows; ++m) {
+                const uint8_t c = coeffs[kMulStart + m];
+                t_lo[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].lo);
+                t_hi[m] = avx2_broadcast_16B(kNibblePairTbl.entry[c].hi);
             }
-            if constexpr (Row0Ones) {
-                uint8_t* __restrict d0 = dsts[0] + pos;
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0),
-                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0)), x0));
-            }
-            if constexpr (kMulRows > 0) {
+            for (; pos + 32u <= len; pos += 32u) {
+                __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + pos));
+                if constexpr (HasXorSrc) {
+                    x0 = _mm256_xor_si256(x0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + pos)));
+                }
+                if constexpr (Row0Ones) {
+                    uint8_t* __restrict d0 = dsts[0] + pos;
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0),
+                        _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0)), x0));
+                }
                 const __m256i lo0 = _mm256_and_si256(x0, mask_0f);
                 const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
                 for (int m = 0; m < kMulRows; ++m) {

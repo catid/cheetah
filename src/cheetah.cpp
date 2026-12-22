@@ -2742,27 +2742,31 @@ CHEETAH_NOINLINE CheetahResult recover_plan_small32(const CheetahPlan* plan,
             }
             for (uint32_t r = 0u; r < R; ++r) {
                 const uint32_t idx = K + r;
-                void* const p = shards[idx];
-                const uintptr_t u = reinterpret_cast<uintptr_t>(p);
                 if (erased[idx] != 0u) {
                     stack_mask[idx] = uint8_t{1u};
-                    stack_shards[idx] = recover_all ? static_cast<uint8_t*>(p) : nullptr;
                     ++erased_rec;
-                    if (recover_all) {
-                        if ((u - uintptr_t{1u}) >= max_valid_addr) [[unlikely]] {
-                            bad_writable = true;
-                        } else {
-                            if (W > 0u) {
-                                if (!(u > prev_w && (u - prev_w) >= shard_bytes)) mono_asc = false;
-                                if (!(prev_w > u && (prev_w - u) >= shard_bytes)) mono_desc = false;
-                            }
-                            if (u < w_min) w_min = u;
-                            if (u > w_max) w_max = u;
-                            ++W;
-                            prev_w = u;
+                    if (!recover_all) {
+                        stack_shards[idx] = nullptr;
+                        continue;
+                    }
+                    void* const p = shards[idx];
+                    const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+                    stack_shards[idx] = static_cast<uint8_t*>(p);
+                    if ((u - uintptr_t{1u}) >= max_valid_addr) [[unlikely]] {
+                        bad_writable = true;
+                    } else {
+                        if (W > 0u) {
+                            if (!(u > prev_w && (u - prev_w) >= shard_bytes)) mono_asc = false;
+                            if (!(prev_w > u && (prev_w - u) >= shard_bytes)) mono_desc = false;
                         }
+                        if (u < w_min) w_min = u;
+                        if (u > w_max) w_max = u;
+                        ++W;
+                        prev_w = u;
                     }
                 } else {
+                    void* const p = shards[idx];
+                    const uintptr_t u = reinterpret_cast<uintptr_t>(p);
                     stack_mask[idx] = uint8_t{0u};
                     stack_shards[idx] = static_cast<uint8_t*>(p);
                     if ((u - uintptr_t{1u}) >= max_valid_addr) [[unlikely]] {
