@@ -707,10 +707,18 @@ struct CheetahPlan {
     uint32_t total_count = 0u;
     uint32_t num_threads = 1u;
     uint8_t granularity = 1u;
+    bool hint_ws_valid = false;
+    bool verify_supported = false;
+    bool hint_verify_ws_valid = false;
     size_t staging_prefix_bytes = 0u;
     size_t hint_buffer_bytes_cached = 0u;
     size_t hint_req_ws_cached = 0u;
-    bool hint_ws_valid = false;
+    size_t hint_verify_ws_cached = 0u;
+    cheetah_core::overlap::ByteSpan plan_span{};
+    cheetah_core::overlap::ByteSpan codec_span{};
+    cheetah_core::overlap::ByteSpan cache_span{};
+    uintptr_t state_lo = std::numeric_limits<uintptr_t>::max();
+    uintptr_t state_hi = 0u;
     CheetahEngine resolved_engine = CHEETAH_ENGINE_DIRECT;
     CheetahCpuIsa resolved_isa = CHEETAH_ISA_SCALAR;
     std::unique_ptr<IErasureCodec> codec;
@@ -720,6 +728,40 @@ struct CheetahPlan {
 
     const CheetahThreadPool* pool_bank() const noexcept {
         return external_pool ? external_pool : owned_pool.get();
+    }
+
+    void init_cached_state_spans() noexcept {
+        using namespace cheetah_core::overlap;
+        plan_span = make_span(this, sizeof(CheetahPlan));
+        codec_span = codec ? codec->object_span() : ByteSpan{};
+        cache_span = make_span(update_col_cache.data(), update_col_cache.size());
+        state_lo = plan_span.lo;
+        state_hi = plan_span.lo + plan_span.len;
+        if (codec_span.len > 0u) {
+            state_lo = std::min(state_lo, codec_span.lo);
+            state_hi = std::max(state_hi, codec_span.lo + codec_span.len);
+        }
+        if (cache_span.len > 0u) {
+            state_lo = std::min(state_lo, cache_span.lo);
+            state_hi = std::max(state_hi, cache_span.lo + cache_span.len);
+        }
+        verify_supported =
+            (recovery_count > 0u) && (codec != nullptr) && codec->describe_shard_ec().supports_verify;
+    }
+
+    bool overlaps_state_slow(cheetah_core::overlap::ByteSpan s) const noexcept {
+        using namespace cheetah_core::overlap;
+        return spans_overlap(plan_span, s) || spans_overlap(codec_span, s) ||
+               spans_overlap(cache_span, s);
+    }
+
+    bool overlaps_state_fast(cheetah_core::overlap::ByteSpan s) const noexcept {
+        if (s.len == 0u) return false;
+        const uintptr_t shi = s.lo + s.len;
+        if (shi <= state_lo || s.lo >= state_hi) [[likely]] {
+            return false;
+        }
+        return overlaps_state_slow(s);
     }
 };
 
@@ -785,6 +827,7 @@ CheetahResult build_plan_internal(uint32_t K,
         plan->num_threads = 1u;
         plan->granularity = 1u;
         plan->resolved_engine = canonical_engine;
+        plan->init_cached_state_spans();
         out_plan = std::move(plan);
         return CHEETAH_SUCCESS;
     }
@@ -1116,6 +1159,20 @@ CheetahResult build_plan_internal(uint32_t K,
                 plan->hint_buffer_bytes_cached = eff_hint_bytes;
                 plan->hint_req_ws_cached = tot_ws;
                 plan->hint_ws_valid = true;
+            }
+        }
+        plan->init_cached_state_spans();
+        if (plan->verify_supported &&
+            validate_buffer_size_for_granularity(eff_hint_bytes, plan->granularity) == CHEETAH_SUCCESS) {
+            const size_t v_ws = plan->codec->verify_workspace_bytes(eff_hint_bytes);
+            if (v_ws != kWorkspaceOverflow) {
+                if (!plan->hint_ws_valid) {
+                    plan->hint_buffer_bytes_cached = eff_hint_bytes;
+                }
+                if (plan->hint_buffer_bytes_cached == eff_hint_bytes) {
+                    plan->hint_verify_ws_cached = v_ws;
+                    plan->hint_verify_ws_valid = true;
+                }
             }
         }
 
@@ -2671,19 +2728,208 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_verify(const CheetahPlan* plan,
                                                  uint8_t* out_valid,
                                                  void* workspace,
                                                  size_t workspace_bytes) {
-    if (!plan) {
+    using namespace cheetah_core::overlap;
+    if (!plan || !out_valid || !span_valid(out_valid, 1u)) [[unlikely]] {
         return CHEETAH_INVALID_ARGUMENT;
     }
-    const CheetahResult plan_chk = validate_verify_plan_disjoint(
-        plan, shard_bytes, original_data, recovery_data, out_valid, workspace, workspace_bytes);
-    if (plan_chk != CHEETAH_SUCCESS) {
-        return plan_chk;
+    const CheetahResult sz_rc = validate_buffer_size_for_granularity(shard_bytes, plan->granularity);
+    if (sz_rc != CHEETAH_SUCCESS) [[unlikely]] {
+        return sz_rc;
     }
-    PoolLeaseGuard lease(plan->pool_bank());
-    return cheetah_core::shard_ec::execute_plan_verify(
-        plan->codec.get(), plan->original_count, plan->recovery_count,
-        plan->resolved_engine, plan->resolved_isa, shard_bytes,
-        original_data, recovery_data, out_valid, workspace, workspace_bytes, lease.ptr);
+    if (!plan->verify_supported) [[unlikely]] {
+        return CHEETAH_UNSUPPORTED;
+    }
+
+    const size_t req_ws =
+        (shard_bytes == plan->hint_buffer_bytes_cached && plan->hint_verify_ws_valid)
+            ? plan->hint_verify_ws_cached
+            : plan->codec->verify_workspace_bytes(shard_bytes);
+    const bool ws_valid_fast =
+        (req_ws != kWorkspaceOverflow) &&
+        !(workspace == nullptr && (req_ws > 0u || workspace_bytes > 0u)) &&
+        (workspace == nullptr || (is_aligned64(workspace) && span_valid(workspace, workspace_bytes))) &&
+        (workspace_bytes >= req_ws);
+    if (!ws_valid_fast) [[unlikely]] {
+        const CheetahResult plan_chk = validate_verify_plan_disjoint(
+            plan, shard_bytes, original_data, recovery_data, out_valid, workspace, workspace_bytes);
+        if (plan_chk != CHEETAH_SUCCESS) {
+            return plan_chk;
+        }
+        PoolLeaseGuard lease(plan->pool_bank());
+        return cheetah_core::shard_ec::execute_plan_verify(
+            plan->codec.get(), plan->original_count, plan->recovery_count,
+            plan->resolved_engine, plan->resolved_isa, shard_bytes,
+            original_data, recovery_data, out_valid, workspace, workspace_bytes, lease.ptr);
+    }
+
+    const uint32_t K = plan->original_count;
+    const uint32_t R = plan->recovery_count;
+    ByteSpan orig_arr{};
+    ByteSpan rec_arr{};
+    const ByteSpan valid_span = make_span(out_valid, 1u);
+    if (!original_data || !recovery_data ||
+        !ptr_array_span(original_data, K, orig_arr) ||
+        !ptr_array_span(recovery_data, R, rec_arr) ||
+        spans_overlap(valid_span, orig_arr) ||
+        spans_overlap(valid_span, rec_arr) ||
+        plan->overlaps_state_fast(valid_span) ||
+        plan->overlaps_state_fast(orig_arr) ||
+        plan->overlaps_state_fast(rec_arr)) [[unlikely]] {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+
+    uintptr_t wlo = 0u;
+    uintptr_t whi = 0u;
+    if (workspace != nullptr && workspace_bytes > 0u) {
+        const ByteSpan ws_span = make_span(workspace, workspace_bytes);
+        if (spans_overlap(ws_span, orig_arr) ||
+            spans_overlap(ws_span, rec_arr) ||
+            spans_overlap(ws_span, valid_span) ||
+            plan->overlaps_state_fast(ws_span)) [[unlikely]] {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        wlo = ws_span.lo;
+        whi = ws_span.lo + ws_span.len;
+    }
+
+    const uintptr_t max_lo = std::numeric_limits<uintptr_t>::max() - shard_bytes;
+    const uintptr_t vlo = valid_span.lo;
+    const uintptr_t vhi = valid_span.lo + 1u;
+    const uintptr_t slo = plan->state_lo;
+    const uintptr_t shi = plan->state_hi;
+
+    bool bbox_ok = false;
+    if (shard_bytes > 0u && K > 0u && R > 0u) [[likely]] {
+        auto scan_bbox = [](const void* const* arr, uint32_t n,
+                            uintptr_t& out_min_u, uintptr_t& out_max_u) noexcept {
+            uintptr_t mn0 = std::numeric_limits<uintptr_t>::max(), mn1 = mn0;
+            uintptr_t mx0 = 0u, mx1 = 0u;
+            uint32_t i = 0u;
+            for (; i + 4u <= n; i += 4u) {
+                const uintptr_t u0 = reinterpret_cast<uintptr_t>(arr[i + 0u]) - uintptr_t{1u};
+                const uintptr_t u1 = reinterpret_cast<uintptr_t>(arr[i + 1u]) - uintptr_t{1u};
+                const uintptr_t u2 = reinterpret_cast<uintptr_t>(arr[i + 2u]) - uintptr_t{1u};
+                const uintptr_t u3 = reinterpret_cast<uintptr_t>(arr[i + 3u]) - uintptr_t{1u};
+                const uintptr_t mn_a = (u0 < u1) ? u0 : u1;
+                const uintptr_t mn_b = (u2 < u3) ? u2 : u3;
+                const uintptr_t mx_a = (u0 > u1) ? u0 : u1;
+                const uintptr_t mx_b = (u2 > u3) ? u2 : u3;
+                if (mn_a < mn0) mn0 = mn_a;
+                if (mn_b < mn1) mn1 = mn_b;
+                if (mx_a > mx0) mx0 = mx_a;
+                if (mx_b > mx1) mx1 = mx_b;
+            }
+            uintptr_t mn = (mn0 < mn1) ? mn0 : mn1;
+            uintptr_t mx = (mx0 > mx1) ? mx0 : mx1;
+            for (; i < n; ++i) {
+                const uintptr_t u = reinterpret_cast<uintptr_t>(arr[i]) - uintptr_t{1u};
+                if (u < mn) mn = u;
+                if (u > mx) mx = u;
+            }
+            out_min_u = mn;
+            out_max_u = mx;
+        };
+        uintptr_t omin_u = 0u, omax_u = 0u, rmin_u = 0u, rmax_u = 0u;
+        scan_bbox(original_data, K, omin_u, omax_u);
+        scan_bbox(recovery_data, R, rmin_u, rmax_u);
+        if (omax_u < max_lo && rmax_u < max_lo) [[likely]] {
+            const uintptr_t o_lo = omin_u + uintptr_t{1u};
+            const uintptr_t o_hi = omax_u + uintptr_t{1u} + shard_bytes;
+            const uintptr_t r_lo = rmin_u + uintptr_t{1u};
+            const uintptr_t r_hi = rmax_u + uintptr_t{1u} + shard_bytes;
+            const bool o_clear =
+                !(o_lo < vhi && vlo < o_hi) &&
+                !(whi != 0u && o_lo < whi && wlo < o_hi) &&
+                !(o_lo < shi && slo < o_hi);
+            const bool r_clear =
+                !(r_lo < vhi && vlo < r_hi) &&
+                !(whi != 0u && r_lo < whi && wlo < r_hi) &&
+                !(r_lo < shi && slo < r_hi);
+            bbox_ok = (o_clear && r_clear);
+        }
+    }
+
+    if (!bbox_ok) [[unlikely]] {
+    if (whi == 0u) {
+        for (uint32_t j = 0u; j < K; ++j) {
+            const void* p = original_data[j];
+            if (!p) [[unlikely]] return CHEETAH_INVALID_ARGUMENT;
+            const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+            if (a > max_lo) [[unlikely]] return CHEETAH_INVALID_ARGUMENT;
+            const uintptr_t b = a + shard_bytes;
+            if (a < vhi && vlo < b) [[unlikely]] return CHEETAH_INVALID_ARGUMENT;
+            if (a < shi && slo < b) [[unlikely]] {
+                if (plan->overlaps_state_slow(ByteSpan{a, shard_bytes})) {
+                    return CHEETAH_INVALID_ARGUMENT;
+                }
+            }
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            const void* p = recovery_data[r];
+            if (!p) [[unlikely]] return CHEETAH_INVALID_ARGUMENT;
+            const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+            if (a > max_lo) [[unlikely]] return CHEETAH_INVALID_ARGUMENT;
+            const uintptr_t b = a + shard_bytes;
+            if (a < vhi && vlo < b) [[unlikely]] return CHEETAH_INVALID_ARGUMENT;
+            if (a < shi && slo < b) [[unlikely]] {
+                if (plan->overlaps_state_slow(ByteSpan{a, shard_bytes})) {
+                    return CHEETAH_INVALID_ARGUMENT;
+                }
+            }
+        }
+    } else {
+        for (uint32_t j = 0u; j < K; ++j) {
+            const void* p = original_data[j];
+            if (!p) [[unlikely]] return CHEETAH_INVALID_ARGUMENT;
+            const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+            if (a > max_lo) [[unlikely]] return CHEETAH_INVALID_ARGUMENT;
+            const uintptr_t b = a + shard_bytes;
+            if ((a < vhi && vlo < b) || (a < whi && wlo < b)) [[unlikely]] {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            if (a < shi && slo < b) [[unlikely]] {
+                if (plan->overlaps_state_slow(ByteSpan{a, shard_bytes})) {
+                    return CHEETAH_INVALID_ARGUMENT;
+                }
+            }
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            const void* p = recovery_data[r];
+            if (!p) [[unlikely]] return CHEETAH_INVALID_ARGUMENT;
+            const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+            if (a > max_lo) [[unlikely]] return CHEETAH_INVALID_ARGUMENT;
+            const uintptr_t b = a + shard_bytes;
+            if ((a < vhi && vlo < b) || (a < whi && wlo < b)) [[unlikely]] {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            if (a < shi && slo < b) [[unlikely]] {
+                if (plan->overlaps_state_slow(ByteSpan{a, shard_bytes})) {
+                    return CHEETAH_INVALID_ARGUMENT;
+                }
+            }
+        }
+    }
+    }
+
+    NonOwningWorkspaceView ws_view(static_cast<uint8_t*>(workspace), workspace_bytes);
+    bool match = false;
+    CodecStatus st = CodecStatus::Ok;
+    const CheetahThreadPool* bank = plan->pool_bank();
+    if (!bank) [[likely]] {
+        st = plan->codec->verify_fused(
+            original_data, recovery_data, shard_bytes, ws_view.ws, match, nullptr,
+            /*prevalidated=*/true);
+    } else {
+        PoolLeaseGuard lease(bank);
+        st = plan->codec->verify_fused(
+            original_data, recovery_data, shard_bytes, ws_view.ws, match, lease.ptr,
+            /*prevalidated=*/true);
+    }
+    if (st != CodecStatus::Ok) [[unlikely]] {
+        return map_codec_status(st);
+    }
+    *out_valid = match ? uint8_t{1u} : uint8_t{0u};
+    return CHEETAH_SUCCESS;
 }
 
 CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,

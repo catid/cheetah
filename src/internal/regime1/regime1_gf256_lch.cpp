@@ -5380,9 +5380,21 @@ struct Regime1GF256LCH::Impl {
 
     CHEETAH_NOINLINE void run_direct_bary_oneshot_range_r1(uint8_t* const* shards,
                                                            const R1BaryOneshotWs& bws,
-                                                           uint32_t /*e_d*/,
+                                                           uint32_t e_d,
                                                            size_t off,
                                                            size_t len) const {
+        if (bws.hoisted_small) [[likely]] {
+#if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
+            namespace r0_kns_bary = cheetah_core::r0_avx512_gfni;
+#else
+            namespace r0_kns_bary = cheetah_core::r0_gfni;
+#endif
+            r0_kns_bary::gf256_matmul_dispatch_range(
+                bws.dsts, e_d, bws.surv_ptrs_small, bws.s_pos, bws.coeffs_small,
+                off, len, bws.eff_strip, /*row0_is_ones=*/false, /*col0_is_ones=*/false,
+                bws.eff_nt);
+            return;
+        }
         const uint8_t* b_srcs[16];
         uint8_t b_grp[4][16u * 8u];
         const Bary84Plan& bp = bws.bp;
@@ -5495,12 +5507,12 @@ struct Regime1GF256LCH::Impl {
                 const uint32_t slot = surv_slots[s];
                 const uint32_t cs = coord_of_shard(slot);
                 surv_ptrs_small[s] = shards[slot];
-                for (uint32_t gi = 0u; gi < bp.num_grps; ++gi) {
-                    uint8_t* cg = coeffs_small +
-                                  static_cast<size_t>(s_pos) * bp.cbyte_off[gi] +
-                                  static_cast<size_t>(s) * bp.gstride[gi];
-                    compute_bary_group_coeffs(cs, surv_log_D[s], c_erased, log_N,
-                                              bp.goff[gi], bp.goff[gi] + bp.gn[gi], cg);
+                const uint32_t inv_ld = kModulus8 - surv_log_D[s];
+                for (uint32_t m = 0u; m < e_d; ++m) {
+                    const uint32_t lg = static_cast<uint32_t>(log_N[m]) + inv_ld +
+                                        (kModulus8 - subspace_log[c_erased[m] ^ cs]);
+                    coeffs_small[static_cast<size_t>(m) * s_pos + s] =
+                        kGF256Tables.exp_table[mod_255_u32(lg)];
                 }
             }
         }

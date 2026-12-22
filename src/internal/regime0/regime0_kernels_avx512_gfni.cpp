@@ -2328,6 +2328,48 @@ CHEETAH_NOINLINE static void transpose_col_block_outofline(
     }
 }
 
+static CHEETAH_FORCE_INLINE void dispatch_nt_tiles_512_helper(
+    bool blk_row0,
+    uint32_t rcnt,
+    uint8_t* const* d_ptr,
+    const uint8_t* const* s_ptr,
+    const uint8_t* col_buf,
+    uint32_t jcnt,
+    size_t off,
+    size_t nt_len,
+    bool fb,
+    bool col0_is_ones) noexcept {
+    if (blk_row0) {
+        switch (rcnt) {
+            case 16: gf256_matmul_tile_64B<16, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 12: gf256_matmul_tile_64B<12, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 8:  gf256_matmul_tile_wide<8, 2, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 7:  gf256_matmul_tile_wide<7, 2, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 6:  gf256_matmul_tile_wide<6, 2, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 5:  gf256_matmul_tile_wide<5, 2, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 4:  gf256_matmul_tile_wide<4, 4, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 3:  gf256_matmul_tile_wide<3, 4, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 2:  gf256_matmul_tile_wide<2, 4, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 1:  gf256_matmul_tile_wide<1, 4, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            default: break;
+        }
+    } else {
+        switch (rcnt) {
+            case 16: gf256_matmul_tile_64B<16, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 12: gf256_matmul_tile_64B<12, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 8:  gf256_matmul_tile_wide<8, 2, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 7:  gf256_matmul_tile_wide<7, 2, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 6:  gf256_matmul_tile_wide<6, 2, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 5:  gf256_matmul_tile_wide<5, 2, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 4:  gf256_matmul_tile_wide<4, 4, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 3:  gf256_matmul_tile_wide<3, 4, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 2:  gf256_matmul_tile_wide<2, 4, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 1:  gf256_matmul_tile_wide<1, 4, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            default: break;
+        }
+    }
+}
+
 void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                                  uint32_t num_dst,
                                  const uint8_t* const* srcs,
@@ -2403,34 +2445,10 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                             }
                         }
                         if (aligned64) {
-                            if (blk_row0) {
-                                switch (rcnt) {
-                                    case 16: gf256_matmul_tile_64B<16, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 12: gf256_matmul_tile_64B<12, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 8:  gf256_matmul_tile_wide<8, 2, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 7:  gf256_matmul_tile_wide<7, 2, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 6:  gf256_matmul_tile_wide<6, 2, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 5:  gf256_matmul_tile_wide<5, 2, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 4:  gf256_matmul_tile_wide<4, 4, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 3:  gf256_matmul_tile_wide<3, 4, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 2:  gf256_matmul_tile_wide<2, 4, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 1:  gf256_matmul_tile_wide<1, 4, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    default: break;
-                                }
+                            if (first) [[likely]] {
+                                dispatch_nt_tiles_512_helper(blk_row0, rcnt, d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, true, col0_is_ones);
                             } else {
-                                switch (rcnt) {
-                                    case 16: gf256_matmul_tile_64B<16, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 12: gf256_matmul_tile_64B<12, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 8:  gf256_matmul_tile_wide<8, 2, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 7:  gf256_matmul_tile_wide<7, 2, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 6:  gf256_matmul_tile_wide<6, 2, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 5:  gf256_matmul_tile_wide<5, 2, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 4:  gf256_matmul_tile_wide<4, 4, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 3:  gf256_matmul_tile_wide<3, 4, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 2:  gf256_matmul_tile_wide<2, 4, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    case 1:  gf256_matmul_tile_wide<1, 4, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, first, col0_is_ones); break;
-                                    default: break;
-                                }
+                                dispatch_nt_tiles_512_helper(blk_row0, rcnt, d_ptr, s_ptr, col_buf, jcnt, offset + c_off, nt_len, false, col0_is_ones);
                             }
                             done_vec = nt_len;
                             did_nt = true;
