@@ -2791,14 +2791,18 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
         }
     };
     if ((pool == nullptr || pool->num_threads() <= 1u) &&
-        has_col_parity_mat_ && cfg_.M <= 4u && shard_bytes <= size_t{2048u}) [[likely]] {
+        has_col_parity_mat_ && cfg_.K <= 64u && cfg_.M <= 4u && shard_bytes <= size_t{2048u}) [[likely]] {
         const size_t bulk_len = shard_bytes & ~size_t{63u};
         if (bulk_len > 0u) [[likely]] {
             auto verify_small_1t_bulk = [&](size_t blen) CHEETAH_NOINLINE -> bool {
                 alignas(64) uint8_t acc[4u * 2048u];
+                const uint8_t* wsrcs[64];
+                for (uint32_t j = 0u; j < cfg_.K; ++j) {
+                    wsrcs[j] = static_cast<const uint8_t*>(original_data[j]);
+                }
                 uint8_t* dsts[4] = {acc, acc + 2048u, acc + 4096u, acc + 6144u};
                 r0_kns::gf256_encode_1pass_pretransposed(
-                    dsts, cfg_.M, reinterpret_cast<const uint8_t* const*>(original_data),
+                    dsts, cfg_.M, wsrcs,
                     cfg_.K, col_parity_mat_, 0u, blen, row0_ones_, col0_ones_);
                 for (uint32_t r = 0u; r < cfg_.M; ++r) {
                     if (sec.xor_cmp_or_reduce(
