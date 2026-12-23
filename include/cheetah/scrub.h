@@ -62,11 +62,13 @@ typedef struct CheetahScrubReport {
 
 #if defined(__cplusplus)
 static_assert(sizeof(CheetahWitness128) == 16u, "CheetahWitness128 ABI size must be 16 bytes");
-static_assert(sizeof(CheetahScrubReport) == (5u * sizeof(size_t) + 24u),
+static_assert(sizeof(CheetahScrubReport) ==
+                  ((sizeof(size_t) == 8u) ? 64u : ((alignof(uint64_t) == 8u) ? 48u : 44u)),
               "CheetahScrubReport ABI layout mismatch");
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(CheetahWitness128) == 16u, "CheetahWitness128 ABI size must be 16 bytes");
-_Static_assert(sizeof(CheetahScrubReport) == (5u * sizeof(size_t) + 24u),
+_Static_assert(sizeof(CheetahScrubReport) ==
+                   ((sizeof(size_t) == 8u) ? 64u : ((_Alignof(uint64_t) == 8u) ? 48u : 44u)),
                "CheetahScrubReport ABI layout mismatch");
 #endif
 

@@ -142,8 +142,11 @@ inline CheetahResult normalize_and_validate_block_sizes(const PlanScrubView& pv,
                                                         size_t raw_block_bytes,
                                                         size_t& out_block_bytes,
                                                         size_t& out_num_blocks) noexcept {
-    constexpr size_t kMaxBuf =
-        (sizeof(size_t) >= 8u) ? (size_t{1u} << 40u) : (size_t{1u} << 30u);
+#if SIZE_MAX > 0xFFFFFFFFu
+    constexpr size_t kMaxBuf = static_cast<size_t>(uint64_t{1u} << 40u);
+#else
+    constexpr size_t kMaxBuf = size_t{1u} << 30u;
+#endif
     if (shard_bytes == 0u || shard_bytes > kMaxBuf) {
         return CHEETAH_INVALID_SIZE;
     }

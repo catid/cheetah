@@ -73,6 +73,9 @@ EXPORTS=(
     cheetah_plan_locate
     cheetah_plan_correct
     cheetah_plan_update_parity
+    cheetah_plan_scrub_scratch_bytes
+    cheetah_plan_witness_generate
+    cheetah_plan_scrub_extents
 )
 EXPORT_LDFLAGS=()
 for sym in "${EXPORTS[@]}"; do
