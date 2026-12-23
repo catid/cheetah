@@ -3,7 +3,7 @@
 # Chapter 8: Primary Literature, References & Lean 4 Formalization
 
 > [!NOTE]
-> **What you'll learn in this chapter (§7–§8):** Complete bibliographic citations, DOIs, and arXiv/ePrint identifiers for all primary papers cited across Chapters 1–7, plus the complete 35-theorem Lean 4 formalization inventory (`proofs/tower_lch_shard_ec/`).
+> **What you'll learn in this chapter (§7–§8):** Complete bibliographic citations, DOIs, and arXiv/ePrint identifiers for all primary papers cited across Chapters 1–7, plus the complete 38-theorem Lean 4 formalization inventory (`proofs/tower_lch_shard_ec/`).
 
 ---
 
@@ -45,6 +45,8 @@
   Peter L. Montgomery, *"Speeding the Pollard and Elliptic Curve Methods of Factorization,"* Mathematics of Computation, vol. 48, no. 177, pp. 243–264, 1987 (Section 10.3.1). [DOI: 10.1090/S0025-5718-1987-0866113-7](https://doi.org/10.1090/S0025-5718-1987-0866113-7)
 - <a id="ref-vzgg2013"></a>**Half-GCD & Fast Polynomial Arithmetic:**
   Joachim von zur Gathen and Jürgen Gerhard, *Modern Computer Algebra* (3rd ed.), Chapter 11 (Algorithm 11.4, Fast Euclidean Algorithm), Cambridge University Press, 2013. [DOI: 10.1017/CBO9781139856065](https://doi.org/10.1017/CBO9781139856065)
+- <a id="ref-gw2017"></a>**Linear-Subspace Dual Trace Repair for Reed–Solomon Codes (IEEE TIT 2017):**
+  Venkatesan Guruswami and Mary Wootters, *"Repairing Reed-Solomon Codes,"* IEEE Transactions on Information Theory, vol. 63, no. 9, pp. 5684–5698, 2017. [DOI: 10.1109/TIT.2017.2702660](https://doi.org/10.1109/TIT.2017.2702660)
 - <a id="ref-reid2026"></a>**Direct $`\mathbb{F}_{2^8}`$ SIMD & Incremental Parity-Update Kernel Optimizations:**
   Correspondence with Jeff Reid, 2026 (single-pass `R = 1, 2, 5, 7` GFNI & non-GFNI `AVX-512` matmuls, zero-spill `AVX2` `VPSHUFB` cache tiling, and register-hoisted read-modify-write parity updates).
 
@@ -52,7 +54,7 @@
 
 ## 8. Machine-Checked Lean 4 Formalization (`TowerLchShardEc`)
 
-The companion Palomar formalization in **[proofs/tower_lch_shard_ec/](../../proofs/tower_lch_shard_ec/README.md)** ([manifest](../../proofs/tower_lch_shard_ec/formalization.yaml), [comparator](../../proofs/tower_lch_shard_ec/comparator.json)) mechanizes **35 proved theorems** and **12 complete core definitions** in Lean + Mathlib `v4.35.0-rc2` with zero solution `sorry`s, zero definition `sorry`s, no `native_decide`, standard axioms (`propext`, `Quot.sound`, `Classical.choice`), and multi-kernel verification reported across Lean, `nanoda`, and `con-ron`:
+The companion Palomar formalization in **[proofs/tower_lch_shard_ec/](../../proofs/tower_lch_shard_ec/README.md)** ([manifest](../../proofs/tower_lch_shard_ec/formalization.yaml), [comparator](../../proofs/tower_lch_shard_ec/comparator.json)) mechanizes **38 proved theorems** and **12 complete core definitions** in Lean + Mathlib `v4.35.0-rc2` with zero solution `sorry`s, zero definition `sorry`s, no `native_decide`, standard axioms (`propext`, `Quot.sound`, `Classical.choice`), and multi-kernel verification reported across Lean, `nanoda`, and `con-ron`:
 
 | Part | Count | Lean Declarations (`TowerLchShardEc.*`) & Mathematical Scope |
 | :---: | :---: | :--- |
@@ -65,8 +67,9 @@ The companion Palomar formalization in **[proofs/tower_lch_shard_ec/](../../proo
 | **VI.B** | 3 | `lch_butterflies_f4_radix4_and_deferred_shear`, `novelBasis_zeroMul_formal_derivative`, `lch_block_sum_and_zero_padding_alg5_recovery` (radix-2/$`\mathbb{F}_4`$ radix-4 butterflies & deferred shear, zero-multiply LCH formal derivative, coset block-sum & zero-virtual-padding HighRate Alg 5 recovery). |
 | **VI.C** | 4 | `pascal_shift_0x11D_0x11B_and_toom25_gf32`, `transposed_cauchy_recovery_and_char2_sq_norm`, `coupled_projection_check_overlap_ceiling`, `binary_subspace_group_loss_rank_reduction` (involutive Pascal `0x11D`/`0x11B` shift & 7-point Toom-2.5 over $`\mathbb{F}_{2^{32}}`$, transposed $`U^\top`$ Cauchy & 1-column squaring normalization, check-overlap ceiling, and $`(I \oplus \tau_g)^2 = 0`$ group-loss rank reduction). |
 | **VI.D** | 3 | `narrow_prefix_annihilated_moments_and_hankel`, `multiLane_adversarial_fallback_step_and_prefix_retention`, `char2_frobenius_newton_and_subfield_gcd_split` (narrow-prefix stacked Vandermonde–Hankel uniqueness, multi-lane adversarial fallback support discovery & prefix retention, Frobenius Newton-reciprocal doubling, $`\mathbb{F}_{2^{32}}/\mathbb{F}_{2^{16}}`$ Subfield-GCD & trace root splitting). |
+| **VII** | 3 | `gf16_closed_form_trace_repair_quotient`, `trace_repair_redundant_bit_finrank_bound`, `nonvacuous_gf256_trace_repair_192_64_h4_cut` (closed-form derivative-free $`\mathbb{F}_{2^4}`$ multi-erasure trace-repair quotient, `Module.finrank` helper transmission redundant-bit bound, and concrete zero-`native_decide` $`\mathbb{F}_{2^8}`$ `96`-dimensional `192 + 64, h = 4` `120`-shard cut witness). |
 
-> **Formalization scope note:** The 35-theorem Lean suite certifies the algebraic theorems above and symbolic $`\mathbb{F}_{2^8}`$ existence witnesses. It does not verify C++ SIMD kernels, Stage-3 dual accumulation, concrete `0x11D` $`b_s`$ group-certificate matrices ([Ch. 5b §2](05b-philch32-transposed-cauchy-proof.md#sec-ch-t2-proof)), or hardcoded `0x11D` byte tables.
+> **Formalization scope note:** The 38-theorem Lean suite certifies the algebraic theorems above and symbolic $`\mathbb{F}_{2^8}`$ existence witnesses. It does not verify C++ SIMD kernels, Stage-3 dual accumulation, concrete `0x11D` $`b_s`$ group-certificate matrices ([Ch. 5b §2](05b-philch32-transposed-cauchy-proof.md#sec-ch-t2-proof)), or hardcoded `0x11D` byte tables.
 
 ---
 

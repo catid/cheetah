@@ -5,7 +5,7 @@
 ### When to Update Docs
 Update `README.md`, `docs/BENCHMARKS.md`, `docs/benchmark_tables.md`, `docs/charts/*.png`, `math.md`, `math_details.md`, and `docs/math/*.md` **together** before landing any milestone or performance/algorithm wave on `main`:
 - **Benchmark refreshes:** Re-run quiet pinned benchmarks (`results/*.csv`), regenerate all 11 charts + tables via `python3 -B scripts/plot_benchmarks.py`, **visually inspect** updated PNGs for label overlap or clipping, and update `README.md` + `docs/BENCHMARKS.md` verbatim from `docs/benchmark_tables.md` and `results/*.csv`.
-- **Algorithm / proof changes:** Update `math.md` (short ~5-minute human overview, keep `< 18 KiB`), `math_details.md` (chapter index), and the relevant split chapter under `docs/math/` (keep each chapter `< 22 KiB` so GitHub MathJax never times out on giant pages). Update `code_details.md` when SIMD kernels or wire layouts change.
+- **Algorithm / proof changes:** Update `math.md` (short ~5-minute human overview, keep `< 18 KiB`), `math_details.md` (chapter index), and the relevant split chapter under `docs/math/` (keep each chapter `< 22 KiB` so GitHub MathJax never times out on giant pages). Keep Lean theorem counts synchronized with `proofs/tower_lch_shard_ec/README.md` (currently `38` advertised theorems). Update `code_details.md` when SIMD kernels or wire layouts change.
 - **README tone:** Keep `README.md` crisp and product-facing. Never leak internal workflow jargon (`"Wave 2"`, `"Cycle 1"`, `"Phase 3"`, internal ticket IDs) into `README.md`.
 
 ### README Editorial Standard (Chris's Policy)

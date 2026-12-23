@@ -28,7 +28,9 @@ project:
     inversion, zero-point-unified shifted Forney key equations, high-rate
     zero-tail degree equivalence, 1-multiply Frobenius Newton-reciprocal
     doubling, F_{32}/F_{16} subfield-GCD root isolation, and basis-escape binary
-    trace root splitting; plus purely symbolic non-vacuity witnesses over GF(256).
+    trace root splitting; closed-form derivative-free GF(16) multi-erasure
+    trace-repair quotients and Module.finrank redundant-bit helper transmission
+    dimension bounds; plus purely symbolic non-vacuity witnesses over GF(256).
   authors:
     - "Christopher Taylor"
   license: "Apache-2.0"
@@ -68,7 +70,9 @@ sources:
       adversarial conditional fallback progress and monotonic prefix retention,
       scaled-Cauchy Moebius inversion, zero-inclusive shifted Forney key
       equations, high-rate zero-tail degree equivalence, F_{32}/F_{16}
-      subfield-GCD root isolation, and symbolic GF(256) non-vacuity witnesses.
+      subfield-GCD root isolation, closed-form GF(16) multi-erasure trace-repair
+      quotients and redundant-bit Module.finrank helper transmission bounds,
+      and symbolic GF(256) non-vacuity witnesses.
   - title: "Novel Polynomial Basis and Its Application to Reed-Solomon Erasure Codes"
     type: "paper"
     authors:
@@ -175,16 +179,29 @@ sources:
       Classical erasures-and-errors modified-syndrome key equation generalized
       to zero-inclusive evaluation domains in Part IV.
 
+  - title: "Repairing Reed-Solomon Codes"
+    type: "paper"
+    authors:
+      - "Venkatesan Guruswami"
+      - "Mary Wootters"
+    id: "https://doi.org/10.1109/TIT.2017.2702660"
+    location: "IEEE Transactions on Information Theory, vol. 63, no. 9, pp. 5684-5698, 2017"
+    relationship: "background"
+    note: >-
+      Foundational linear-subspace dual trace-repair framework for Reed-Solomon
+      codes adapted to closed-form derivative-free GF(16) multi-erasure quotients
+      and Module.finrank redundant-bit dimension bounds in Part VII.
+
 related_formalizations: []
 
 status:
   scope: >-
     All 12 core definitions in Challenge.lean and TowerLchShardEc/Defs.lean
-    carry complete bodies (zero definition sorrys), and all 35 advertised
+    carry complete bodies (zero definition sorrys), and all 38 advertised
     theorems in Challenge.lean and comparator.json are proved completely and
     symbolically in Solution.lean (TowerLchShardEc/*) in Lean v4.35.0-rc2 +
     Mathlib without custom axioms, sorry (confined strictly to Challenge.lean's
-    35 statement stubs), or native_decide. Formalized results cover:
+    38 statement stubs), or native_decide. Formalized results cover:
     (1) Part I — subspacePoly monicity, degree 2^j, F_2-additivity, derivative
     kappa_j, kernel V_j, and linear-factor product; Cantor-chain independence
     and unit normalization; novelBasisPoly binary degree grading and monicity;
@@ -205,7 +222,7 @@ status:
     top-coefficient vanishing; and the high-rate zero-tail degree theorem;
     (5) Part V — purely symbolic existence witnesses over GaloisField 2 8 for
     the full F_8 -> F_{16} -> F_{32} PhiLCH16/PhiLCH32 tower and a coupled 12+4
-    systematic affine GRS / LCH code; and
+    systematic affine GRS / LCH code;
     (6) Part VI — Schechter closed-form normalized-Cauchy inversion, merged
     repair coefficients, and stack_syn Schur equivalence; Row-0/Col-0 Normalized
     Cauchy unit borders, MDS, and closed-form GRS dual weights; systematic MDS
@@ -223,7 +240,17 @@ status:
     multi-column stacked Vandermonde-Hankel uniqueness; multi-lane adversarial
     conditional fallback progress and monotonic verified-prefix retention; and
     1-multiply Frobenius Newton-reciprocal doubling, F_{32}/F_{16} subfield-GCD
-    root isolation, and basis-escape binary trace splitting. Hardware SIMD
+    root isolation, and basis-escape binary trace splitting; and
+    (7) Part VII — closed-form derivative-free GF(16) multi-erasure trace-repair
+    quotient H_a(X) = (a l_e(X))^16 + G(X)^15 a l_e(X) (deg H_a < 16|E|,
+    GF(16)-invariance, erasure isolation, and dual codeword recovery for
+    R >= 16|E|), exact Module.finrank (ZMod 2) redundant-bit helper transmission
+    rank reduction p(K + r - |E|) - (d - (p + b_field)|E|) via null-erasure
+    check numerators (with 120-shard and 59-shard specializations), and a
+    concrete zero-native_decide GaloisField 2 8 witness constructing U = GF(16)
+    and a 96-dimensional degree-< 68 GF(16)-valued polynomial subspace B_96
+    achieving <= 960 helper bits (120 shards < 126 uniform) for every 4-shard
+    erasure set on (192 + 64). Hardware SIMD
     instruction-count models, recursive product-tree operation counts, and
     probabilistic Cantor-Zassenhaus runtime bounds are outside the scope of
     this algebraic formalization.
@@ -247,8 +274,8 @@ automation:
         hardware: "local Linux x86_64 workstation"
       prompting_notes: >-
         Iterative statement-fidelity, converse/iff strengthening, symbolic
-        non-vacuity verification, and expansion from 22 to 35 theorems covering
-        Parts I-VI of Cheetah-RS's mathematical documentation, verified across
+        non-vacuity verification, and expansion from 22 to 38 theorems covering
+        Parts I-VII of Cheetah-RS's mathematical documentation, verified across
         Lean's default kernel, nanoda, and con-ron.
   spend_usd: "subscription-based"
   notes: >-
@@ -276,8 +303,10 @@ fidelity:
     coupled_projection_check_overlap_ceiling are proved over an arbitrary Field
     of any characteristic; and characteristic-2 LCH, Toom-2.5, transposed
     Cauchy, group-loss rank reduction, narrow-prefix Hankel, subfield-GCD, and
-    binary trace theorems are proved over general characteristic-2 fields
-    ([Field] [CharP 2] or [Algebra (ZMod 2) _]). In
+    binary trace, closed-form GF(16) multi-erasure trace-repair quotient
+    (under forall x, x^256 = x), and Module.finrank redundant-bit helper
+    transmission theorems are proved over general characteristic-2 fields
+    ([Field] [CharP 2] and [Algebra (ZMod 2) _] [FiniteDimensional (ZMod 2) _]). In
     binary_subspace_group_loss_rank_reduction (Theorem 4.5, Ch. 5b §2.2), for an
     arbitrary injective F_2-linear image B = phi(T_set) with monic vanishing
     polynomial L_B(X) = prod_{b in B}(X - b) of constant formal derivative
@@ -307,7 +336,14 @@ review:
     reduction (previously noted as unformalized in Ch. 5b), narrow-prefix
     stacked Hankel, multi-lane conditional fallback progress with monotonic prefix
     retention, and Frobenius Newton / subfield-GCD / basis-escape trace root
-    splitting. Solution modules verified end-to-end with zero warnings (lake build Solution TowerLchShardEc --wfail; Challenge.lean carries only the 35 intentional sorry stubs)
+    splitting, plus Part VII distributed Reed-Solomon trace-repair theorems
+    (closed-form GF(16) multi-erasure trace-repair quotient, Module.finrank
+    redundant-bit helper transmission dimension reduction, and a concrete
+    zero-native_decide GaloisField 2 8 96-dimensional B_96 witness for 192+64,
+    h = 4 -> 120 shards). Solution and AxiomAudit modules verified end-to-end
+    with zero warnings (lake build TowerLchShardEc Solution AxiomAudit
+    -KleanArgs=-DwarningAsError=true; Challenge.lean carries only the 38
+    intentional sorry stubs)
     and three-kernel replay (Lean default kernel, nanoda, and con-ron).
 
 alignment:
@@ -488,6 +524,22 @@ alignment:
       module: "Challenge"
       status: "proved"
       note: "Proves O(k) Frobenius squaring and 1-multiply Newton precision doubling mod X^(2k), unique monic F_{16}-subfield GCD isolating F_{16}-interior roots and Frob_{16}-conjugate pairs under v^(2^m) = v + 1, and non-degenerate binary trace root splitting in <= b basis trials."
+
+    - source: "Part VII (Ch. 8 / Trace-Repair Quotient Identity): Closed-Form Derivative-Free GF(16) Multi-Erasure Trace-Repair Quotient and Dual Recovery"
+      lean: "TowerLchShardEc.gf16_closed_form_trace_repair_quotient"
+      module: "Challenge"
+      status: "proved"
+      note: "Over any characteristic-2 Field F with forall x, x^256 = x, proves deg H_a < 16|E|, (G(x)H_a(x))^16 = G(x)H_a(x), H_a(xi_{e*}) = a^16, H_a(xi_e) = 0 for e != e*, and exact GF(16)-weighted survivor dual recovery of shortened stripe byte c_{e*} whenever 16|E| <= R."
+    - source: "Part VII (Ch. 8 / Trace-Repair Redundant-Bit Bound): Module.finrank Helper Transmission Dimension Reduction via Null-Erasure Check Numerators"
+      lean: "TowerLchShardEc.trace_repair_redundant_bit_finrank_bound"
+      module: "Challenge"
+      status: "proved"
+      note: "Over any finite-dimensional characteristic-2 Field F over ZMod 2, proves dim_{F_2} N >= d - (p + b_field)|E|, injectivity of helperCoeffsFn on N, annihilation of all degree-< K helper trace vectors, dim_{F_2} TxSpace <= p(K + r - |E|) - (d - (p + b_field)|E|), and the 960-bit (120-shard) and 472-bit (59-shard) specializations."
+    - source: "Part VII (Ch. 8 / Concrete GF(256) 192+64 h=4 Trace-Repair Witness): Symbolic Zero-native_decide 96-Dimensional GF(16)-Valued Polynomial Subspace Achieving <= 960 Helper Bits (120 Shards)"
+      lean: "TowerLchShardEc.nonvacuous_gf256_trace_repair_192_64_h4_cut"
+      module: "Challenge"
+      status: "proved"
+      note: "Over GaloisField 2 8 (|F| = 256, finrank = 8), explicitly constructs U = {z | z^16 = z} (finrank = 4) and a 96-dimensional degree-< 68 U-valued subspace B_96 (4 fixed exponents + 10 Frobenius-16 conjugate pairs) proving dim_{F_2} TxSpace <= 960 (120 shards < 126 uniform) for every 4-erasure set E and F_2-linear trace tr."
 
 acknowledgements: >-
   Built on Lean 4, Mathlib4, Cheetah-RS, and the Palomar Registry template and

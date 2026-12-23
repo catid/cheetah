@@ -36,7 +36,10 @@
     "TowerLchShardEc.binary_subspace_group_loss_rank_reduction",
     "TowerLchShardEc.narrow_prefix_annihilated_moments_and_hankel",
     "TowerLchShardEc.multiLane_adversarial_fallback_step_and_prefix_retention",
-    "TowerLchShardEc.char2_frobenius_newton_and_subfield_gcd_split"
+    "TowerLchShardEc.char2_frobenius_newton_and_subfield_gcd_split",
+    "TowerLchShardEc.gf16_closed_form_trace_repair_quotient",
+    "TowerLchShardEc.trace_repair_redundant_bit_finrank_bound",
+    "TowerLchShardEc.nonvacuous_gf256_trace_repair_192_64_h4_cut"
   ],
   "definition_names": [],
   "permitted_axioms": [

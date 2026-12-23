@@ -109,7 +109,7 @@ done:
 
 - **[docs/USAGE.md](docs/USAGE.md)** & **[examples/](examples/)** — C99/C11, C++20 (`include/cheetah.hpp`), **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, **[Python](bindings/python/README.md)** (`pip install cheetah-rs`), **[WebAssembly SIMD128](bindings/wasm/cheetah.mjs)**, SwiftPM/iOS ([`Package.swift`](Package.swift)), Android NDK, CMake/`pkg-config`, and CLI.
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** & **[docs/benchmark_tables.md](docs/benchmark_tables.md)** — `13`-chart suite, `RS(10+6)` ISA-L shootout, parity updates, unpadded shard lengths, Leopard comparisons, `16.7M` scaling, and `ARM64`.
-- **[math.md](math.md)**, **[math_details.md](math_details.md)**, **[code_details.md](code_details.md)** & **[proofs/](proofs/tower_lch_shard_ec/README.md)** — 5-minute overview, [`docs/math/`](docs/math/01-reed-solomon-and-towers.md) derivations, `SIMD` internals, and `35` machine-checked Lean 4 theorems.
+- **[math.md](math.md)**, **[math_details.md](math_details.md)**, **[code_details.md](code_details.md)** & **[proofs/](proofs/tower_lch_shard_ec/README.md)** — 5-minute overview, [`docs/math/`](docs/math/01-reed-solomon-and-towers.md) derivations, `SIMD` internals, and `38` machine-checked Lean 4 theorems.
 - **[Technical Whitepaper](docs/papers/01_block_tower_storage_fec.pdf)** ([Zenodo DOI 10.5281/zenodo.25497474](https://doi.org/10.5281/zenodo.25497474), [LaTeX](docs/papers/01_block_tower_storage_fec.tex)) — Block fountain, tower-FFT, and distributed storage erasure-coding paper.
 
 ## Credits

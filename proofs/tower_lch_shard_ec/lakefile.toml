@@ -1,6 +1,6 @@
 name = "TowerLchShardEc"
 version = "0.1.0"
-defaultTargets = ["TowerLchShardEc", "Challenge", "Solution"]
+defaultTargets = ["TowerLchShardEc", "Challenge", "Solution", "AxiomAudit"]
 
 [[require]]
 name = "mathlib"
@@ -9,6 +9,7 @@ rev = "v4.35.0-rc2"
 
 [[lean_lib]]
 name = "TowerLchShardEc"
+leanOptions = { warningAsError = true }
 
 [[lean_lib]]
 name = "Challenge"
@@ -17,4 +18,10 @@ roots = ["Challenge"]
 [[lean_lib]]
 name = "Solution"
 roots = ["Solution"]
+leanOptions = { warningAsError = true }
 
+[[lean_lib]]
+name = "AxiomAudit"
+roots = ["AxiomAudit"]
+needs = ["Challenge"]
+leanOptions = { warningAsError = true }
