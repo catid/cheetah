@@ -1,9 +1,9 @@
 [build-system]
-requires = ["setuptools>=77", "wheel", "cmake>=3.20"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cheetah-rs"
+name = "purrfec-cheetah"
 version = "3.0.0"
 description = "High-throughput MDS Reed-Solomon erasure coding, shard-level error correction, and O(R*S) incremental parity updates (AVX-512+GFNI, AVX2+GFNI, AVX-512, AVX2, SSSE3, ARMv9 SVE2, ARMv8.2 SHA3, NEON, WASM SIMD128, Scalar)"
 readme = "README.md"
@@ -48,7 +48,7 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/catid/cheetah"
+Homepage = "https://purrfec.com"
 Repository = "https://github.com/catid/cheetah"
 Issues = "https://github.com/catid/cheetah/issues"
 
