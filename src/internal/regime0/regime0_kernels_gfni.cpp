@@ -1436,6 +1436,47 @@ void gf256_encode_1pass_pretransposed(uint8_t* const* __restrict dsts,
     }
 }
 
+static CHEETAH_NOINLINE void gf65536_matmul_tail_lt64_avx2_scalar(
+    uint8_t* const* __restrict dsts,
+    uint32_t num_dst,
+    const uint8_t* const* __restrict srcs,
+    uint32_t num_src,
+    const uint16_t* __restrict row_major_mat,
+    uint8_t alpha,
+    size_t cur_off,
+    size_t tail_bytes,
+    bool planar_altmap) noexcept {
+    const size_t h = tail_bytes >> 1u;
+    if (h == 0u) return;
+    for (uint32_t r = 0u; r < num_dst; ++r) {
+        const uint16_t* mrow = row_major_mat + static_cast<size_t>(r) * num_src;
+        uint8_t* dp = dsts[r] + cur_off;
+        for (size_t s = 0u; s < h; ++s) {
+            uint8_t a0 = 0u, a1 = 0u, a2 = 0u;
+            for (uint32_t j = 0u; j < num_src; ++j) {
+                const uint8_t* sp = srcs[j] + cur_off;
+                const uint8_t x0 = planar_altmap ? sp[s] : sp[2u * s];
+                const uint8_t x1 = planar_altmap ? sp[h + s] : sp[2u * s + 1u];
+                const uint16_t w = mrow[j];
+                const uint8_t w0 = static_cast<uint8_t>(w & 0xFFu);
+                const uint8_t w1 = static_cast<uint8_t>(w >> 8u);
+                a0 ^= gf256_mul(w0, x0);
+                a1 ^= gf256_mul(w1, x1);
+                a2 ^= gf256_mul(static_cast<uint8_t>(w0 ^ w1), static_cast<uint8_t>(x0 ^ x1));
+            }
+            const uint8_t y0 = static_cast<uint8_t>(a0 ^ gf256_mul(alpha, a1));
+            const uint8_t y1 = static_cast<uint8_t>(a0 ^ a2);
+            if (planar_altmap) {
+                dp[s] = y0;
+                dp[h + s] = y1;
+            } else {
+                dp[2u * s] = y0;
+                dp[2u * s + 1u] = y1;
+            }
+        }
+    }
+}
+
 void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
                                    uint32_t num_dst,
                                    const uint8_t* const* srcs,
@@ -1454,39 +1495,59 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
         for (uint32_t r = 0; r < num_dst; ++r) std::memset(dsts[r] + offset, 0, len);
         return;
     }
-    const bool aliased = (num_src >= 12u) && (len >= 1024u) &&
+    const size_t bulk_len = len & ~size_t{63u};
+    const size_t tail_len = len & size_t{63u};
+    if (bulk_len == 0u) {
+        if (tail_len >= 2u) {
+            gf65536_matmul_tail_lt64_avx2_scalar(dsts, num_dst, srcs, num_src, row_major_mat,
+                                                 alpha, offset, tail_len, planar_altmap);
+        }
+        return;
+    }
+    const bool aliased = (num_src >= 12u) && (bulk_len >= 1024u) &&
                          matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3]);
     if (aliased && !nt_store && num_dst >= 6u) [[unlikely]] {
         gf65536_matmul_aliased_packed_avx2(dsts, num_dst, srcs, num_src, row_major_mat, alpha,
-                                           offset, len, planar_altmap, chunk_bytes, row0_is_ones,
+                                           offset, bulk_len, planar_altmap, chunk_bytes, row0_is_ones,
                                            col0_is_ones);
+        if (tail_len >= 2u) [[unlikely]] {
+            gf65536_matmul_tail_lt64_avx2_scalar(dsts, num_dst, srcs, num_src, row_major_mat,
+                                                 alpha, offset + bulk_len, tail_len, planar_altmap);
+        }
         return;
     }
-    const size_t c_step =
-        (chunk_bytes > 0) ? ((chunk_bytes >= size_t{128u}) ? (chunk_bytes & ~size_t{63u}) : size_t{64u}) : len;
+    size_t c_step = bulk_len;
+    if (chunk_bytes > 0u) {
+        c_step = (chunk_bytes >= size_t{128u}) ? (chunk_bytes & ~size_t{63u}) : size_t{64u};
+    } else if ((num_dst > 5u || num_src > kSourceBatch) &&
+               static_cast<size_t>(num_src) * bulk_len >= (size_t{512u} << 10)) {
+        c_step = size_t{16384u};
+    }
+    if (c_step == 0u) c_step = bulk_len;
     bool did_nt = false;
 
     PackedTowerCoef col_buf[5u * kSourceBatch];
 
-    auto run_row_block = [&](uint32_t r0, uint32_t rcnt) {
+    auto run_row_block_strip = [&](uint32_t r0, uint32_t rcnt, size_t c_off, size_t c_len) {
         const bool blk_row0 = row0_is_ones && (r0 == 0u);
-        for (size_t c_off = 0; c_off < len; c_off += c_step) {
-            const size_t c_len = min_sz(c_step, len - c_off);
+        {
             for (uint32_t jb = 0; jb < num_src; jb += kSourceBatch) {
                 const uint32_t jcnt = min_u32(kSourceBatch, num_src - jb);
                 for (uint32_t j = 0; j < jcnt; ++j) {
                     for (uint32_t r = 0; r < rcnt; ++r) {
                         const uint16_t w =
                             row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
-                        const TowerTwiddle tw = make_tower_twiddle(w, alpha);
-                        col_buf[j * rcnt + r] = PackedTowerCoef{tw.k0, tw.k1, tw.k2, 0};
+                        const uint8_t w0 = static_cast<uint8_t>(w & 0xFFu);
+                        const uint8_t w1 = static_cast<uint8_t>(w >> 8u);
+                        col_buf[j * rcnt + r] =
+                            PackedTowerCoef{w0, gf256_mul(alpha, w1), static_cast<uint8_t>(w0 ^ w1), 0};
                     }
                 }
                 const bool first = (jb == 0u);
                 const bool is_final = (jb + jcnt == num_src);
                 uint8_t* const* d_ptr = dsts + r0;
                 const uint8_t* const* s_ptr = srcs + jb;
-                bool use_nt64 = nt_store && is_final && (c_len >= 64u);
+                bool use_nt64 = nt_store && first && is_final && (c_len >= 64u);
                 if (use_nt64) {
                     for (uint32_t r = 0u; r < rcnt; ++r) {
                         if (((reinterpret_cast<uintptr_t>(d_ptr[r]) + offset + c_off) & size_t{63u}) != 0u) {
@@ -1535,13 +1596,20 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
         }
     };
 
-    uint32_t r = 0;
-    if (planar_altmap) {
-        while (r + 5u <= num_dst) { run_row_block(r, 5u); r += 5u; }
+    for (size_t c_off = 0; c_off < bulk_len; c_off += c_step) {
+        const size_t c_len = min_sz(c_step, bulk_len - c_off);
+        uint32_t r = 0;
+        if (planar_altmap) {
+            while (r + 5u <= num_dst) { run_row_block_strip(r, 5u, c_off, c_len); r += 5u; }
+        }
+        while (r + 4u <= num_dst) { run_row_block_strip(r, 4u, c_off, c_len); r += 4u; }
+        while (r + 2u <= num_dst) { run_row_block_strip(r, 2u, c_off, c_len); r += 2u; }
+        while (r + 1u <= num_dst) { run_row_block_strip(r, 1u, c_off, c_len); r += 1u; }
     }
-    while (r + 4u <= num_dst) { run_row_block(r, 4u); r += 4u; }
-    while (r + 2u <= num_dst) { run_row_block(r, 2u); r += 2u; }
-    while (r + 1u <= num_dst) { run_row_block(r, 1u); r += 1u; }
+    if (tail_len >= 2u) [[unlikely]] {
+        gf65536_matmul_tail_lt64_avx2_scalar(dsts, num_dst, srcs, num_src, row_major_mat,
+                                             alpha, offset + bulk_len, tail_len, planar_altmap);
+    }
     if (did_nt) _mm_sfence();
 }
 

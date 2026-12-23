@@ -2876,11 +2876,11 @@ struct PortableKernelImpl {
             const bool load = !first_batch || cb != 0;
             uint32_t r = 0;
             for (; r + 1 < k_out; r += 2) {
-                Ops::template gf16_matmul_tile_pmull<2>(dsts[r], dsts[r + 1], srcs + cb, jb,
+                Ops::template gf16_matmul_tile_vtbl_3acc<2>(dsts[r], dsts[r + 1], srcs + cb, jb,
                     tws[r] + cb, tws[r + 1] + cb, full128, load, false, false);
             }
             if (r < k_out) {
-                Ops::template gf16_matmul_tile_pmull<1>(dsts[r], nullptr, srcs + cb, jb,
+                Ops::template gf16_matmul_tile_vtbl_3acc<1>(dsts[r], nullptr, srcs + cb, jb,
                     tws[r] + cb, nullptr, full128, load, false, false);
             }
             cb += jb;

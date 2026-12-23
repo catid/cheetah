@@ -985,12 +985,46 @@ tail_lt64:
     }
 }
 
-struct PackedTowerCoef {
-    uint8_t k0;
-    uint8_t k1;
-    uint8_t k2;
-    uint8_t pad;
+// Workaround for LLVM/Clang 18 x86 EVEX MC encoder bug on VGF2P8AFFINEQB {1to4}/{1to8}
+// memory broadcasts with non-zero displacement (LLVM 18 fails to divide disp8 by 8 on
+// VGF2P8AFFINEQB broadcast operands, reading +64/+128 instead of +8/+16). Explicit
+// VPBROADCASTQ m64 -> YMM/ZMM uses Tuple1Scalar disp8*8 accurately on all compilers
+// and runs purely on load pipes with zero ALU uops.
+static CHEETAH_FORCE_INLINE __m512i zmm_bcast_u64_safe(const uint64_t& m) noexcept {
+#if defined(__clang__)
+    __m512i v;
+    __asm__("vpbroadcastq %1, %0" : "=v"(v) : "m"(m));
+    return v;
+#else
+    return _mm512_set1_epi64(static_cast<long long>(m));
+#endif
+}
+
+static CHEETAH_FORCE_INLINE __m256i ymm_bcast_u64_safe(const uint64_t& m) noexcept {
+#if defined(__clang__)
+    __m256i v;
+    __asm__("vpbroadcastq %1, %0" : "=v"(v) : "m"(m));
+    return v;
+#else
+    return _mm256_set1_epi64x(static_cast<long long>(m));
+#endif
+}
+
+struct PackedTowerKara64 {
+    uint64_t m0;  // kGF256MulMat11D[w0]
+    uint64_t m1;  // kGF256MulMat11D[gf256_mul(alpha, w1)]
+    uint64_t m2;  // kGF256MulMat11D[w0 ^ w1]
 };
+
+static CHEETAH_FORCE_INLINE PackedTowerKara64 make_tower_kara64_prefold(uint16_t w, uint8_t alpha) noexcept {
+    const uint8_t w0 = static_cast<uint8_t>(w & 0xFFu);
+    const uint8_t w1 = static_cast<uint8_t>(w >> 8u);
+    return PackedTowerKara64{
+        kGF256MulMat11D[w0],
+        kGF256MulMat11D[gf256_mul(alpha, w1)],
+        kGF256MulMat11D[static_cast<uint8_t>(w0 ^ w1)],
+    };
+}
 
 struct PlanarVec64 {
     __m512i lo;
@@ -1014,6 +1048,23 @@ static CHEETAH_FORCE_INLINE PlanarVec64 tower_load_altmap_128B(const uint8_t* pt
 static CHEETAH_FORCE_INLINE void tower_store_altmap_128B(uint8_t* ptr, PlanarVec64 v, bool nt = false) noexcept {
     const __m512i o0 = _mm512_shuffle_i64x2(v.lo, v.hi, 0x44);
     const __m512i o1 = _mm512_shuffle_i64x2(v.lo, v.hi, 0xEE);
+    if (nt) {
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(ptr), o0);
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(ptr + 64), o1);
+    } else {
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(ptr), o0);
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(ptr + 64), o1);
+    }
+}
+
+static CHEETAH_FORCE_INLINE void tower_commit_altmap_128B(uint8_t* ptr, PlanarVec64 v,
+                                                          bool first_batch, bool nt) noexcept {
+    __m512i o0 = _mm512_shuffle_i64x2(v.lo, v.hi, 0x44);
+    __m512i o1 = _mm512_shuffle_i64x2(v.lo, v.hi, 0xEE);
+    if (!first_batch) {
+        o0 = _mm512_xor_si512(o0, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(ptr)));
+        o1 = _mm512_xor_si512(o1, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(ptr + 64)));
+    }
     if (nt) {
         _mm512_stream_si512(reinterpret_cast<__m512i*>(ptr), o0);
         _mm512_stream_si512(reinterpret_cast<__m512i*>(ptr + 64), o1);
@@ -1047,10 +1098,67 @@ static CHEETAH_FORCE_INLINE void tower_store_interleaved_128B(uint8_t* ptr, Plan
     }
 }
 
+static CHEETAH_FORCE_INLINE void tower_commit_interleaved_128B(uint8_t* ptr, PlanarVec64 v,
+                                                               bool first_batch, bool nt) noexcept {
+    __m512i o0 = _mm512_unpacklo_epi8(v.lo, v.hi);
+    __m512i o1 = _mm512_unpackhi_epi8(v.lo, v.hi);
+    if (!first_batch) {
+        o0 = _mm512_xor_si512(o0, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(ptr)));
+        o1 = _mm512_xor_si512(o1, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(ptr + 64)));
+    }
+    if (nt) {
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(ptr), o0);
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(ptr + 64), o1);
+    } else {
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(ptr), o0);
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(ptr + 64), o1);
+    }
+}
+
+CHEETAH_NOINLINE void gf65536_matmul_tail_lt64_scalar(uint8_t* const* __restrict dsts,
+                                                      uint32_t num_dst,
+                                                      const uint8_t* const* __restrict srcs,
+                                                      uint32_t num_src,
+                                                      const uint16_t* __restrict row_major_mat,
+                                                      uint8_t alpha,
+                                                      size_t cur_off,
+                                                      size_t tail_bytes,
+                                                      bool planar_altmap) noexcept {
+    const size_t h = tail_bytes >> 1u;
+    if (h == 0u) return;
+    for (uint32_t r = 0u; r < num_dst; ++r) {
+        const uint16_t* mrow = row_major_mat + static_cast<size_t>(r) * num_src;
+        uint8_t* dp = dsts[r] + cur_off;
+        for (size_t s = 0u; s < h; ++s) {
+            uint8_t a0 = 0u, a1 = 0u, a2 = 0u;
+            for (uint32_t j = 0u; j < num_src; ++j) {
+                const uint8_t* sp = srcs[j] + cur_off;
+                const uint8_t x0 = planar_altmap ? sp[s] : sp[2u * s];
+                const uint8_t x1 = planar_altmap ? sp[h + s] : sp[2u * s + 1u];
+                const uint16_t w = mrow[j];
+                const uint8_t w0 = static_cast<uint8_t>(w & 0xFFu);
+                const uint8_t w1 = static_cast<uint8_t>(w >> 8u);
+                a0 ^= gf256_mul(w0, x0);
+                a1 ^= gf256_mul(w1, x1);
+                a2 ^= gf256_mul(static_cast<uint8_t>(w0 ^ w1), static_cast<uint8_t>(x0 ^ x1));
+            }
+            const uint8_t y0 = static_cast<uint8_t>(a0 ^ gf256_mul(alpha, a1));
+            const uint8_t y1 = static_cast<uint8_t>(a0 ^ a2);
+            if (planar_altmap) {
+                dp[s] = y0;
+                dp[h + s] = y1;
+            } else {
+                dp[2u * s] = y0;
+                dp[2u * s + 1u] = y1;
+            }
+        }
+    }
+}
+
 template <int Rows, bool PlanarAltmap, bool Row0Ones>
 CHEETAH_NOINLINE void gf65536_matmul_tile_64B_ymm(uint8_t* const* __restrict dsts,
                                                   const uint8_t* const* __restrict srcs,
-                                                  const PackedTowerCoef* __restrict col_mat,
+                                                  const PackedTowerKara64* __restrict col_mat,
                                                   uint32_t num_src,
                                                   size_t offset,
                                                   size_t len,
@@ -1060,6 +1168,11 @@ CHEETAH_NOINLINE void gf65536_matmul_tile_64B_ymm(uint8_t* const* __restrict dst
     static_assert(Rows >= 1 && Rows <= 8, "Keep <= 16 planar EVEX YMM accumulators for zero spills");
     const bool preload_src0 = (col0_is_ones && first_batch);
     const uint32_t j_start = preload_src0 ? 1u : 0u;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
     for (size_t pos = 0; pos + 64 <= len; pos += 64) {
         const size_t cur = offset + pos;
         __m256i acc_lo[Rows];
@@ -1076,33 +1189,24 @@ CHEETAH_NOINLINE void gf65536_matmul_tile_64B_ymm(uint8_t* const* __restrict dst
                 s0_lo = p.lo;
                 s0_hi = p.hi;
             }
+            CHEETAH_UNROLL_FULL
             for (int r = 0; r < Rows; ++r) {
                 acc_lo[r] = s0_lo;
                 acc_hi[r] = s0_hi;
             }
-        } else if (first_batch) {
+        } else {
+            CHEETAH_UNROLL_FULL
             for (int r = 0; r < Rows; ++r) {
                 acc_lo[r] = _mm256_setzero_si256();
                 acc_hi[r] = _mm256_setzero_si256();
             }
-        } else {
-            for (int r = 0; r < Rows; ++r) {
-                const auto* dp = reinterpret_cast<const __m256i*>(dsts[r] + cur);
-                if constexpr (PlanarAltmap) {
-                    acc_lo[r] = _mm256_loadu_si256(dp);
-                    acc_hi[r] = _mm256_loadu_si256(dp + 1);
-                } else {
-                    const PlanarVec32 p = tower_deinterleave_inlane_64B(
-                        _mm256_loadu_si256(dp), _mm256_loadu_si256(dp + 1));
-                    acc_lo[r] = p.lo;
-                    acc_hi[r] = p.hi;
-                }
-            }
         }
 
-        const PackedTowerCoef* cm = col_mat + static_cast<size_t>(j_start) * Rows;
+        const PackedTowerKara64* cm = col_mat + static_cast<size_t>(j_start) * Rows;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
 #endif
         for (uint32_t j = j_start; j < num_src; ++j, cm += Rows) {
             const auto* sp = reinterpret_cast<const __m256i*>(srcs[j] + cur);
@@ -1122,29 +1226,41 @@ CHEETAH_NOINLINE void gf65536_matmul_tile_64B_ymm(uint8_t* const* __restrict dst
             }
             if constexpr (!Row0Ones || Rows > 1) {
                 const __m256i s_xor = _mm256_xor_si256(s_lo, s_hi);
+                CHEETAH_UNROLL_FULL
                 for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
-                    const __m256i p0 = gf256_mul_m256(s_lo, ymm_broadcast_u8(cm[r].k0));
-                    const __m256i p1 = gf256_mul_m256(s_hi, ymm_broadcast_u8(cm[r].k1));
-                    const __m256i p2 = gf256_mul_m256(s_xor, ymm_broadcast_u8(cm[r].k2));
+                    const __m256i p0 = _mm256_gf2p8affine_epi64_epi8(s_lo,  ymm_bcast_u64_safe(cm[r].m0), 0);
+                    const __m256i p1 = _mm256_gf2p8affine_epi64_epi8(s_hi,  ymm_bcast_u64_safe(cm[r].m1), 0);
+                    const __m256i p2 = _mm256_gf2p8affine_epi64_epi8(s_xor, ymm_bcast_u64_safe(cm[r].m2), 0);
                     acc_lo[r] = ymm_xor3(acc_lo[r], p0, p1);
                     acc_hi[r] = ymm_xor3(acc_hi[r], p0, p2);
                 }
             }
         }
 
+        CHEETAH_UNROLL_FULL
         for (int r = 0; r < Rows; ++r) {
+            __m256i out_lo = acc_lo[r];
+            __m256i out_hi = acc_hi[r];
             auto* dp = reinterpret_cast<__m256i*>(dsts[r] + cur);
             if constexpr (PlanarAltmap) {
+                if (!first_batch) {
+                    out_lo = _mm256_xor_si256(out_lo, _mm256_loadu_si256(dp));
+                    out_hi = _mm256_xor_si256(out_hi, _mm256_loadu_si256(dp + 1));
+                }
                 if (nt_store) {
-                    _mm256_stream_si256(dp, acc_lo[r]);
-                    _mm256_stream_si256(dp + 1, acc_hi[r]);
+                    _mm256_stream_si256(dp, out_lo);
+                    _mm256_stream_si256(dp + 1, out_hi);
                 } else {
-                    _mm256_storeu_si256(dp, acc_lo[r]);
-                    _mm256_storeu_si256(dp + 1, acc_hi[r]);
+                    _mm256_storeu_si256(dp, out_lo);
+                    _mm256_storeu_si256(dp + 1, out_hi);
                 }
             } else {
                 __m256i out0, out1;
-                tower_interleave_inlane_64B(PlanarVec32{acc_lo[r], acc_hi[r]}, out0, out1);
+                tower_interleave_inlane_64B(PlanarVec32{out_lo, out_hi}, out0, out1);
+                if (!first_batch) {
+                    out0 = _mm256_xor_si256(out0, _mm256_loadu_si256(dp));
+                    out1 = _mm256_xor_si256(out1, _mm256_loadu_si256(dp + 1));
+                }
                 if (nt_store) {
                     _mm256_stream_si256(dp, out0);
                     _mm256_stream_si256(dp + 1, out1);
@@ -1160,7 +1276,7 @@ CHEETAH_NOINLINE void gf65536_matmul_tile_64B_ymm(uint8_t* const* __restrict dst
 template <int Rows, bool PlanarAltmap, bool Row0Ones>
 CHEETAH_NOINLINE void gf65536_matmul_tile_128B(uint8_t* const* __restrict dsts,
                                                const uint8_t* const* __restrict srcs,
-                                               const PackedTowerCoef* __restrict col_mat,
+                                               const PackedTowerKara64* __restrict col_mat,
                                                uint32_t num_src,
                                                size_t offset,
                                                size_t len,
@@ -1170,47 +1286,137 @@ CHEETAH_NOINLINE void gf65536_matmul_tile_128B(uint8_t* const* __restrict dsts,
     static_assert(Rows >= 1 && Rows <= 8, "Keep <= 16 planar ZMM accumulators for zero spills");
     const bool preload_src0 = (col0_is_ones && first_batch);
     const uint32_t j_start = preload_src0 ? 1u : 0u;
-    const __m512i shuf = tower_deinterleave_shuffle_mask_512();
     size_t pos = 0;
 
+    if constexpr (Rows <= 4) {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+        for (; pos + 256 <= len; pos += 256) {
+            const size_t cur0 = offset + pos;
+            const size_t cur1 = cur0 + 128u;
+            __m512i acc0_lo[Rows], acc0_hi[Rows];
+            __m512i acc1_lo[Rows], acc1_hi[Rows];
+            if (preload_src0) {
+                PlanarVec64 s0, s1;
+                if constexpr (PlanarAltmap) {
+                    s0 = tower_load_altmap_128B(srcs[0] + cur0);
+                    s1 = tower_load_altmap_128B(srcs[0] + cur1);
+                } else {
+                    const __m512i shuf = tower_deinterleave_shuffle_mask_512();
+                    s0 = tower_load_interleaved_128B(srcs[0] + cur0, shuf);
+                    s1 = tower_load_interleaved_128B(srcs[0] + cur1, shuf);
+                }
+                CHEETAH_UNROLL_FULL
+                for (int r = 0; r < Rows; ++r) {
+                    acc0_lo[r] = s0.lo; acc0_hi[r] = s0.hi;
+                    acc1_lo[r] = s1.lo; acc1_hi[r] = s1.hi;
+                }
+            } else {
+                CHEETAH_UNROLL_FULL
+                for (int r = 0; r < Rows; ++r) {
+                    acc0_lo[r] = _mm512_setzero_si512(); acc0_hi[r] = _mm512_setzero_si512();
+                    acc1_lo[r] = _mm512_setzero_si512(); acc1_hi[r] = _mm512_setzero_si512();
+                }
+            }
+
+            const PackedTowerKara64* cm = col_mat + static_cast<size_t>(j_start) * Rows;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+            for (uint32_t j = j_start; j < num_src; ++j, cm += Rows) {
+                PlanarVec64 s0, s1;
+                if constexpr (PlanarAltmap) {
+                    s0 = tower_load_altmap_128B(srcs[j] + cur0);
+                    s1 = tower_load_altmap_128B(srcs[j] + cur1);
+                } else {
+                    const __m512i shuf = tower_deinterleave_shuffle_mask_512();
+                    s0 = tower_load_interleaved_128B(srcs[j] + cur0, shuf);
+                    s1 = tower_load_interleaved_128B(srcs[j] + cur1, shuf);
+                }
+                if constexpr (Row0Ones) {
+                    acc0_lo[0] = _mm512_xor_si512(acc0_lo[0], s0.lo);
+                    acc0_hi[0] = _mm512_xor_si512(acc0_hi[0], s0.hi);
+                    acc1_lo[0] = _mm512_xor_si512(acc1_lo[0], s1.lo);
+                    acc1_hi[0] = _mm512_xor_si512(acc1_hi[0], s1.hi);
+                }
+                if constexpr (!Row0Ones || Rows > 1) {
+                    const __m512i s0_xor = _mm512_xor_si512(s0.lo, s0.hi);
+                    const __m512i s1_xor = _mm512_xor_si512(s1.lo, s1.hi);
+                    CHEETAH_UNROLL_FULL
+                    for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
+                        const __m512i vm0  = zmm_bcast_u64_safe(cm[r].m0);
+                        const __m512i vm1  = zmm_bcast_u64_safe(cm[r].m1);
+                        const __m512i vm2  = zmm_bcast_u64_safe(cm[r].m2);
+                        const __m512i p0_0 = _mm512_gf2p8affine_epi64_epi8(s0.lo, vm0, 0);
+                        const __m512i p0_1 = _mm512_gf2p8affine_epi64_epi8(s1.lo, vm0, 0);
+                        acc0_lo[r] = zmm_xor3(acc0_lo[r], p0_0, _mm512_gf2p8affine_epi64_epi8(s0.hi,  vm1, 0));
+                        acc0_hi[r] = zmm_xor3(acc0_hi[r], p0_0, _mm512_gf2p8affine_epi64_epi8(s0_xor, vm2, 0));
+                        acc1_lo[r] = zmm_xor3(acc1_lo[r], p0_1, _mm512_gf2p8affine_epi64_epi8(s1.hi,  vm1, 0));
+                        acc1_hi[r] = zmm_xor3(acc1_hi[r], p0_1, _mm512_gf2p8affine_epi64_epi8(s1_xor, vm2, 0));
+                    }
+                }
+            }
+
+            CHEETAH_UNROLL_FULL
+            for (int r = 0; r < Rows; ++r) {
+                if constexpr (PlanarAltmap) {
+                    tower_commit_altmap_128B(dsts[r] + cur0, PlanarVec64{acc0_lo[r], acc0_hi[r]}, first_batch, nt_store);
+                    tower_commit_altmap_128B(dsts[r] + cur1, PlanarVec64{acc1_lo[r], acc1_hi[r]}, first_batch, nt_store);
+                } else {
+                    tower_commit_interleaved_128B(dsts[r] + cur0, PlanarVec64{acc0_lo[r], acc0_hi[r]}, first_batch, nt_store);
+                    tower_commit_interleaved_128B(dsts[r] + cur1, PlanarVec64{acc1_lo[r], acc1_hi[r]}, first_batch, nt_store);
+                }
+            }
+        }
+    }
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
     for (; pos + 128 <= len; pos += 128) {
         const size_t cur = offset + pos;
         __m512i acc_lo[Rows];
         __m512i acc_hi[Rows];
         if (preload_src0) {
-            const PlanarVec64 s0 = PlanarAltmap
-                                       ? tower_load_altmap_128B(srcs[0] + cur)
-                                       : tower_load_interleaved_128B(srcs[0] + cur, shuf);
+            PlanarVec64 s0;
+            if constexpr (PlanarAltmap) {
+                s0 = tower_load_altmap_128B(srcs[0] + cur);
+            } else {
+                s0 = tower_load_interleaved_128B(srcs[0] + cur, tower_deinterleave_shuffle_mask_512());
+            }
             CHEETAH_UNROLL_FULL
             for (int r = 0; r < Rows; ++r) {
                 acc_lo[r] = s0.lo;
                 acc_hi[r] = s0.hi;
             }
-        } else if (first_batch) {
+        } else {
             CHEETAH_UNROLL_FULL
             for (int r = 0; r < Rows; ++r) {
                 acc_lo[r] = _mm512_setzero_si512();
                 acc_hi[r] = _mm512_setzero_si512();
             }
-        } else {
-            CHEETAH_UNROLL_FULL
-            for (int r = 0; r < Rows; ++r) {
-                const PlanarVec64 d = PlanarAltmap
-                                          ? tower_load_altmap_128B(dsts[r] + cur)
-                                          : tower_load_interleaved_128B(dsts[r] + cur, shuf);
-                acc_lo[r] = d.lo;
-                acc_hi[r] = d.hi;
-            }
         }
 
-        const PackedTowerCoef* cm = col_mat + static_cast<size_t>(j_start) * Rows;
+        const PackedTowerKara64* cm = col_mat + static_cast<size_t>(j_start) * Rows;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
 #endif
         for (uint32_t j = j_start; j < num_src; ++j, cm += Rows) {
-            const PlanarVec64 s = PlanarAltmap
-                                      ? tower_load_altmap_128B(srcs[j] + cur)
-                                      : tower_load_interleaved_128B(srcs[j] + cur, shuf);
+            PlanarVec64 s;
+            if constexpr (PlanarAltmap) {
+                s = tower_load_altmap_128B(srcs[j] + cur);
+            } else {
+                s = tower_load_interleaved_128B(srcs[j] + cur, tower_deinterleave_shuffle_mask_512());
+            }
             if constexpr (Row0Ones) {
                 acc_lo[0] = _mm512_xor_si512(acc_lo[0], s.lo);
                 acc_hi[0] = _mm512_xor_si512(acc_hi[0], s.hi);
@@ -1219,9 +1425,9 @@ CHEETAH_NOINLINE void gf65536_matmul_tile_128B(uint8_t* const* __restrict dsts,
                 const __m512i s_xor = _mm512_xor_si512(s.lo, s.hi);
                 CHEETAH_UNROLL_FULL
                 for (int r = (Row0Ones ? 1 : 0); r < Rows; ++r) {
-                    const __m512i p0 = gf256_mul_m512(s.lo, zmm_broadcast_u8(cm[r].k0));
-                    const __m512i p1 = gf256_mul_m512(s.hi, zmm_broadcast_u8(cm[r].k1));
-                    const __m512i p2 = gf256_mul_m512(s_xor, zmm_broadcast_u8(cm[r].k2));
+                    const __m512i p0 = _mm512_gf2p8affine_epi64_epi8(s.lo,  zmm_bcast_u64_safe(cm[r].m0), 0);
+                    const __m512i p1 = _mm512_gf2p8affine_epi64_epi8(s.hi,  zmm_bcast_u64_safe(cm[r].m1), 0);
+                    const __m512i p2 = _mm512_gf2p8affine_epi64_epi8(s_xor, zmm_bcast_u64_safe(cm[r].m2), 0);
                     acc_lo[r] = zmm_xor3(acc_lo[r], p0, p1);
                     acc_hi[r] = zmm_xor3(acc_hi[r], p0, p2);
                 }
@@ -1231,9 +1437,9 @@ CHEETAH_NOINLINE void gf65536_matmul_tile_128B(uint8_t* const* __restrict dsts,
         CHEETAH_UNROLL_FULL
         for (int r = 0; r < Rows; ++r) {
             if constexpr (PlanarAltmap) {
-                tower_store_altmap_128B(dsts[r] + cur, PlanarVec64{acc_lo[r], acc_hi[r]}, nt_store);
+                tower_commit_altmap_128B(dsts[r] + cur, PlanarVec64{acc_lo[r], acc_hi[r]}, first_batch, nt_store);
             } else {
-                tower_store_interleaved_128B(dsts[r] + cur, PlanarVec64{acc_lo[r], acc_hi[r]}, nt_store);
+                tower_commit_interleaved_128B(dsts[r] + cur, PlanarVec64{acc_lo[r], acc_hi[r]}, first_batch, nt_store);
             }
         }
     }
@@ -2183,8 +2389,6 @@ CHEETAH_NOINLINE void gf256_matmul_aliased_small_512(uint8_t* const* dsts,
 }
 
 // XFER-01: 2-KiB L1d conflict-free source micro-panel for set-aliased GF16 matmul.
-// Packs JB=8 sources x 256 B (2 KiB contiguous stack panel, <= 1 L1d way/set, 0 WS growth) once
-// per (c_off, jb, sub), hoists tower twiddles once per (c_off, jb), and runs all dst row tiles!
 CHEETAH_NOINLINE void gf65536_matmul_aliased_packed_512(uint8_t* const* dsts,
                                                         uint32_t num_dst,
                                                         const uint8_t* const* srcs,
@@ -2197,19 +2401,20 @@ CHEETAH_NOINLINE void gf65536_matmul_aliased_packed_512(uint8_t* const* dsts,
                                                         size_t chunk_bytes,
                                                         bool row0_is_ones,
                                                         bool col0_is_ones) noexcept {
-    constexpr uint32_t kPackJb = 8u;
+    constexpr uint32_t kPackJb = 6u;
     constexpr size_t kPackTw = 256u;
-    constexpr uint32_t kHoistGroups8 = 2u;  // hoist up to 16 dst rows once per jb
     alignas(64) uint8_t sp[kPackJb][kPackTw];
     const uint8_t* sp_ptrs[kPackJb];
     for (uint32_t j = 0u; j < kPackJb; ++j) sp_ptrs[j] = sp[j];
 
-    PackedTowerCoef hoist8[kHoistGroups8][8u * kPackJb];
-    PackedTowerCoef col_buf[8u * kPackJb];
+    // Direct hoisted PackedTowerKara64 (2 * 48 * 24 B = 2,304 B stack, 0 col_buf, 0 per-256B copies):
+    //   hoist8[0] holds rows 0..7 (or single <=8-row tile);
+    //   hoist8[1] holds rows 8..15 (or single tail tile in {1,2,3,4,6}, or scratch for >16 rows).
+    PackedTowerKara64 hoist8[2u][8u * kPackJb];
     uint8_t* dp[8];
     (void)chunk_bytes;
 
-    auto run_tile = [&](uint32_t r0, uint32_t rcnt, const PackedTowerCoef* cm,
+    auto run_tile = [&](uint32_t r0, uint32_t rcnt, const PackedTowerKara64* cm,
                         uint32_t jcnt, size_t cur_off, size_t p_len, bool first) {
         const bool blk_row0 = row0_is_ones && (r0 == 0u);
         const bool eff_col0 = first && col0_is_ones;
@@ -2261,52 +2466,61 @@ CHEETAH_NOINLINE void gf65536_matmul_aliased_packed_512(uint8_t* const* dsts,
         }
     };
 
-    auto pack_tw = [&](PackedTowerCoef* dst_cm, uint32_t r0, uint32_t rcnt, uint32_t jb,
+    auto pack_tw = [&](PackedTowerKara64* dst_cm, uint32_t r0, uint32_t rcnt, uint32_t jb,
                        uint32_t jcnt) {
         for (uint32_t j = 0u; j < jcnt; ++j) {
             for (uint32_t r = 0u; r < rcnt; ++r) {
                 const uint16_t w = row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
-                const TowerTwiddle tw = make_tower_twiddle(w, alpha);
-                dst_cm[j * rcnt + r] = PackedTowerCoef{tw.k0, tw.k1, tw.k2, 0};
+                dst_cm[j * rcnt + r] = make_tower_kara64_prefold(w, alpha);
             }
         }
+    };
+
+    auto is_single_tile = [](uint32_t n) noexcept -> bool {
+        return n == 8u || n == 6u || n == 4u || n == 3u || n == 2u || n == 1u;
     };
 
     for (uint32_t jb = 0u; jb < num_src; ) {
         const uint32_t jcnt = min_u32(kPackJb, num_src - jb);
         const bool first = (jb == 0u);
-        for (uint32_t g = 0u; g < kHoistGroups8 && (g + 1u) * 8u <= num_dst; ++g) {
-            pack_tw(hoist8[g], g * 8u, 8u, jb, jcnt);
-        }
+        const bool hoist_g0 = (num_dst >= 8u);
+        const uint32_t rem_after_8 = hoist_g0 ? (num_dst - 8u) : num_dst;
+        const bool hoist_only_rem = (!hoist_g0 && is_single_tile(num_dst));
+        const bool hoist_g1 = (hoist_g0 && num_dst <= 16u && is_single_tile(rem_after_8));
+
+        if (hoist_g0) pack_tw(hoist8[0], 0u, 8u, jb, jcnt);
+        else if (hoist_only_rem) pack_tw(hoist8[0], 0u, num_dst, jb, jcnt);
+        if (hoist_g1) pack_tw(hoist8[1], 8u, rem_after_8, jb, jcnt);
+
         for (size_t sub = 0u; sub < len; ) {
             const size_t p_len = min_sz(kPackTw, len - sub);
             const size_t cur_off = offset + sub;
             for (uint32_t j = 0u; j < jcnt; ++j) {
                 pack_panel_bytes_512(sp[j], srcs[jb + j] + cur_off, p_len);
             }
-            uint32_t r0 = 0u;
-            uint32_t g = 0u;
-            while (num_dst - r0 >= 8u) {
-                if (g < kHoistGroups8) {
-                    run_tile(r0, 8u, hoist8[g], jcnt, cur_off, p_len, first);
-                } else {
-                    pack_tw(col_buf, r0, 8u, jb, jcnt);
-                    run_tile(r0, 8u, col_buf, jcnt, cur_off, p_len, first);
+            if (hoist_only_rem) {
+                run_tile(0u, num_dst, hoist8[0], jcnt, cur_off, p_len, first);
+            } else if (hoist_g0 && (rem_after_8 == 0u || hoist_g1)) {
+                run_tile(0u, 8u, hoist8[0], jcnt, cur_off, p_len, first);
+                if (hoist_g1) run_tile(8u, rem_after_8, hoist8[1], jcnt, cur_off, p_len, first);
+            } else {
+                uint32_t r0 = 0u;
+                if (hoist_g0) {
+                    run_tile(0u, 8u, hoist8[0], jcnt, cur_off, p_len, first);
+                    r0 = 8u;
                 }
-                r0 += 8u;
-                ++g;
+                while (num_dst - r0 >= 8u) { pack_tw(hoist8[1], r0, 8u, jb, jcnt); run_tile(r0, 8u, hoist8[1], jcnt, cur_off, p_len, first); r0 += 8u; }
+                while (num_dst - r0 >= 6u) { pack_tw(hoist8[1], r0, 6u, jb, jcnt); run_tile(r0, 6u, hoist8[1], jcnt, cur_off, p_len, first); r0 += 6u; }
+                while (num_dst - r0 >= 4u) { pack_tw(hoist8[1], r0, 4u, jb, jcnt); run_tile(r0, 4u, hoist8[1], jcnt, cur_off, p_len, first); r0 += 4u; }
+                while (num_dst - r0 >= 3u) { pack_tw(hoist8[1], r0, 3u, jb, jcnt); run_tile(r0, 3u, hoist8[1], jcnt, cur_off, p_len, first); r0 += 3u; }
+                while (num_dst - r0 >= 2u) { pack_tw(hoist8[1], r0, 2u, jb, jcnt); run_tile(r0, 2u, hoist8[1], jcnt, cur_off, p_len, first); r0 += 2u; }
+                while (num_dst - r0 >= 1u) { pack_tw(hoist8[1], r0, 1u, jb, jcnt); run_tile(r0, 1u, hoist8[1], jcnt, cur_off, p_len, first); r0 += 1u; }
             }
-            while (num_dst - r0 >= 6u) { pack_tw(col_buf, r0, 6u, jb, jcnt); run_tile(r0, 6u, col_buf, jcnt, cur_off, p_len, first); r0 += 6u; }
-            while (num_dst - r0 >= 4u) { pack_tw(col_buf, r0, 4u, jb, jcnt); run_tile(r0, 4u, col_buf, jcnt, cur_off, p_len, first); r0 += 4u; }
-            while (num_dst - r0 >= 3u) { pack_tw(col_buf, r0, 3u, jb, jcnt); run_tile(r0, 3u, col_buf, jcnt, cur_off, p_len, first); r0 += 3u; }
-            while (num_dst - r0 >= 2u) { pack_tw(col_buf, r0, 2u, jb, jcnt); run_tile(r0, 2u, col_buf, jcnt, cur_off, p_len, first); r0 += 2u; }
-            while (num_dst - r0 >= 1u) { pack_tw(col_buf, r0, 1u, jb, jcnt); run_tile(r0, 1u, col_buf, jcnt, cur_off, p_len, first); r0 += 1u; }
             sub += p_len;
         }
         jb += jcnt;
     }
 }
-
 }  // namespace
 
 CHEETAH_NOINLINE static void transpose_col_block_outofline(
@@ -2718,6 +2932,150 @@ void gf256_encode_1pass_pretransposed(uint8_t* const* __restrict dsts,
     }
 }
 
+static CHEETAH_NOINLINE void gf65536_matmul_unaliased_512(uint8_t* const* dsts,
+                                                          uint32_t num_dst,
+                                                          const uint8_t* const* srcs,
+                                                          uint32_t num_src,
+                                                          const uint16_t* row_major_mat,
+                                                          uint8_t alpha,
+                                                          size_t offset,
+                                                          size_t bulk_len,
+                                                          bool planar_altmap,
+                                                          size_t chunk_bytes,
+                                                          bool row0_is_ones,
+                                                          bool col0_is_ones,
+                                                          bool nt_store) noexcept {
+    // 128-entry PackedTowerKara64 (3,072 B stack <= 12,288 B worker limit):
+    //   num_dst <= 4 -> j_batch = 32 (4 * 32 = 128 entries; 16+4 and 28+4 remain single-batch!)
+    //   num_dst >= 5 -> j_batch = 16 (8 * 16 = 128 entries; 16 * 16 KiB = 256 KiB L2-resident!)
+    const uint32_t j_batch = (num_dst <= 4u) ? 32u : 16u;
+    constexpr uint32_t max_rows = 8u;
+    size_t c_step = bulk_len;
+    if (chunk_bytes > 0u) {
+        c_step = (chunk_bytes >= size_t{128u}) ? (chunk_bytes & ~size_t{63u}) : size_t{64u};
+    } else if ((num_dst > max_rows || num_src > j_batch) &&
+               static_cast<size_t>(num_src) * bulk_len >= (size_t{512u} << 10)) {
+        c_step = size_t{16384u};
+    }
+    if (c_step == 0u) c_step = bulk_len;
+
+    const bool single_jb = (num_src <= j_batch);
+    bool did_nt = false;
+    PackedTowerKara64 col_buf[128u];
+
+    auto pack_block = [&](uint32_t r0, uint32_t rcnt, uint32_t jb, uint32_t jcnt) noexcept {
+        for (uint32_t j = 0u; j < jcnt; ++j) {
+            for (uint32_t r = 0u; r < rcnt; ++r) {
+                const uint16_t w = row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
+                col_buf[j * rcnt + r] = make_tower_kara64_prefold(w, alpha);
+            }
+        }
+    };
+
+    auto exec_tile = [&](uint32_t r0, uint32_t rcnt, uint32_t jb, uint32_t jcnt,
+                         size_t c_off, size_t c_len) noexcept {
+        const bool blk_row0 = row0_is_ones && (r0 == 0u);
+        const bool first = (jb == 0u);
+        const bool is_final = (jb + jcnt == num_src);
+        uint8_t* const* d_ptr = dsts + r0;
+        const uint8_t* const* s_ptr = srcs + jb;
+        bool use_nt64 = nt_store && first && is_final && (c_len >= 64u);
+        if (use_nt64) {
+            for (uint32_t r = 0u; r < rcnt; ++r) {
+                if (((reinterpret_cast<uintptr_t>(d_ptr[r]) + offset + c_off) & size_t{63u}) != 0u) {
+                    use_nt64 = false;
+                    break;
+                }
+            }
+            did_nt |= use_nt64;
+        }
+        const bool eff_col0 = first && col0_is_ones;
+        if (planar_altmap) {
+            if (blk_row0) {
+                switch (rcnt) {
+                    case 8: gf65536_matmul_tile_128B<8, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 6: gf65536_matmul_tile_128B<6, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 4: gf65536_matmul_tile_128B<4, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 3: gf65536_matmul_tile_128B<3, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 2: gf65536_matmul_tile_128B<2, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 1: gf65536_matmul_tile_128B<1, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    default: break;
+                }
+            } else {
+                switch (rcnt) {
+                    case 8: gf65536_matmul_tile_128B<8, true, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 6: gf65536_matmul_tile_128B<6, true, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 4: gf65536_matmul_tile_128B<4, true, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 3: gf65536_matmul_tile_128B<3, true, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 2: gf65536_matmul_tile_128B<2, true, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 1: gf65536_matmul_tile_128B<1, true, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    default: break;
+                }
+            }
+        } else {
+            if (blk_row0) {
+                switch (rcnt) {
+                    case 8: gf65536_matmul_tile_128B<8, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 6: gf65536_matmul_tile_128B<6, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 4: gf65536_matmul_tile_128B<4, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 3: gf65536_matmul_tile_128B<3, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 2: gf65536_matmul_tile_128B<2, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 1: gf65536_matmul_tile_128B<1, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    default: break;
+                }
+            } else {
+                switch (rcnt) {
+                    case 8: gf65536_matmul_tile_128B<8, false, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 6: gf65536_matmul_tile_128B<6, false, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 4: gf65536_matmul_tile_128B<4, false, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 3: gf65536_matmul_tile_128B<3, false, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 2: gf65536_matmul_tile_128B<2, false, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    case 1: gf65536_matmul_tile_128B<1, false, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, eff_col0, use_nt64); break;
+                    default: break;
+                }
+            }
+        }
+    };
+
+    if (single_jb && num_dst <= max_rows) {
+        uint32_t r0 = 0u;
+        auto run_single = [&](uint32_t rcnt) {
+            pack_block(r0, rcnt, 0u, num_src);
+            for (size_t c_off = 0u; c_off < bulk_len; c_off += c_step) {
+                exec_tile(r0, rcnt, 0u, num_src, c_off, min_sz(c_step, bulk_len - c_off));
+            }
+            r0 += rcnt;
+        };
+        if (num_dst == 8u) run_single(8u);
+        else {
+            while (r0 + 6u <= num_dst) run_single(6u);
+            while (r0 + 4u <= num_dst) run_single(4u);
+            while (r0 + 3u <= num_dst) run_single(3u);
+            while (r0 + 2u <= num_dst) run_single(2u);
+            while (r0 + 1u <= num_dst) run_single(1u);
+        }
+    } else {
+        for (size_t c_off = 0u; c_off < bulk_len; c_off += c_step) {
+            const size_t c_len = min_sz(c_step, bulk_len - c_off);
+            auto run_row_group = [&](uint32_t r0, uint32_t rcnt) {
+                for (uint32_t jb = 0u; jb < num_src; jb += j_batch) {
+                    const uint32_t jcnt = min_u32(j_batch, num_src - jb);
+                    pack_block(r0, rcnt, jb, jcnt);
+                    exec_tile(r0, rcnt, jb, jcnt, c_off, c_len);
+                }
+            };
+            uint32_t r = 0u;
+            while (r + 8u <= num_dst) { run_row_group(r, 8u); r += 8u; }
+            while (r + 6u <= num_dst) { run_row_group(r, 6u); r += 6u; }
+            while (r + 4u <= num_dst) { run_row_group(r, 4u); r += 4u; }
+            while (r + 3u <= num_dst) { run_row_group(r, 3u); r += 3u; }
+            while (r + 2u <= num_dst) { run_row_group(r, 2u); r += 2u; }
+            while (r + 1u <= num_dst) { run_row_group(r, 1u); r += 1u; }
+        }
+    }
+    if (did_nt) _mm_sfence();
+}
+
 void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
                                    uint32_t num_dst,
                                    const uint8_t* const* srcs,
@@ -2736,105 +3094,27 @@ void gf65536_matmul_dispatch_range(uint8_t* const* dsts,
         for (uint32_t r = 0; r < num_dst; ++r) std::memset(dsts[r] + offset, 0, len);
         return;
     }
-    const bool aliased = (num_src >= 12u) && (len >= 1024u) &&
-                         matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3]);
-    if (aliased && !nt_store && num_dst >= 9u) [[unlikely]] {
-        gf65536_matmul_aliased_packed_512(dsts, num_dst, srcs, num_src, row_major_mat, alpha,
-                                          offset, len, planar_altmap, chunk_bytes, row0_is_ones,
-                                          col0_is_ones);
-        return;
-    }
-    const size_t c_step =
-        (chunk_bytes > 0) ? ((chunk_bytes >= size_t{128u}) ? (chunk_bytes & ~size_t{63u}) : size_t{64u}) : len;
-    bool did_nt = false;
-
-    PackedTowerCoef col_buf[8u * kSourceBatch];
-
-    auto run_row_block = [&](uint32_t r0, uint32_t rcnt) {
-        const bool blk_row0 = row0_is_ones && (r0 == 0u);
-        for (size_t c_off = 0; c_off < len; c_off += c_step) {
-            const size_t c_len = min_sz(c_step, len - c_off);
-            for (uint32_t jb = 0; jb < num_src; jb += kSourceBatch) {
-                const uint32_t jcnt = min_u32(kSourceBatch, num_src - jb);
-                for (uint32_t j = 0; j < jcnt; ++j) {
-                    for (uint32_t r = 0; r < rcnt; ++r) {
-                        const uint16_t w =
-                            row_major_mat[static_cast<size_t>(r0 + r) * num_src + (jb + j)];
-                        const TowerTwiddle tw = make_tower_twiddle(w, alpha);
-                        col_buf[j * rcnt + r] = PackedTowerCoef{tw.k0, tw.k1, tw.k2, 0};
-                    }
-                }
-                const bool first = (jb == 0u);
-                const bool is_final = (jb + jcnt == num_src);
-                uint8_t* const* d_ptr = dsts + r0;
-                const uint8_t* const* s_ptr = srcs + jb;
-                bool use_nt64 = nt_store && is_final && (c_len >= 64u);
-                if (use_nt64) {
-                    for (uint32_t r = 0u; r < rcnt; ++r) {
-                        if (((reinterpret_cast<uintptr_t>(d_ptr[r]) + offset + c_off) & size_t{63u}) != 0u) {
-                            use_nt64 = false;
-                            break;
-                        }
-                    }
-                    did_nt |= use_nt64;
-                }
-                if (planar_altmap) {
-                    if (blk_row0) {
-                        switch (rcnt) {
-                            case 8: gf65536_matmul_tile_128B<8, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 6: gf65536_matmul_tile_128B<6, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 4: gf65536_matmul_tile_128B<4, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 3: gf65536_matmul_tile_128B<3, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 2: gf65536_matmul_tile_128B<2, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 1: gf65536_matmul_tile_128B<1, true, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            default: break;
-                        }
-                    } else {
-                        switch (rcnt) {
-                            case 8: gf65536_matmul_tile_128B<8, true, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 6: gf65536_matmul_tile_128B<6, true, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 4: gf65536_matmul_tile_128B<4, true, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 3: gf65536_matmul_tile_128B<3, true, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 2: gf65536_matmul_tile_128B<2, true, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 1: gf65536_matmul_tile_128B<1, true, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            default: break;
-                        }
-                    }
-                } else {
-                    if (blk_row0) {
-                        switch (rcnt) {
-                            case 8: gf65536_matmul_tile_128B<8, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 6: gf65536_matmul_tile_128B<6, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 4: gf65536_matmul_tile_128B<4, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 3: gf65536_matmul_tile_128B<3, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 2: gf65536_matmul_tile_128B<2, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 1: gf65536_matmul_tile_128B<1, false, true>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            default: break;
-                        }
-                    } else {
-                        switch (rcnt) {
-                            case 8: gf65536_matmul_tile_128B<8, false, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 6: gf65536_matmul_tile_128B<6, false, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 4: gf65536_matmul_tile_128B<4, false, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 3: gf65536_matmul_tile_128B<3, false, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 2: gf65536_matmul_tile_128B<2, false, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            case 1: gf65536_matmul_tile_128B<1, false, false>(d_ptr, s_ptr, col_buf, jcnt, offset + c_off, c_len, first, col0_is_ones, use_nt64); break;
-                            default: break;
-                        }
-                    }
-                }
-            }
+    const size_t bulk_len = len & ~size_t{63u};
+    const size_t tail_len = len & size_t{63u};
+    if (bulk_len > 0u) {
+        const bool aliased = (num_src >= 12u) && (bulk_len >= 1024u) &&
+                             matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3]);
+        const bool aliased_64k = aliased && (bulk_len >= 65536u) &&
+                                 matmul_ptrs_l2_64k_aliased(srcs[0], srcs[1], srcs[2], srcs[3]);
+        if (!nt_store && ((aliased && num_dst >= 9u) || (aliased_64k && num_dst >= 4u))) [[unlikely]] {
+            gf65536_matmul_aliased_packed_512(dsts, num_dst, srcs, num_src, row_major_mat, alpha,
+                                              offset, bulk_len, planar_altmap, chunk_bytes,
+                                              row0_is_ones, col0_is_ones);
+        } else {
+            gf65536_matmul_unaliased_512(dsts, num_dst, srcs, num_src, row_major_mat, alpha,
+                                         offset, bulk_len, planar_altmap, chunk_bytes,
+                                         row0_is_ones, col0_is_ones, nt_store);
         }
-    };
-
-    uint32_t r = 0;
-    while (r + 8u <= num_dst) { run_row_block(r, 8u); r += 8u; }
-    while (r + 6u <= num_dst) { run_row_block(r, 6u); r += 6u; }
-    while (r + 4u <= num_dst) { run_row_block(r, 4u); r += 4u; }
-    while (r + 3u <= num_dst) { run_row_block(r, 3u); r += 3u; }
-    while (r + 2u <= num_dst) { run_row_block(r, 2u); r += 2u; }
-    while (r + 1u <= num_dst) { run_row_block(r, 1u); r += 1u; }
-    if (did_nt) _mm_sfence();
+    }
+    if (tail_len >= 2u) [[unlikely]] {
+        gf65536_matmul_tail_lt64_scalar(dsts, num_dst, srcs, num_src, row_major_mat, alpha,
+                                        offset + bulk_len, tail_len, planar_altmap);
+    }
 }
 
 bool gf256_build_cauchy_merged_repair_gfni(uint8_t* merged_mat,

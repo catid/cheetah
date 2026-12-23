@@ -11,9 +11,12 @@
 
 #include "cheetah.h"
 #include "cheetah.hpp"
+#include "core/gf256.hpp"
+#include "core/gf65536_tower.hpp"
 #if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
 #include "core/regime0_direct.hpp"
 #include "core/regime1_gf256_lch.hpp"
+#include "regime0/regime0_kernels_gfni.hpp"
 #endif
 #include "core/topology.hpp"
 #include "portable/portable_factory.hpp"
@@ -1522,6 +1525,391 @@ void test_cycle2_t16_dual_acc_stack_slab_and_ccd_caps(const cheetah_core::Hardwa
 
 }  // namespace
 
+
+static uint16_t track_d_read_sym16(const uint8_t* base, size_t total_len, size_t sym_idx,
+                                   bool planar_altmap) noexcept {
+    if (!planar_altmap) {
+        return static_cast<uint16_t>(base[2u * sym_idx]) |
+               (static_cast<uint16_t>(base[2u * sym_idx + 1u]) << 8u);
+    }
+    const size_t blk_sym = (sym_idx >> 5u) << 5u;
+    const size_t blk_off = blk_sym * 2u;
+    const size_t rem_bytes = total_len - blk_off;
+    const size_t h = (rem_bytes >= 64u) ? 32u : (rem_bytes >> 1u);
+    const size_t lane = sym_idx - blk_sym;
+    return static_cast<uint16_t>(base[blk_off + lane]) |
+           (static_cast<uint16_t>(base[blk_off + h + lane]) << 8u);
+}
+
+static void track_d_write_sym16(uint8_t* base, size_t total_len, size_t sym_idx,
+                                uint16_t val, bool planar_altmap, bool xor_acc) noexcept {
+    const uint8_t lo = static_cast<uint8_t>(val & 0xFFu);
+    const uint8_t hi = static_cast<uint8_t>(val >> 8u);
+    if (!planar_altmap) {
+        if (xor_acc) {
+            base[2u * sym_idx] ^= lo;
+            base[2u * sym_idx + 1u] ^= hi;
+        } else {
+            base[2u * sym_idx] = lo;
+            base[2u * sym_idx + 1u] = hi;
+        }
+        return;
+    }
+    const size_t blk_sym = (sym_idx >> 5u) << 5u;
+    const size_t blk_off = blk_sym * 2u;
+    const size_t rem_bytes = total_len - blk_off;
+    const size_t h = (rem_bytes >= 64u) ? 32u : (rem_bytes >> 1u);
+    const size_t lane = sym_idx - blk_sym;
+    if (xor_acc) {
+        base[blk_off + lane] ^= lo;
+        base[blk_off + h + lane] ^= hi;
+    } else {
+        base[blk_off + lane] = lo;
+        base[blk_off + h + lane] = hi;
+    }
+}
+
+static void track_d_scalar_oracle_gf16_matmul(uint8_t* const* dsts,
+                                              uint32_t num_dst,
+                                              size_t dst_offset,
+                                              const uint8_t* const* srcs,
+                                              uint32_t num_src,
+                                              size_t src_offset,
+                                              const uint16_t* row_major_mat,
+                                              uint8_t alpha,
+                                              size_t len,
+                                              bool src_planar,
+                                              bool dst_planar,
+                                              bool xor_acc) noexcept {
+    CHECK((len & 1u) == 0u);
+    const size_t num_syms = len >> 1u;
+    for (uint32_t r = 0u; r < num_dst; ++r) {
+        uint8_t* dp = dsts[r] + dst_offset;
+        const uint16_t* mrow = row_major_mat + static_cast<size_t>(r) * num_src;
+        for (size_t s = 0u; s < num_syms; ++s) {
+            uint16_t acc = 0u;
+            for (uint32_t j = 0u; j < num_src; ++j) {
+                const uint16_t x = track_d_read_sym16(srcs[j] + src_offset, len, s, src_planar);
+                acc ^= cheetah_core::tower_mul(mrow[j], x, alpha);
+            }
+            track_d_write_sym16(dp, len, s, acc, dst_planar, xor_acc);
+        }
+    }
+}
+
+void test_track_d_deferred_alpha_splithalf_and_vtbl3ac_oracle() {
+    using namespace cheetah_core;
+
+    uint64_t rng = 0xD020CAFE12345678ULL;
+    auto next_u64 = [&]() noexcept -> uint64_t {
+        rng ^= rng << 13u;
+        rng ^= rng >> 7u;
+        rng ^= rng << 17u;
+        return rng;
+    };
+
+    const uint8_t test_alphas[] = {
+        kDefaultTowerAlpha,
+        kValidTowerAlphas[0],
+        kValidTowerAlphas[37],
+        kValidTowerAlphas[127],
+    };
+    for (uint8_t a : test_alphas) {
+        CHECK(gf65536_is_valid_alpha(a));
+    }
+
+    std::vector<size_t> tail_and_edge_lens;
+    for (size_t eb = 2u; eb <= 62u; eb += 2u) tail_and_edge_lens.push_back(eb);
+    for (size_t eb : {size_t{64}, size_t{66}, size_t{94}, size_t{126}, size_t{128}, size_t{130},
+                      size_t{190}, size_t{192}, size_t{194}, size_t{254}, size_t{256}, size_t{258},
+                      size_t{514}, size_t{1090}}) {
+        tail_and_edge_lens.push_back(eb);
+    }
+
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    const bool has_avx2_gfni = cheetah_internal::isa_is_available(CHEETAH_ISA_AVX2_GFNI);
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+    const bool has_avx512_gfni = cheetah_internal::isa_is_available(CHEETAH_ISA_AVX512_GFNI);
+# else
+    const bool has_avx512_gfni = false;
+# endif
+    if (has_avx2_gfni || has_avx512_gfni) {
+        struct DimCase { uint32_t R; uint32_t K; };
+        const DimCase dims[] = {
+            {1u, 1u}, {2u, 3u}, {3u, 7u}, {4u, 16u}, {4u, 33u},
+            {5u, 17u}, {6u, 17u}, {7u, 9u}, {8u, 17u}, {9u, 33u}, {13u, 19u}, {16u, 17u},
+        };
+        for (uint8_t alpha : test_alphas) {
+            for (const auto& dc : dims) {
+                for (int planar_i = 0; planar_i < 2; ++planar_i) {
+                    const bool planar = (planar_i != 0);
+                    for (int r0_i = 0; r0_i < 2; ++r0_i) {
+                        for (int c0_i = 0; c0_i < 2; ++c0_i) {
+                            const bool r0_ones = (r0_i != 0);
+                            const bool c0_ones = (c0_i != 0);
+                            std::vector<uint16_t> mat(static_cast<size_t>(dc.R) * dc.K);
+                            for (uint32_t r = 0u; r < dc.R; ++r) {
+                                for (uint32_t j = 0u; j < dc.K; ++j) {
+                                    uint16_t w = static_cast<uint16_t>(next_u64());
+                                    if (r0_ones && r == 0u) w = 1u;
+                                    if (c0_ones && j == 0u) w = 1u;
+                                    mat[static_cast<size_t>(r) * dc.K + j] = w;
+                                }
+                            }
+                            for (size_t idx_l = 0u; idx_l < tail_and_edge_lens.size(); ++idx_l) {
+                                const size_t len = tail_and_edge_lens[idx_l];
+                                if (dc.R > 6u && len < 64u && (len % 14u) != 2u && len != 62u) continue;
+                                if (alpha != kDefaultTowerAlpha && len < 64u && len != 2u && len != 30u && len != 62u) continue;
+
+                                const size_t off = ((idx_l & 1u) != 0u) ? 2u : 0u;
+                                const bool nt_req = ((idx_l & 3u) == 0u);
+                                const size_t pitch = ((off + len + 127u) & ~size_t{63u});
+                                cheetah::AlignedBuffer src_arena(static_cast<size_t>(dc.K) * pitch);
+                                cheetah::AlignedBuffer ref_arena(static_cast<size_t>(dc.R) * pitch);
+                                cheetah::AlignedBuffer got_arena(static_cast<size_t>(dc.R) * pitch);
+                                for (size_t b = 0u; b < src_arena.size(); ++b) {
+                                    src_arena.data()[b] = static_cast<uint8_t>(next_u64());
+                                }
+                                std::memset(ref_arena.data(), 0xA5, ref_arena.size());
+                                std::vector<const uint8_t*> sptrs(dc.K);
+                                std::vector<uint8_t*> rptrs(dc.R), gptrs(dc.R);
+                                for (uint32_t j = 0u; j < dc.K; ++j) sptrs[j] = src_arena.data() + static_cast<size_t>(j) * pitch;
+                                for (uint32_t r = 0u; r < dc.R; ++r) {
+                                    rptrs[r] = ref_arena.data() + static_cast<size_t>(r) * pitch;
+                                    gptrs[r] = got_arena.data() + static_cast<size_t>(r) * pitch;
+                                }
+
+                                track_d_scalar_oracle_gf16_matmul(
+                                    rptrs.data(), dc.R, off, sptrs.data(), dc.K, off,
+                                    mat.data(), alpha, len, planar, planar, /*xor_acc=*/false);
+
+                                if (has_avx2_gfni) {
+                                    std::memset(got_arena.data(), 0xA5, got_arena.size());
+                                    r0_gfni::gf65536_matmul_dispatch_range(
+                                        gptrs.data(), dc.R, sptrs.data(), dc.K, mat.data(), alpha,
+                                        off, len, planar, 0u, r0_ones, c0_ones, nt_req);
+                                    CHECK(std::memcmp(got_arena.data(), ref_arena.data(), ref_arena.size()) == 0);
+                                }
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+                                if (has_avx512_gfni) {
+                                    std::memset(got_arena.data(), 0xA5, got_arena.size());
+                                    r0_avx512_gfni::gf65536_matmul_dispatch_range(
+                                        gptrs.data(), dc.R, sptrs.data(), dc.K, mat.data(), alpha,
+                                        off, len, planar, 0u, r0_ones, c0_ones, nt_req);
+                                    if (std::memcmp(got_arena.data(), ref_arena.data(), ref_arena.size()) != 0) {
+                                        for (size_t bi = 0u; bi < ref_arena.size(); ++bi) {
+                                            if (got_arena.data()[bi] != ref_arena.data()[bi]) {
+                                                std::fprintf(stderr,
+                                                    "AVX512_GFNI MISMATCH: alpha=0x%02x R=%u K=%u len=%zu off=%zu planar=%d r0=%d c0=%d nt=%d row=%zu byte=%zu got=0x%02x ref=0x%02x\n",
+                                                    alpha, dc.R, dc.K, len, off, int(planar), int(r0_ones), int(c0_ones), int(nt_req),
+                                                    bi / pitch, bi % pitch, got_arena.data()[bi], ref_arena.data()[bi]);
+                                                break;
+                                            }
+                                        }
+                                        CHECK(false);
+                                    }
+                                }
+# endif
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1B. 64 KiB-strided L2-aliased source pointers (exercising gf65536_matmul_aliased_packed_512 / _avx2)
+        {
+            const uint32_t R = 11u, K = 18u;
+            const size_t pitch = 65536u;
+            const size_t len = 1090u;
+            cheetah::AlignedBuffer src_aliased(static_cast<size_t>(K) * pitch);
+            for (size_t b = 0u; b < src_aliased.size(); ++b) src_aliased.data()[b] = static_cast<uint8_t>(next_u64());
+            std::vector<const uint8_t*> sptrs(K);
+            for (uint32_t j = 0u; j < K; ++j) sptrs[j] = src_aliased.data() + static_cast<size_t>(j) * pitch;
+
+            for (uint8_t alpha : {kDefaultTowerAlpha, kValidTowerAlphas[37]}) {
+                for (bool planar : {true, false}) {
+                    std::vector<uint16_t> mat(static_cast<size_t>(R) * K);
+                    for (size_t i = 0u; i < mat.size(); ++i) mat[i] = static_cast<uint16_t>(next_u64());
+                    for (uint32_t j = 0u; j < K; ++j) mat[j] = 1u;
+                    for (uint32_t r = 0u; r < R; ++r) mat[static_cast<size_t>(r) * K] = 1u;
+
+                    cheetah::AlignedBuffer ref_dst(static_cast<size_t>(R) * 2048u);
+                    cheetah::AlignedBuffer got_dst(static_cast<size_t>(R) * 2048u);
+                    std::vector<uint8_t*> rptrs(R), gptrs(R);
+                    for (uint32_t r = 0u; r < R; ++r) {
+                        rptrs[r] = ref_dst.data() + static_cast<size_t>(r) * 2048u;
+                        gptrs[r] = got_dst.data() + static_cast<size_t>(r) * 2048u;
+                    }
+                    std::memset(ref_dst.data(), 0x5C, ref_dst.size());
+                    track_d_scalar_oracle_gf16_matmul(rptrs.data(), R, 0u, sptrs.data(), K, 0u,
+                                                      mat.data(), alpha, len, planar, planar, false);
+                    if (has_avx2_gfni) {
+                        std::memset(got_dst.data(), 0x5C, got_dst.size());
+                        r0_gfni::gf65536_matmul_dispatch_range(gptrs.data(), R, sptrs.data(), K,
+                                                               mat.data(), alpha, 0u, len, planar, 0u, true, true, false);
+                        CHECK(std::memcmp(got_dst.data(), ref_dst.data(), ref_dst.size()) == 0);
+                    }
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+                    if (has_avx512_gfni) {
+                        std::memset(got_dst.data(), 0x5C, got_dst.size());
+                        r0_avx512_gfni::gf65536_matmul_dispatch_range(gptrs.data(), R, sptrs.data(), K,
+                                                                      mat.data(), alpha, 0u, len, planar, 0u, true, true, false);
+                        CHECK(std::memcmp(got_dst.data(), ref_dst.data(), ref_dst.size()) == 0);
+                    }
+# endif
+                }
+            }
+        }
+    }
+#endif
+
+    // 2. Portable / ARM64 VTBL-3Ac Kernel-Table Scalar Oracle
+    {
+        const CheetahCpuIsa port_isas[] = {
+            CHEETAH_ISA_SCALAR, CHEETAH_ISA_SSSE3, CHEETAH_ISA_AVX2, CHEETAH_ISA_AVX512,
+            CHEETAH_ISA_NEON, CHEETAH_ISA_NEON_SHA3, CHEETAH_ISA_SVE2,
+        };
+        for (CheetahCpuIsa isa : port_isas) {
+            if (!cheetah_internal::isa_is_available(isa)) continue;
+            const auto* pkt = portable::get_portable_kernels_for_isa(isa);
+            if (!pkt || !pkt->gf16_matmul) continue;
+            const bool is_arm_neon = (isa == CHEETAH_ISA_NEON || isa == CHEETAH_ISA_NEON_SHA3 || isa == CHEETAH_ISA_SVE2);
+
+            for (uint8_t alpha : {kDefaultTowerAlpha, kValidTowerAlphas[0], kValidTowerAlphas[99]}) {
+                for (uint32_t R : {1u, 2u, 3u, 5u, 8u}) {
+                    for (uint32_t K : {1u, 7u, 9u, 17u, 33u}) {
+                        std::vector<uint16_t> mat(static_cast<size_t>(R) * K);
+                        std::vector<TowerTwiddle> tw(static_cast<size_t>(R) * K);
+                        for (size_t i = 0u; i < mat.size(); ++i) {
+                            mat[i] = static_cast<uint16_t>(next_u64());
+                            tw[i] = make_tower_twiddle(mat[i], alpha);
+                        }
+                        for (size_t len : tail_and_edge_lens) {
+                            if (!is_arm_neon && (len & 63u) != 0u) continue;
+                            if (is_arm_neon && len < 64u && K > 9u && len != 2u && len != 30u && len != 62u) continue;
+                            for (int mode = 0; mode < 8; ++mode) {
+                                const bool sp = (mode & 1) != 0;
+                                const bool dp = (mode & 2) != 0;
+                                const bool xa = (mode & 4) != 0;
+                                if (len < 64u && K > 9u && mode != 0 && mode != 7) continue;
+
+                                const size_t pitch = ((len + 127u) & ~size_t{63u});
+                                cheetah::AlignedBuffer sbuf(static_cast<size_t>(K) * pitch);
+                                cheetah::AlignedBuffer rbuf(static_cast<size_t>(R) * pitch);
+                                cheetah::AlignedBuffer gbuf(static_cast<size_t>(R) * pitch);
+                                for (size_t b = 0u; b < sbuf.size(); ++b) sbuf.data()[b] = static_cast<uint8_t>(next_u64());
+                                for (size_t b = 0u; b < rbuf.size(); ++b) {
+                                    const uint8_t v = static_cast<uint8_t>(next_u64());
+                                    rbuf.data()[b] = v;
+                                    gbuf.data()[b] = v;
+                                }
+                                std::vector<const uint8_t*> sptrs(K);
+                                std::vector<uint8_t*> rptrs(R), gptrs(R);
+                                for (uint32_t j = 0u; j < K; ++j) sptrs[j] = sbuf.data() + static_cast<size_t>(j) * pitch;
+                                for (uint32_t r = 0u; r < R; ++r) {
+                                    rptrs[r] = rbuf.data() + static_cast<size_t>(r) * pitch;
+                                    gptrs[r] = gbuf.data() + static_cast<size_t>(r) * pitch;
+                                }
+                                track_d_scalar_oracle_gf16_matmul(rptrs.data(), R, 8u, sptrs.data(), K, 8u,
+                                                                  mat.data(), alpha, len, sp, dp, xa);
+                                pkt->gf16_matmul(gptrs.data(), R, 8u, sptrs.data(), K, 8u,
+                                                 tw.data(), len, sp, dp, xa);
+                                CHECK(std::memcmp(gbuf.data(), rbuf.data(), rbuf.size()) == 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. PhiLCH16 (SplitHalfTw512 Radix-2 / Radix-4 / Radix-8, full & partial-erasure masks)
+    {
+        struct LchCase { uint32_t K; uint32_t R; };
+        const LchCase lch_cases[] = {
+            {260u, 12u},
+            {64u,  200u},
+            {300u, 64u},
+        };
+        const size_t lch_sizes[] = {2u, 6u, 30u, 62u, 64u, 66u, 94u, 126u, 128u, 130u, 192u, 194u, 514u};
+        for (const auto& lc : lch_cases) {
+            CheetahOptions o_ref = cheetah_options_default();
+            o_ref.engine = CHEETAH_ENGINE_PHILCH16;
+            o_ref.cpu_isa = CHEETAH_ISA_SCALAR;
+            CheetahPlan* p_ref = nullptr;
+            CHECK(cheetah_plan_create(lc.K, lc.R, &o_ref, &p_ref) == CHEETAH_SUCCESS && p_ref != nullptr);
+
+            CheetahOptions o_auto = cheetah_options_default();
+            o_auto.engine = CHEETAH_ENGINE_PHILCH16;
+            o_auto.cpu_isa = CHEETAH_ISA_AUTO;
+            CheetahPlan* p_auto = nullptr;
+            CHECK(cheetah_plan_create(lc.K, lc.R, &o_auto, &p_auto) == CHEETAH_SUCCESS && p_auto != nullptr);
+
+            for (size_t S : lch_sizes) {
+                size_t ws_ref_b = 0u, ws_auto_b = 0u;
+                CHECK(cheetah_plan_scratch_bytes(p_ref, S, CHEETAH_OP_ENCODE | CHEETAH_OP_VERIFY | CHEETAH_OP_RECOVER, 0u, &ws_ref_b) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_scratch_bytes(p_auto, S, CHEETAH_OP_ENCODE | CHEETAH_OP_VERIFY | CHEETAH_OP_RECOVER, 0u, &ws_auto_b) == CHEETAH_SUCCESS);
+                cheetah::AlignedBuffer ws_ref(std::max<size_t>(64u, ws_ref_b));
+                cheetah::AlignedBuffer ws_auto(std::max<size_t>(64u, ws_auto_b));
+
+                const size_t pitch = ((S + 63u) & ~size_t{63u});
+                cheetah::AlignedBuffer data_buf(static_cast<size_t>(lc.K) * pitch);
+                cheetah::AlignedBuffer par_ref(static_cast<size_t>(lc.R) * pitch);
+                cheetah::AlignedBuffer par_auto(static_cast<size_t>(lc.R) * pitch);
+                for (size_t b = 0u; b < data_buf.size(); ++b) data_buf.data()[b] = static_cast<uint8_t>(next_u64());
+
+                std::vector<const void*> d_in(lc.K), p_in(lc.R);
+                std::vector<void*> pr_out(lc.R), pa_out(lc.R);
+                for (uint32_t i = 0u; i < lc.K; ++i) d_in[i] = data_buf.data() + static_cast<size_t>(i) * pitch;
+                for (uint32_t r = 0u; r < lc.R; ++r) {
+                    pr_out[r] = par_ref.data() + static_cast<size_t>(r) * pitch;
+                    pa_out[r] = par_auto.data() + static_cast<size_t>(r) * pitch;
+                    p_in[r] = pa_out[r];
+                }
+                CHECK(cheetah_plan_encode(p_ref, S, d_in.data(), pr_out.data(), ws_ref.data(), ws_ref_b) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_encode(p_auto, S, d_in.data(), pa_out.data(), ws_auto.data(), ws_auto_b) == CHEETAH_SUCCESS);
+                for (uint32_t r = 0u; r < lc.R; ++r) {
+                    CHECK(std::memcmp(pr_out[r], pa_out[r], S) == 0);
+                }
+                uint8_t valid = 0u;
+                CHECK(cheetah_plan_verify(p_auto, S, d_in.data(), p_in.data(), &valid, ws_auto.data(), ws_auto_b) == CHEETAH_SUCCESS && valid == 1u);
+
+                const uint32_t N = lc.K + lc.R;
+                cheetah::AlignedBuffer rec_buf(static_cast<size_t>(lc.R) * pitch);
+                std::vector<void*> shards(N, nullptr);
+                std::vector<uint8_t> erased(N, 0u);
+                for (uint32_t i = 0u; i < lc.K; ++i) shards[i] = data_buf.data() + static_cast<size_t>(i) * pitch;
+                for (uint32_t r = 0u; r < lc.R; ++r) shards[lc.K + r] = pa_out[r];
+
+                const uint32_t e_cnt = std::min<uint32_t>(lc.R, 11u);
+                std::vector<uint32_t> e_idx;
+                for (uint32_t u = 0u; u < e_cnt; ++u) {
+                    const uint32_t idx = (u * 29u + 3u) % N;
+                    if (erased[idx] == 0u) {
+                        erased[idx] = 1u;
+                        shards[idx] = rec_buf.data() + static_cast<size_t>(e_idx.size()) * pitch;
+                        std::memset(shards[idx], 0xEE, pitch);
+                        e_idx.push_back(idx);
+                    }
+                }
+                CHECK(cheetah_plan_recover(p_auto, S, shards.data(), erased.data(), CHEETAH_RECOVER_ALL,
+                                           ws_auto.data(), ws_auto_b) == CHEETAH_SUCCESS);
+                for (size_t k = 0u; k < e_idx.size(); ++k) {
+                    const uint32_t idx = e_idx[k];
+                    const uint8_t* orig = (idx < lc.K) ? (data_buf.data() + static_cast<size_t>(idx) * pitch)
+                                                       : static_cast<const uint8_t*>(pr_out[idx - lc.K]);
+                    CHECK(std::memcmp(shards[idx], orig, S) == 0);
+                }
+            }
+            cheetah_plan_destroy(p_auto);
+            cheetah_plan_destroy(p_ref);
+        }
+    }
+
+    std::printf("[PASS] Track D Deferred-alpha, SplitHalfTw512 & VTBL-3Ac scalar-oracle parity\n");
+}
+
 int main() {
     const cheetah_core::r2b32::R2B32KernelTable* kt = select_best_r2b32_kt();
     const cheetah_core::HardwareTopology eff_topo =
@@ -1534,6 +1922,7 @@ int main() {
     test_track3_quotient32_and_prepared(kt, eff_topo, avail_cpus);
     test_cycle1_regime1_mt_bary8_and_direct_nt(eff_topo, avail_cpus);
     test_cycle2_t16_dual_acc_stack_slab_and_ccd_caps(eff_topo, avail_cpus);
+    test_track_d_deferred_alpha_splithalf_and_vtbl3ac_oracle();
 
     std::printf("ALL CHEETAH INTERNAL TESTS PASSED (%d checks)!\n", g_checks.load());
     return 0;

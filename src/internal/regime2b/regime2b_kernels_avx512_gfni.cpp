@@ -3607,6 +3607,137 @@ static CHEETAH_NOINLINE void tower_xor_scale_inplace_512_k(uint8_t* dst,
     }
 }
 
+
+// ============================================================================
+// Split-Half 64B-Altmap ZMM Twiddle Operator (0 output shuffles, 4..5 insns/64B!)
+// ============================================================================
+// For a 64B-Altmap vector y = [32B y_lo | 32B y_hi] and pre-folded Karatsuba (k0, k1, k2):
+//   yw_lo = k0*y_lo ^ k1*y_hi
+//   yw_hi = (k0 ^ k2)*y_lo ^ k2*y_hi
+// By F_2-linearity of VGF2P8AFFINEQB, mat(k0 ^ k2) == mat(k0) ^ mat(k2), so two per-half
+// 512-bit affine matrices evaluate w * y directly in 64B-Altmap layout with ZERO output shuffles:
+//   m_same  = [4x mat(k0) | 4x mat(k2)]
+//   m_cross = [4x mat(k1) | 4x mat(k0 ^ k2)]
+// Used across all single-twiddle (Radix-2 & scale) kernels where 2 GFNI + 1 VSHUFI64X2 beats
+// 4x VSHUFI64X2 unpack/repack + 3 GFNI by +21%, while fused multi-twiddle Radix-4 (9 GFNI) and
+// Radix-8 (21 GFNI) retain 128B unpack-once/repack-once (saving 25% GFNI instructions).
+struct SplitHalfTw512 {
+    __m512i m_same;
+    __m512i m_cross;
+};
+
+static CHEETAH_FORCE_INLINE SplitHalfTw512 make_split_half_tw512(const TowerTwiddle& tw) noexcept {
+    const __m256i mk0 = _mm256_set1_epi64x(static_cast<long long>(kGF256MulMat11D[tw.k0]));
+    const __m256i mk1 = _mm256_set1_epi64x(static_cast<long long>(kGF256MulMat11D[tw.k1]));
+    const __m256i mk2 = _mm256_set1_epi64x(static_cast<long long>(kGF256MulMat11D[tw.k2]));
+    const __m256i mw1 = _mm256_xor_si256(mk0, mk2);
+    return SplitHalfTw512{
+        _mm512_inserti64x4(_mm512_castsi256_si512(mk0), mk2, 1),
+        _mm512_inserti64x4(_mm512_castsi256_si512(mk1), mw1, 1),
+    };
+}
+
+static CHEETAH_FORCE_INLINE __m512i split_half_mul_512(__m512i y, const SplitHalfTw512& t) noexcept {
+#if defined(__GNUC__) && !defined(_MSC_VER)
+    __asm__ volatile("" : "+v"(y));
+#endif
+    const __m512i y_sw = _mm512_shuffle_i64x2(y, y, 0x4E);
+    return _mm512_xor_si512(
+        _mm512_gf2p8affine_epi64_epi8(y,    t.m_same,  0),
+        _mm512_gf2p8affine_epi64_epi8(y_sw, t.m_cross, 0));
+}
+
+static CHEETAH_FORCE_INLINE __m512i split_half_mul_xor_512(__m512i acc, __m512i y,
+                                                           const SplitHalfTw512& t) noexcept {
+#if defined(__GNUC__) && !defined(_MSC_VER)
+    __asm__ volatile("" : "+v"(y));
+#endif
+    const __m512i y_sw = _mm512_shuffle_i64x2(y, y, 0x4E);
+    return _mm512_ternarylogic_epi64(
+        acc,
+        _mm512_gf2p8affine_epi64_epi8(y,    t.m_same,  0),
+        _mm512_gf2p8affine_epi64_epi8(y_sw, t.m_cross, 0),
+        0x96);
+}
+
+template <bool Inverse>
+static CHEETAH_FORCE_INLINE void split_half_bfly_512(__m512i& x, __m512i& y,
+                                                     const SplitHalfTw512& t) noexcept {
+    if constexpr (!Inverse) {
+        const __m512i nx = split_half_mul_xor_512(x, y, t);
+        y = _mm512_xor_si512(y, nx);
+        x = nx;
+    } else {
+        y = _mm512_xor_si512(y, x);
+        x = split_half_mul_xor_512(x, y, t);
+    }
+}
+
+template <bool NtStore>
+static CHEETAH_NOINLINE void tower_scale_mem_split_512(uint8_t* __restrict dst,
+                                                       const uint8_t* __restrict src,
+                                                       TowerTwiddle tw,
+                                                       size_t bytes) noexcept {
+    const SplitHalfTw512 st = make_split_half_tw512(tw);
+    size_t pos = 0u;
+    for (; pos + 256u <= bytes; pos += 256u) {
+        const __m512i o0 = split_half_mul_512(loadu512(src + pos),        st);
+        const __m512i o1 = split_half_mul_512(loadu512(src + pos + 64u),  st);
+        const __m512i o2 = split_half_mul_512(loadu512(src + pos + 128u), st);
+        const __m512i o3 = split_half_mul_512(loadu512(src + pos + 192u), st);
+        if constexpr (NtStore) {
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + pos),        o0);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + pos + 64u),  o1);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + pos + 128u), o2);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + pos + 192u), o3);
+        } else {
+            storeu512(dst + pos,        o0);
+            storeu512(dst + pos + 64u,  o1);
+            storeu512(dst + pos + 128u, o2);
+            storeu512(dst + pos + 192u, o3);
+        }
+    }
+    for (; pos + 64u <= bytes; pos += 64u) {
+        const __m512i o0 = split_half_mul_512(loadu512(src + pos), st);
+        if constexpr (NtStore) _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + pos), o0);
+        else storeu512(dst + pos, o0);
+    }
+}
+
+static CHEETAH_NOINLINE void tower_scale_xor_mem_split_512(uint8_t* __restrict dst,
+                                                           const uint8_t* __restrict src,
+                                                           TowerTwiddle tw,
+                                                           size_t bytes) noexcept {
+    const SplitHalfTw512 st = make_split_half_tw512(tw);
+    size_t pos = 0u;
+    for (; pos + 256u <= bytes; pos += 256u) {
+        storeu512(dst + pos,        split_half_mul_xor_512(loadu512(dst + pos),        loadu512(src + pos),        st));
+        storeu512(dst + pos + 64u,  split_half_mul_xor_512(loadu512(dst + pos + 64u),  loadu512(src + pos + 64u),  st));
+        storeu512(dst + pos + 128u, split_half_mul_xor_512(loadu512(dst + pos + 128u), loadu512(src + pos + 128u), st));
+        storeu512(dst + pos + 192u, split_half_mul_xor_512(loadu512(dst + pos + 192u), loadu512(src + pos + 192u), st));
+    }
+    for (; pos + 64u <= bytes; pos += 64u) {
+        storeu512(dst + pos, split_half_mul_xor_512(loadu512(dst + pos), loadu512(src + pos), st));
+    }
+}
+
+static CHEETAH_NOINLINE void tower_xor_scale_inplace_split_512(uint8_t* __restrict dst,
+                                                               const uint8_t* __restrict xor_src,
+                                                               TowerTwiddle tw,
+                                                               size_t bytes) noexcept {
+    const SplitHalfTw512 st = make_split_half_tw512(tw);
+    size_t pos = 0u;
+    for (; pos + 256u <= bytes; pos += 256u) {
+        storeu512(dst + pos,        split_half_mul_512(_mm512_xor_si512(loadu512(dst + pos),        loadu512(xor_src + pos)),        st));
+        storeu512(dst + pos + 64u,  split_half_mul_512(_mm512_xor_si512(loadu512(dst + pos + 64u),  loadu512(xor_src + pos + 64u)),  st));
+        storeu512(dst + pos + 128u, split_half_mul_512(_mm512_xor_si512(loadu512(dst + pos + 128u), loadu512(xor_src + pos + 128u)), st));
+        storeu512(dst + pos + 192u, split_half_mul_512(_mm512_xor_si512(loadu512(dst + pos + 192u), loadu512(xor_src + pos + 192u)), st));
+    }
+    for (; pos + 64u <= bytes; pos += 64u) {
+        storeu512(dst + pos, split_half_mul_512(_mm512_xor_si512(loadu512(dst + pos), loadu512(xor_src + pos)), st));
+    }
+}
+
 }  // namespace
 
 void tower_scale_mem_gfni(uint8_t* dst, const uint8_t* src,
@@ -3627,7 +3758,7 @@ void tower_scale_mem_gfni(uint8_t* dst, const uint8_t* src,
         case TwiddleKind::UnitK1: tower_scale_mem_512_k<TwiddleKind::UnitK1, false>(dst, src, tw, bytes); return;
         case TwiddleKind::UnitK2: tower_scale_mem_512_k<TwiddleKind::UnitK2, false>(dst, src, tw, bytes); return;
         case TwiddleKind::General:
-        default: tower_scale_mem_512_k<TwiddleKind::General, false>(dst, src, tw, bytes); return;
+        default: tower_scale_mem_split_512<false>(dst, src, tw, bytes); return;
     }
 }
 
@@ -3654,7 +3785,7 @@ void tower_scale_store_gfni(uint8_t* dst, const uint8_t* src,
         case TwiddleKind::UnitK1: tower_scale_mem_512_k<TwiddleKind::UnitK1, true>(dst, src, tw, bytes); return;
         case TwiddleKind::UnitK2: tower_scale_mem_512_k<TwiddleKind::UnitK2, true>(dst, src, tw, bytes); return;
         case TwiddleKind::General:
-        default: tower_scale_mem_512_k<TwiddleKind::General, true>(dst, src, tw, bytes); return;
+        default: tower_scale_mem_split_512<true>(dst, src, tw, bytes); return;
     }
 }
 
@@ -3676,7 +3807,7 @@ void tower_scale_xor_mem_gfni(uint8_t* dst, const uint8_t* src,
         case TwiddleKind::UnitK1: tower_scale_xor_mem_512_k<TwiddleKind::UnitK1>(dst, src, tw, bytes); return;
         case TwiddleKind::UnitK2: tower_scale_xor_mem_512_k<TwiddleKind::UnitK2>(dst, src, tw, bytes); return;
         case TwiddleKind::General:
-        default: tower_scale_xor_mem_512_k<TwiddleKind::General>(dst, src, tw, bytes); return;
+        default: tower_scale_xor_mem_split_512(dst, src, tw, bytes); return;
     }
 }
 
@@ -3698,7 +3829,7 @@ void tower_xor_scale_inplace_gfni(uint8_t* dst, const uint8_t* xor_src,
         case TwiddleKind::UnitK1: tower_xor_scale_inplace_512_k<TwiddleKind::UnitK1>(dst, xor_src, tw, bytes); return;
         case TwiddleKind::UnitK2: tower_xor_scale_inplace_512_k<TwiddleKind::UnitK2>(dst, xor_src, tw, bytes); return;
         case TwiddleKind::General:
-        default: tower_xor_scale_inplace_512_k<TwiddleKind::General>(dst, xor_src, tw, bytes); return;
+        default: tower_xor_scale_inplace_split_512(dst, xor_src, tw, bytes); return;
     }
 }
 
@@ -3790,9 +3921,7 @@ static CHEETAH_NOINLINE void tower_r2_fwd_general_512_u2(uint8_t* __restrict x,
                                                          TowerTwiddle tw,
                                                          size_t bytes,
                                                          size_t pf_bytes) noexcept {
-    const __m512i vk0 = bcast_u8_512(tw.k0);
-    const __m512i vk1 = bcast_u8_512(tw.k1);
-    const __m512i vk2 = bcast_u8_512(tw.k2);
+    const SplitHalfTw512 st = make_split_half_tw512(tw);
     const size_t pf_limit = (DoPrefetch && pf_bytes < bytes) ? (bytes - pf_bytes) : 0u;
     size_t pos = 0u;
     for (; pos + 256u <= bytes; pos += 256u) {
@@ -3808,65 +3937,29 @@ static CHEETAH_NOINLINE void tower_r2_fwd_general_512_u2(uint8_t* __restrict x,
                 _mm_prefetch(reinterpret_cast<const char*>(y + pos + 192u + pf_bytes), _MM_HINT_T0);
             }
         }
-        const __m512i x0 = loadu512(x + pos);
-        const __m512i x1 = loadu512(x + pos + 64u);
-        const __m512i y0 = loadu512(y + pos);
-        const __m512i y1 = loadu512(y + pos + 64u);
-        const __m512i x2 = loadu512(x + pos + 128u);
-        const __m512i x3 = loadu512(x + pos + 192u);
-        const __m512i y2 = loadu512(y + pos + 128u);
-        const __m512i y3 = loadu512(y + pos + 192u);
-
-        const PlanarVec64 pya{_mm512_shuffle_i64x2(y0, y1, 0x44), _mm512_shuffle_i64x2(y0, y1, 0xEE)};
-        const PlanarVec64 pyb{_mm512_shuffle_i64x2(y2, y3, 0x44), _mm512_shuffle_i64x2(y2, y3, 0xEE)};
-        const PlanarVec64 ywa = tower_mul_twiddle_512<TwiddleKind::General>(pya, vk0, vk1, vk2);
-        const PlanarVec64 ywb = tower_mul_twiddle_512<TwiddleKind::General>(pyb, vk0, vk1, vk2);
-
-        const __m512i yw0 = _mm512_shuffle_i64x2(ywa.lo, ywa.hi, 0x44);
-        const __m512i yw1 = _mm512_shuffle_i64x2(ywa.lo, ywa.hi, 0xEE);
-        const __m512i yw2 = _mm512_shuffle_i64x2(ywb.lo, ywb.hi, 0x44);
-        const __m512i yw3 = _mm512_shuffle_i64x2(ywb.lo, ywb.hi, 0xEE);
-
-        storeu512(x + pos, _mm512_xor_si512(x0, yw0));
-        storeu512(x + pos + 64u, _mm512_xor_si512(x1, yw1));
-        storeu512(y + pos, xor3_512(x0, yw0, y0));
-        storeu512(y + pos + 64u, xor3_512(x1, yw1, y1));
-        storeu512(x + pos + 128u, _mm512_xor_si512(x2, yw2));
-        storeu512(x + pos + 192u, _mm512_xor_si512(x3, yw3));
-        storeu512(y + pos + 128u, xor3_512(x2, yw2, y2));
-        storeu512(y + pos + 192u, xor3_512(x3, yw3, y3));
+        __m512i x0 = loadu512(x + pos),        y0 = loadu512(y + pos);
+        __m512i x1 = loadu512(x + pos + 64u),  y1 = loadu512(y + pos + 64u);
+        __m512i x2 = loadu512(x + pos + 128u), y2 = loadu512(y + pos + 128u);
+        __m512i x3 = loadu512(x + pos + 192u), y3 = loadu512(y + pos + 192u);
+        split_half_bfly_512<false>(x0, y0, st);
+        split_half_bfly_512<false>(x1, y1, st);
+        split_half_bfly_512<false>(x2, y2, st);
+        split_half_bfly_512<false>(x3, y3, st);
+        storeu512(x + pos,        x0); storeu512(y + pos,        y0);
+        storeu512(x + pos + 64u,  x1); storeu512(y + pos + 64u,  y1);
+        storeu512(x + pos + 128u, x2); storeu512(y + pos + 128u, y2);
+        storeu512(x + pos + 192u, x3); storeu512(y + pos + 192u, y3);
     }
-    for (; pos + 128u <= bytes; pos += 128u) {
+    for (; pos + 64u <= bytes; pos += 64u) {
         if constexpr (DoPrefetch) {
-            if (pos + 64u < pf_limit) {
+            if (pos < pf_limit) {
                 _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
                 _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
             }
         }
-        const __m512i x0 = loadu512(x + pos);
-        const __m512i x1 = loadu512(x + pos + 64u);
-        const __m512i y0 = loadu512(y + pos);
-        const __m512i y1 = loadu512(y + pos + 64u);
-        const PlanarVec64 py{_mm512_shuffle_i64x2(y0, y1, 0x44), _mm512_shuffle_i64x2(y0, y1, 0xEE)};
-        const PlanarVec64 yw = tower_mul_twiddle_512<TwiddleKind::General>(py, vk0, vk1, vk2);
-        const __m512i yw0 = _mm512_shuffle_i64x2(yw.lo, yw.hi, 0x44);
-        const __m512i yw1 = _mm512_shuffle_i64x2(yw.lo, yw.hi, 0xEE);
-        storeu512(x + pos, _mm512_xor_si512(x0, yw0));
-        storeu512(x + pos + 64u, _mm512_xor_si512(x1, yw1));
-        storeu512(y + pos, xor3_512(x0, yw0, y0));
-        storeu512(y + pos + 64u, xor3_512(x1, yw1, y1));
-    }
-    if (pos + 64u <= bytes) {
-        PlanarVec32 vx{loadu256(x + pos), loadu256(x + pos + 32u)};
-        PlanarVec32 vy{loadu256(y + pos), loadu256(y + pos + 32u)};
-        tower_butterfly_fwd_vec<TwiddleKind::General>(
-            vx, vy, _mm512_castsi512_si256(vk0), _mm512_castsi512_si256(vk1), _mm512_castsi512_si256(vk2));
-        storeu256(x + pos, vx.lo);
-        storeu256(x + pos + 32u, vx.hi);
-        storeu256(y + pos, vy.lo);
-        storeu256(y + pos + 32u, vy.hi);
+        __m512i x0 = loadu512(x + pos), y0 = loadu512(y + pos);
+        split_half_bfly_512<false>(x0, y0, st);
+        storeu512(x + pos, x0); storeu512(y + pos, y0);
     }
 }
 
@@ -3876,9 +3969,7 @@ static CHEETAH_NOINLINE void tower_r2_inv_general_512_u2(uint8_t* __restrict x,
                                                          TowerTwiddle tw,
                                                          size_t bytes,
                                                          size_t pf_bytes) noexcept {
-    const __m512i vk0 = bcast_u8_512(tw.k0);
-    const __m512i vk1 = bcast_u8_512(tw.k1);
-    const __m512i vk2 = bcast_u8_512(tw.k2);
+    const SplitHalfTw512 st = make_split_half_tw512(tw);
     const size_t pf_limit = (DoPrefetch && pf_bytes < bytes) ? (bytes - pf_bytes) : 0u;
     size_t pos = 0u;
     for (; pos + 256u <= bytes; pos += 256u) {
@@ -3894,66 +3985,29 @@ static CHEETAH_NOINLINE void tower_r2_inv_general_512_u2(uint8_t* __restrict x,
                 _mm_prefetch(reinterpret_cast<const char*>(y + pos + 192u + pf_bytes), _MM_HINT_T0);
             }
         }
-        const __m512i x0 = loadu512(x + pos);
-        const __m512i x1 = loadu512(x + pos + 64u);
-        const __m512i ny0 = _mm512_xor_si512(x0, loadu512(y + pos));
-        const __m512i ny1 = _mm512_xor_si512(x1, loadu512(y + pos + 64u));
-        const __m512i x2 = loadu512(x + pos + 128u);
-        const __m512i x3 = loadu512(x + pos + 192u);
-        const __m512i ny2 = _mm512_xor_si512(x2, loadu512(y + pos + 128u));
-        const __m512i ny3 = _mm512_xor_si512(x3, loadu512(y + pos + 192u));
-
-        storeu512(y + pos, ny0);
-        storeu512(y + pos + 64u, ny1);
-        storeu512(y + pos + 128u, ny2);
-        storeu512(y + pos + 192u, ny3);
-
-        const PlanarVec64 pnya{_mm512_shuffle_i64x2(ny0, ny1, 0x44), _mm512_shuffle_i64x2(ny0, ny1, 0xEE)};
-        const PlanarVec64 pnyb{_mm512_shuffle_i64x2(ny2, ny3, 0x44), _mm512_shuffle_i64x2(ny2, ny3, 0xEE)};
-        const PlanarVec64 ywa = tower_mul_twiddle_512<TwiddleKind::General>(pnya, vk0, vk1, vk2);
-        const PlanarVec64 ywb = tower_mul_twiddle_512<TwiddleKind::General>(pnyb, vk0, vk1, vk2);
-
-        const __m512i yw0 = _mm512_shuffle_i64x2(ywa.lo, ywa.hi, 0x44);
-        const __m512i yw1 = _mm512_shuffle_i64x2(ywa.lo, ywa.hi, 0xEE);
-        const __m512i yw2 = _mm512_shuffle_i64x2(ywb.lo, ywb.hi, 0x44);
-        const __m512i yw3 = _mm512_shuffle_i64x2(ywb.lo, ywb.hi, 0xEE);
-
-        storeu512(x + pos, _mm512_xor_si512(x0, yw0));
-        storeu512(x + pos + 64u, _mm512_xor_si512(x1, yw1));
-        storeu512(x + pos + 128u, _mm512_xor_si512(x2, yw2));
-        storeu512(x + pos + 192u, _mm512_xor_si512(x3, yw3));
+        __m512i x0 = loadu512(x + pos),        y0 = loadu512(y + pos);
+        __m512i x1 = loadu512(x + pos + 64u),  y1 = loadu512(y + pos + 64u);
+        __m512i x2 = loadu512(x + pos + 128u), y2 = loadu512(y + pos + 128u);
+        __m512i x3 = loadu512(x + pos + 192u), y3 = loadu512(y + pos + 192u);
+        split_half_bfly_512<true>(x0, y0, st);
+        split_half_bfly_512<true>(x1, y1, st);
+        split_half_bfly_512<true>(x2, y2, st);
+        split_half_bfly_512<true>(x3, y3, st);
+        storeu512(x + pos,        x0); storeu512(y + pos,        y0);
+        storeu512(x + pos + 64u,  x1); storeu512(y + pos + 64u,  y1);
+        storeu512(x + pos + 128u, x2); storeu512(y + pos + 128u, y2);
+        storeu512(x + pos + 192u, x3); storeu512(y + pos + 192u, y3);
     }
-    for (; pos + 128u <= bytes; pos += 128u) {
+    for (; pos + 64u <= bytes; pos += 64u) {
         if constexpr (DoPrefetch) {
-            if (pos + 64u < pf_limit) {
+            if (pos < pf_limit) {
                 _mm_prefetch(reinterpret_cast<const char*>(x + pos + pf_bytes), _MM_HINT_T0);
                 _mm_prefetch(reinterpret_cast<const char*>(y + pos + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(x + pos + 64u + pf_bytes), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(y + pos + 64u + pf_bytes), _MM_HINT_T0);
             }
         }
-        const __m512i x0 = loadu512(x + pos);
-        const __m512i x1 = loadu512(x + pos + 64u);
-        const __m512i ny0 = _mm512_xor_si512(x0, loadu512(y + pos));
-        const __m512i ny1 = _mm512_xor_si512(x1, loadu512(y + pos + 64u));
-        storeu512(y + pos, ny0);
-        storeu512(y + pos + 64u, ny1);
-        const PlanarVec64 pny{_mm512_shuffle_i64x2(ny0, ny1, 0x44), _mm512_shuffle_i64x2(ny0, ny1, 0xEE)};
-        const PlanarVec64 yw = tower_mul_twiddle_512<TwiddleKind::General>(pny, vk0, vk1, vk2);
-        const __m512i yw0 = _mm512_shuffle_i64x2(yw.lo, yw.hi, 0x44);
-        const __m512i yw1 = _mm512_shuffle_i64x2(yw.lo, yw.hi, 0xEE);
-        storeu512(x + pos, _mm512_xor_si512(x0, yw0));
-        storeu512(x + pos + 64u, _mm512_xor_si512(x1, yw1));
-    }
-    if (pos + 64u <= bytes) {
-        PlanarVec32 vx{loadu256(x + pos), loadu256(x + pos + 32u)};
-        PlanarVec32 vy{loadu256(y + pos), loadu256(y + pos + 32u)};
-        tower_butterfly_inv_vec<TwiddleKind::General>(
-            vx, vy, _mm512_castsi512_si256(vk0), _mm512_castsi512_si256(vk1), _mm512_castsi512_si256(vk2));
-        storeu256(x + pos, vx.lo);
-        storeu256(x + pos + 32u, vx.hi);
-        storeu256(y + pos, vy.lo);
-        storeu256(y + pos + 32u, vy.hi);
+        __m512i x0 = loadu512(x + pos), y0 = loadu512(y + pos);
+        split_half_bfly_512<true>(x0, y0, st);
+        storeu512(x + pos, x0); storeu512(y + pos, y0);
     }
 }
 
@@ -3961,27 +4015,20 @@ static CHEETAH_NOINLINE void tower_r2_inv_zero_hi_general_512(uint8_t* __restric
                                                               uint8_t* __restrict y,
                                                               TowerTwiddle tw_1m,
                                                               size_t bytes) noexcept {
-    const __m512i vk0 = bcast_u8_512(tw_1m.k0);
-    const __m512i vk1 = bcast_u8_512(tw_1m.k1);
-    const __m512i vk2 = bcast_u8_512(tw_1m.k2);
+    const SplitHalfTw512 st = make_split_half_tw512(tw_1m);
     size_t pos = 0u;
     for (; pos + 128u <= bytes; pos += 128u) {
         const __m512i p0 = loadu512(x + pos);
         const __m512i p1 = loadu512(x + pos + 64u);
-        storeu512(y + pos, p0);
+        storeu512(y + pos,       p0);
         storeu512(y + pos + 64u, p1);
-        const PlanarVec64 vx{_mm512_shuffle_i64x2(p0, p1, 0x44), _mm512_shuffle_i64x2(p0, p1, 0xEE)};
-        const PlanarVec64 out = tower_mul_twiddle_512<TwiddleKind::General>(vx, vk0, vk1, vk2);
-        store_planar_128B(x + pos, out);
+        storeu512(x + pos,       split_half_mul_512(p0, st));
+        storeu512(x + pos + 64u, split_half_mul_512(p1, st));
     }
     if (pos + 64u <= bytes) {
-        const PlanarVec32 vx{loadu256(x + pos), loadu256(x + pos + 32u)};
-        storeu256(y + pos, vx.lo);
-        storeu256(y + pos + 32u, vx.hi);
-        const PlanarVec32 out = tower_mul_twiddle_vec<TwiddleKind::General>(
-            vx, _mm512_castsi512_si256(vk0), _mm512_castsi512_si256(vk1), _mm512_castsi512_si256(vk2));
-        storeu256(x + pos, out.lo);
-        storeu256(x + pos + 32u, out.hi);
+        const __m512i p0 = loadu512(x + pos);
+        storeu512(y + pos, p0);
+        storeu512(x + pos, split_half_mul_512(p0, st));
     }
 }
 
@@ -4062,33 +4109,20 @@ static CHEETAH_NOINLINE void tower_r2_fwd_oop_general_512(uint8_t* __restrict dx
                                                           const uint8_t* __restrict sy,
                                                           TowerTwiddle tw,
                                                           size_t bytes) noexcept {
-    const __m512i vk0 = bcast_u8_512(tw.k0);
-    const __m512i vk1 = bcast_u8_512(tw.k1);
-    const __m512i vk2 = bcast_u8_512(tw.k2);
+    const SplitHalfTw512 st = make_split_half_tw512(tw);
     size_t pos = 0u;
     for (; pos + 128u <= bytes; pos += 128u) {
-        const __m512i x0 = loadu512(sx + pos);
-        const __m512i x1 = loadu512(sx + pos + 64u);
-        const __m512i y0 = loadu512(sy + pos);
-        const __m512i y1 = loadu512(sy + pos + 64u);
-        const PlanarVec64 py{_mm512_shuffle_i64x2(y0, y1, 0x44), _mm512_shuffle_i64x2(y0, y1, 0xEE)};
-        const PlanarVec64 yw = tower_mul_twiddle_512<TwiddleKind::General>(py, vk0, vk1, vk2);
-        const __m512i yw0 = _mm512_shuffle_i64x2(yw.lo, yw.hi, 0x44);
-        const __m512i yw1 = _mm512_shuffle_i64x2(yw.lo, yw.hi, 0xEE);
-        storeu512(dx + pos, _mm512_xor_si512(x0, yw0));
-        storeu512(dx + pos + 64u, _mm512_xor_si512(x1, yw1));
-        storeu512(dy + pos, xor3_512(x0, yw0, y0));
-        storeu512(dy + pos + 64u, xor3_512(x1, yw1, y1));
+        __m512i x0 = loadu512(sx + pos),       y0 = loadu512(sy + pos);
+        __m512i x1 = loadu512(sx + pos + 64u), y1 = loadu512(sy + pos + 64u);
+        split_half_bfly_512<false>(x0, y0, st);
+        split_half_bfly_512<false>(x1, y1, st);
+        storeu512(dx + pos,       x0); storeu512(dy + pos,       y0);
+        storeu512(dx + pos + 64u, x1); storeu512(dy + pos + 64u, y1);
     }
     if (pos + 64u <= bytes) {
-        PlanarVec32 vx{loadu256(sx + pos), loadu256(sx + pos + 32u)};
-        PlanarVec32 vy{loadu256(sy + pos), loadu256(sy + pos + 32u)};
-        tower_butterfly_fwd_vec<TwiddleKind::General>(
-            vx, vy, _mm512_castsi512_si256(vk0), _mm512_castsi512_si256(vk1), _mm512_castsi512_si256(vk2));
-        storeu256(dx + pos, vx.lo);
-        storeu256(dx + pos + 32u, vx.hi);
-        storeu256(dy + pos, vy.lo);
-        storeu256(dy + pos + 32u, vy.hi);
+        __m512i x0 = loadu512(sx + pos), y0 = loadu512(sy + pos);
+        split_half_bfly_512<false>(x0, y0, st);
+        storeu512(dx + pos, x0); storeu512(dy + pos, y0);
     }
 }
 
@@ -4127,24 +4161,14 @@ static CHEETAH_NOINLINE void tower_r2_fwd_lo_only_oop_general_512(uint8_t* __res
                                                                   const uint8_t* __restrict sy,
                                                                   TowerTwiddle tw,
                                                                   size_t bytes) noexcept {
-    const __m512i vk0 = bcast_u8_512(tw.k0);
-    const __m512i vk1 = bcast_u8_512(tw.k1);
-    const __m512i vk2 = bcast_u8_512(tw.k2);
+    const SplitHalfTw512 st = make_split_half_tw512(tw);
     size_t pos = 0u;
     for (; pos + 128u <= bytes; pos += 128u) {
-        const PlanarVec64 py = load_planar_128B(sy + pos);
-        const PlanarVec64 prod = tower_mul_twiddle_512<TwiddleKind::General>(py, vk0, vk1, vk2);
-        const __m512i o0 = _mm512_shuffle_i64x2(prod.lo, prod.hi, 0x44);
-        const __m512i o1 = _mm512_shuffle_i64x2(prod.lo, prod.hi, 0xEE);
-        storeu512(dx + pos, _mm512_xor_si512(loadu512(sx + pos), o0));
-        storeu512(dx + pos + 64u, _mm512_xor_si512(loadu512(sx + pos + 64u), o1));
+        storeu512(dx + pos,       split_half_mul_xor_512(loadu512(sx + pos),       loadu512(sy + pos),       st));
+        storeu512(dx + pos + 64u, split_half_mul_xor_512(loadu512(sx + pos + 64u), loadu512(sy + pos + 64u), st));
     }
     if (pos + 64u <= bytes) {
-        const PlanarVec32 py{loadu256(sy + pos), loadu256(sy + pos + 32u)};
-        const PlanarVec32 prod = tower_mul_twiddle_vec<TwiddleKind::General>(
-            py, _mm512_castsi512_si256(vk0), _mm512_castsi512_si256(vk1), _mm512_castsi512_si256(vk2));
-        storeu256(dx + pos, _mm256_xor_si256(loadu256(sx + pos), prod.lo));
-        storeu256(dx + pos + 32u, _mm256_xor_si256(loadu256(sx + pos + 32u), prod.hi));
+        storeu512(dx + pos, split_half_mul_xor_512(loadu512(sx + pos), loadu512(sy + pos), st));
     }
 }
 
@@ -4183,33 +4207,23 @@ static CHEETAH_NOINLINE void tower_r2_inv_xor_acc_general_512(uint8_t* __restric
                                                               const uint8_t* __restrict ty,
                                                               TowerTwiddle tw,
                                                               size_t bytes) noexcept {
-    const __m512i vk0 = bcast_u8_512(tw.k0);
-    const __m512i vk1 = bcast_u8_512(tw.k1);
-    const __m512i vk2 = bcast_u8_512(tw.k2);
+    const SplitHalfTw512 st = make_split_half_tw512(tw);
     size_t pos = 0u;
     for (; pos + 128u <= bytes; pos += 128u) {
-        const __m512i x0 = loadu512(tx + pos);
-        const __m512i x1 = loadu512(tx + pos + 64u);
-        const __m512i ny0 = _mm512_xor_si512(x0, loadu512(ty + pos));
-        const __m512i ny1 = _mm512_xor_si512(x1, loadu512(ty + pos + 64u));
-        storeu512(ay + pos, _mm512_xor_si512(loadu512(ay + pos), ny0));
-        storeu512(ay + pos + 64u, _mm512_xor_si512(loadu512(ay + pos + 64u), ny1));
-        const PlanarVec64 pny{_mm512_shuffle_i64x2(ny0, ny1, 0x44), _mm512_shuffle_i64x2(ny0, ny1, 0xEE)};
-        const PlanarVec64 yw = tower_mul_twiddle_512<TwiddleKind::General>(pny, vk0, vk1, vk2);
-        const __m512i yw0 = _mm512_shuffle_i64x2(yw.lo, yw.hi, 0x44);
-        const __m512i yw1 = _mm512_shuffle_i64x2(yw.lo, yw.hi, 0xEE);
-        storeu512(ax + pos, xor3_512(loadu512(ax + pos), x0, yw0));
-        storeu512(ax + pos + 64u, xor3_512(loadu512(ax + pos + 64u), x1, yw1));
+        __m512i x0 = loadu512(tx + pos),       y0 = loadu512(ty + pos);
+        __m512i x1 = loadu512(tx + pos + 64u), y1 = loadu512(ty + pos + 64u);
+        split_half_bfly_512<true>(x0, y0, st);
+        split_half_bfly_512<true>(x1, y1, st);
+        storeu512(ax + pos,       _mm512_xor_si512(loadu512(ax + pos),       x0));
+        storeu512(ax + pos + 64u, _mm512_xor_si512(loadu512(ax + pos + 64u), x1));
+        storeu512(ay + pos,       _mm512_xor_si512(loadu512(ay + pos),       y0));
+        storeu512(ay + pos + 64u, _mm512_xor_si512(loadu512(ay + pos + 64u), y1));
     }
     if (pos + 64u <= bytes) {
-        PlanarVec32 vx{loadu256(tx + pos), loadu256(tx + pos + 32u)};
-        PlanarVec32 vy{loadu256(ty + pos), loadu256(ty + pos + 32u)};
-        tower_butterfly_inv_vec<TwiddleKind::General>(
-            vx, vy, _mm512_castsi512_si256(vk0), _mm512_castsi512_si256(vk1), _mm512_castsi512_si256(vk2));
-        storeu256(ax + pos, _mm256_xor_si256(loadu256(ax + pos), vx.lo));
-        storeu256(ax + pos + 32u, _mm256_xor_si256(loadu256(ax + pos + 32u), vx.hi));
-        storeu256(ay + pos, _mm256_xor_si256(loadu256(ay + pos), vy.lo));
-        storeu256(ay + pos + 32u, _mm256_xor_si256(loadu256(ay + pos + 32u), vy.hi));
+        __m512i x0 = loadu512(tx + pos), y0 = loadu512(ty + pos);
+        split_half_bfly_512<true>(x0, y0, st);
+        storeu512(ax + pos, _mm512_xor_si512(loadu512(ax + pos), x0));
+        storeu512(ay + pos, _mm512_xor_si512(loadu512(ay + pos), y0));
     }
 }
 
@@ -4240,27 +4254,20 @@ static CHEETAH_NOINLINE void tower_r2_inv_zero_hi_xor_acc_general_512(uint8_t* _
                                                                       const uint8_t* __restrict tx,
                                                                       TowerTwiddle tw_1m,
                                                                       size_t bytes) noexcept {
-    const __m512i vk0 = bcast_u8_512(tw_1m.k0);
-    const __m512i vk1 = bcast_u8_512(tw_1m.k1);
-    const __m512i vk2 = bcast_u8_512(tw_1m.k2);
+    const SplitHalfTw512 st = make_split_half_tw512(tw_1m);
     size_t pos = 0u;
     for (; pos + 128u <= bytes; pos += 128u) {
         const __m512i p0 = loadu512(tx + pos);
         const __m512i p1 = loadu512(tx + pos + 64u);
-        storeu512(ay + pos, _mm512_xor_si512(loadu512(ay + pos), p0));
+        storeu512(ay + pos,       _mm512_xor_si512(loadu512(ay + pos),       p0));
         storeu512(ay + pos + 64u, _mm512_xor_si512(loadu512(ay + pos + 64u), p1));
-        const PlanarVec64 vx{_mm512_shuffle_i64x2(p0, p1, 0x44), _mm512_shuffle_i64x2(p0, p1, 0xEE)};
-        const PlanarVec64 ox = tower_mul_twiddle_512<TwiddleKind::General>(vx, vk0, vk1, vk2);
-        xor_store_planar_128B(ax + pos, ox);
+        storeu512(ax + pos,       split_half_mul_xor_512(loadu512(ax + pos),       p0, st));
+        storeu512(ax + pos + 64u, split_half_mul_xor_512(loadu512(ax + pos + 64u), p1, st));
     }
     if (pos + 64u <= bytes) {
-        const PlanarVec32 vx{loadu256(tx + pos), loadu256(tx + pos + 32u)};
-        storeu256(ay + pos, _mm256_xor_si256(loadu256(ay + pos), vx.lo));
-        storeu256(ay + pos + 32u, _mm256_xor_si256(loadu256(ay + pos + 32u), vx.hi));
-        const PlanarVec32 ox = tower_mul_twiddle_vec<TwiddleKind::General>(
-            vx, _mm512_castsi512_si256(vk0), _mm512_castsi512_si256(vk1), _mm512_castsi512_si256(vk2));
-        storeu256(ax + pos, _mm256_xor_si256(loadu256(ax + pos), ox.lo));
-        storeu256(ax + pos + 32u, _mm256_xor_si256(loadu256(ax + pos + 32u), ox.hi));
+        const __m512i p0 = loadu512(tx + pos);
+        storeu512(ay + pos, _mm512_xor_si512(loadu512(ay + pos), p0));
+        storeu512(ax + pos, split_half_mul_xor_512(loadu512(ax + pos), p0, st));
     }
 }
 
@@ -4285,12 +4292,9 @@ void tower_r2_fwd_gfni(uint8_t* x, uint8_t* y, const TowerTwiddle& tw,
         case TwiddleKind::UnitK2: tower_r2_fwd_512_k<TwiddleKind::UnitK2>(x, y, tw, bytes); return;
         case TwiddleKind::General:
         default:
-            if (unroll >= 2u && bytes >= 128u) {
-                if (pf_bytes > 0u) tower_r2_fwd_general_512_u2<true>(x, y, tw, bytes, pf_bytes);
-                else tower_r2_fwd_general_512_u2<false>(x, y, tw, bytes, 0u);
-            } else {
-                tower_r2_fwd_512_k<TwiddleKind::General>(x, y, tw, bytes);
-            }
+            (void)unroll;
+            if (pf_bytes > 0u) tower_r2_fwd_general_512_u2<true>(x, y, tw, bytes, pf_bytes);
+            else tower_r2_fwd_general_512_u2<false>(x, y, tw, bytes, 0u);
             return;
     }
 }
@@ -4314,12 +4318,9 @@ void tower_r2_inv_gfni(uint8_t* x, uint8_t* y, const TowerTwiddle& tw,
         case TwiddleKind::UnitK2: tower_r2_inv_512_k<TwiddleKind::UnitK2>(x, y, tw, bytes); return;
         case TwiddleKind::General:
         default:
-            if (unroll >= 2u && bytes >= 128u) {
-                if (pf_bytes > 0u) tower_r2_inv_general_512_u2<true>(x, y, tw, bytes, pf_bytes);
-                else tower_r2_inv_general_512_u2<false>(x, y, tw, bytes, 0u);
-            } else {
-                tower_r2_inv_512_k<TwiddleKind::General>(x, y, tw, bytes);
-            }
+            (void)unroll;
+            if (pf_bytes > 0u) tower_r2_inv_general_512_u2<true>(x, y, tw, bytes, pf_bytes);
+            else tower_r2_inv_general_512_u2<false>(x, y, tw, bytes, 0u);
             return;
     }
 }
@@ -4364,27 +4365,19 @@ static CHEETAH_NOINLINE void tower_r2_inv_lo_only_general_512(uint8_t* __restric
                                                               const uint8_t* __restrict y,
                                                               TowerTwiddle tw,
                                                               size_t bytes) noexcept {
-    const __m512i vk0 = bcast_u8_512(tw.k0);
-    const __m512i vk1 = bcast_u8_512(tw.k1);
-    const __m512i vk2 = bcast_u8_512(tw.k2);
+    const SplitHalfTw512 st = make_split_half_tw512(tw);
     size_t pos = 0u;
-    for (; pos + 128u <= bytes; pos += 128u) {
-        const PlanarVec64 vx = load_planar_128B(x + pos);
-        const PlanarVec64 vy = load_planar_128B(y + pos);
-        const PlanarVec64 vd{_mm512_xor_si512(vx.lo, vy.lo), _mm512_xor_si512(vx.hi, vy.hi)};
-        const PlanarVec64 p = tower_mul_twiddle_512<TwiddleKind::General>(vd, vk0, vk1, vk2);
-        store_planar_128B(x + pos,
-                          PlanarVec64{_mm512_xor_si512(vx.lo, p.lo), _mm512_xor_si512(vx.hi, p.hi)});
+    for (; pos + 256u <= bytes; pos += 256u) {
+        const __m512i x0 = loadu512(x + pos),        x1 = loadu512(x + pos + 64u);
+        const __m512i x2 = loadu512(x + pos + 128u), x3 = loadu512(x + pos + 192u);
+        storeu512(x + pos,        split_half_mul_xor_512(x0, _mm512_xor_si512(x0, loadu512(y + pos)),        st));
+        storeu512(x + pos + 64u,  split_half_mul_xor_512(x1, _mm512_xor_si512(x1, loadu512(y + pos + 64u)),  st));
+        storeu512(x + pos + 128u, split_half_mul_xor_512(x2, _mm512_xor_si512(x2, loadu512(y + pos + 128u)), st));
+        storeu512(x + pos + 192u, split_half_mul_xor_512(x3, _mm512_xor_si512(x3, loadu512(y + pos + 192u)), st));
     }
-    if (pos + 64u <= bytes) {
-        const PlanarVec32 vx{loadu256(x + pos), loadu256(x + pos + 32u)};
-        const PlanarVec32 vd{_mm256_xor_si256(vx.lo, loadu256(y + pos)),
-                             _mm256_xor_si256(vx.hi, loadu256(y + pos + 32u))};
-        const PlanarVec32 p = tower_mul_twiddle_vec<TwiddleKind::General>(
-            vd, _mm512_castsi512_si256(vk0), _mm512_castsi512_si256(vk1),
-            _mm512_castsi512_si256(vk2));
-        storeu256(x + pos, _mm256_xor_si256(vx.lo, p.lo));
-        storeu256(x + pos + 32u, _mm256_xor_si256(vx.hi, p.hi));
+    for (; pos + 64u <= bytes; pos += 64u) {
+        const __m512i x0 = loadu512(x + pos);
+        storeu512(x + pos, split_half_mul_xor_512(x0, _mm512_xor_si512(x0, loadu512(y + pos)), st));
     }
 }
 

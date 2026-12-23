@@ -149,6 +149,8 @@ p_0 = a_0 K_0, \quad p_1 = a_1 K_1, \quad p_2 = (a_0 \oplus a_1) K_2, \qquad a w
 
 (**3 byte multiplies + 3 XORs** per general constant; **2 decoupled byte multiplies + 0 overhead XORs** whenever $`w \in \mathbb{F}_{2^8}`$, partitioning $`\mathbb{F}_{2^{16}}`$ into 15 sparse-constant classes).
 
+   - **Deferred-$`\alpha`$ 3-Accumulator & Split-Half `64B-Altmap` Vectorization:** For multi-source inner products $`Y = \bigoplus_{j=0}^{K-1} w_j X_j`$, accumulating $`A_0 = \bigoplus_j w_{j,0} x_{j,0}`$, $`A_1 = \bigoplus_j w_{j,1} x_{j,1}`$, and $`A_2 = \bigoplus_j (w_{j,0} \oplus w_{j,1})(x_{j,0} \oplus x_{j,1})`$ across three independent chains defers $`\alpha`$ to a single end-of-$`K`$ fold $`Y = (A_0 \oplus \alpha A_1) + (A_0 \oplus A_2) u`$ (`0` scalar $`\alpha w_{j,1}`$ pre-multiplies, $`1.50 + 1/(2K)`$ GFNI/B). On `64B-Altmap` registers $`y = [y_{\mathrm{lo}} \mid y_{\mathrm{hi}}]`$ (`32 B` each in one `512`-bit vector), $`\mathbb{F}_2`$-linearity of byte-affine GFNI matrices ($`M(K_0 \oplus K_2) = M(K_0) \oplus M(K_2)`$) evaluates $`w y`$ in **two `VGF2P8AFFINEQB` instructions + one `32 B` lane swap** (`0` output shuffles) via per-half matrices $`M_{\mathrm{same}} = [M(K_0) \mid M(K_2)]`$ and $`M_{\mathrm{cross}} = [M(K_1) \mid M(K_0 \oplus K_2)]`$; similarly, on ARM64 NEON/SVE2, $`\mathbb{F}_2`$-linearity of nibble splitting ($`\mathrm{nib}(x_0 \oplus x_1) = \mathrm{nib}(x_0) \oplus \mathrm{nib}(x_1)`$) eliminates third-plane nibble-mask/shift instructions (`VTBL-3Ac`).
+
 <a id="sec-2-3"></a>
 ### 2.3 Degree-4 Iterated Quadratic Tower $`\mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v]/(v^2 + v + \beta)`$
 
