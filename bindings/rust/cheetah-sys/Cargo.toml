@@ -1,14 +1,21 @@
 [package]
-name = "cheetah-sys"
+name = "purrfec-cheetah-sys"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Low-level C11 FFI bindings for Cheetah-RS (27-symbol CHEETAH_2.0 ABI)"
+homepage.workspace = true
+documentation = "https://docs.rs/purrfec-cheetah-sys"
+readme = "README.md"
+description = "Low-level C11 FFI bindings for Cheetah-RS (27-symbol CHEETAH_2.0 ABI), compiled from bundled C++20 sources without CMake"
+keywords = ["reed-solomon", "erasure-coding", "fec", "simd", "storage"]
+categories = ["external-ffi-bindings", "algorithms", "encoding"]
 links = "cheetah"
 build = "build.rs"
 include = [
     "Cargo.toml",
+    "README.md",
+    "LICENSE",
     "build.rs",
     "build_env_guard.rs",
     "src/**",
@@ -19,7 +26,7 @@ include = [
 [features]
 default = []
 # Link against an externally built libcheetah (via CHEETAH_LIB_DIR or system paths)
-# instead of compiling the C++20 translation units via cc.
+# instead of compiling the bundled C++20 translation units via cc.
 system-cheetah = []
 
 [build-dependencies]

@@ -2,8 +2,8 @@
 //! unsorted + duplicate-index incremental O(R*S) parity updates, Shard-EC locate/correct,
 //! GF(2^16) PhiLCH16, and GF(2^32) PhiLCH32 (N > 65,536).
 
-use cheetah_ec::compat::ShredCoder;
-use cheetah_ec::{detected_isa, Engine, ParityUpdate, Plan, Scratch, CORRECT_ALL};
+use purrfec_cheetah::compat::ShredCoder;
+use purrfec_cheetah::{detected_isa, Engine, ParityUpdate, Plan, Scratch, CORRECT_ALL};
 
 fn fill_pattern(buf: &mut [u8], idx: usize, salt: u64) {
     let mut x = (idx as u64)

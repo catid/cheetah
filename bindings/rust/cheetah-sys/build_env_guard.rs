@@ -904,6 +904,9 @@ pub fn try_locate_source_root(manifest_dir: &std::path::Path) -> Option<std::pat
     if staged.join("include/cheetah.h").is_file() {
         return Some(staged);
     }
+    if manifest_dir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("package")) {
+        return None;
+    }
     let repo_root = manifest_dir
         .parent()
         .and_then(|p| p.parent())

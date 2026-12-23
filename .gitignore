@@ -45,3 +45,6 @@ bindings/python/cheetah_rs/_cheetah_rs*.pyd
 
 # Lean 4 / Palomar proof build artifacts
 proofs/**/.lake/
+
+bindings/rust/cheetah-sys/LICENSE
+bindings/rust/cheetah-ec/LICENSE

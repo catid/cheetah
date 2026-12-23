@@ -1,14 +1,27 @@
 [package]
-name = "cheetah-ec"
+name = "purrfec-cheetah"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/purrfec-cheetah"
+readme = "README.md"
 description = "Safe, zero-copy Rust bindings for Cheetah-RS MDS Reed-Solomon erasure coding, Shard-EC, and O(R*S) parity updates (CHEETAH_2.0)"
+keywords = ["reed-solomon", "erasure-coding", "fec", "simd", "storage"]
+categories = ["algorithms", "encoding", "api-bindings"]
+include = [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "build.rs",
+    "src/**",
+    "examples/**",
+]
 
 [features]
 default = []
-system-cheetah = ["cheetah-sys/system-cheetah"]
+system-cheetah = ["purrfec-cheetah-sys/system-cheetah"]
 
 [dependencies]
-cheetah-sys = { path = "../cheetah-sys", version = "3.0.0" }
+purrfec-cheetah-sys = { path = "../cheetah-sys", version = "3.0.0" }
