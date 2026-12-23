@@ -35,6 +35,7 @@ dist/
 wheelhouse/
 bindings/rust/target/
 bindings/rust/Cargo.lock
+bindings/rust/cheetah-sys/_csrc/
 bindings/python/_csrc/
 bindings/python/build/
 bindings/python/dist/

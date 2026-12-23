@@ -3,7 +3,7 @@
 Core algebraic ideas behind **Cheetah-RS** (`2` to `16,777,216` = $`2^{24}`$ shards, `0` extra parity bytes).
 
 - **Want every theorem & proof step by step?** Read **[math_details.md](math_details.md)**.
-- **Want the 9-ISA SIMD kernels, cache tiling & Code-to-Math source map?** Read **[code_details.md](code_details.md)**.
+- **Want the 10-ISA SIMD kernels, cache tiling & Code-to-Math source map?** Read **[code_details.md](code_details.md)**.
 - **Want machine-checked Lean 4 proofs?** See **[proofs/tower_lch_shard_ec/](proofs/tower_lch_shard_ec/README.md)** (`38` proved theorems, `12` core definitions, Lean + Mathlib `v4.35.0-rc2`, multi-kernel verified via Lean, `nanoda`, and `con-ron`).
 
 ---

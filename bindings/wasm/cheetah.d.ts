@@ -91,6 +91,7 @@ export interface CheetahParityUpdateInput {
 }
 
 export declare class CheetahWasmModule {
+  constructor(instance: WebAssembly.Instance, module: WebAssembly.Module);
   readonly instance: WebAssembly.Instance;
   readonly module: WebAssembly.Module;
   readonly exports: WebAssembly.Exports;
@@ -98,6 +99,8 @@ export declare class CheetahWasmModule {
   readonly heapU8: Uint8Array;
   readonly dataView: DataView;
   view(ptr: number, len: number): Uint8Array;
+  allocAligned(bytes: number): number;
+  freeAligned(ptr: number): void;
   detectedIsa(): number;
   resultString(rc: number): string;
   engineName(engine: number): string;
@@ -115,11 +118,20 @@ export declare function loadCheetahWasm(
 ): Promise<CheetahWasmModule>;
 
 export declare class CheetahStripeSession {
+  constructor(
+    wasm: CheetahWasmModule,
+    K: number,
+    R: number,
+    shardBytes: number,
+    options?: CheetahStripeOptions
+  );
   readonly wasm: CheetahWasmModule;
   readonly K: number;
   readonly R: number;
   readonly N: number;
   readonly shardBytes: number;
+  readonly shardPitch: number;
+  readonly maxUpdates: number;
   readonly workspaceBytes: number;
   readonly engine: number;
   readonly isa: number;

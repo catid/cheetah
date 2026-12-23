@@ -125,9 +125,9 @@ and authenticated reconstruction, implemented in the open-source Lynx
 C/C++ library (\url{https://github.com/catid/lynx}). We give explicit algorithms,
 conditions for correctness, finite-parameter certificates, and
 reproducible measurement coordinates. The accompanying formalization
-inventory comprises 72 native Lean 4 theorem declarations across
+inventory comprises 82 native Lean 4 theorem declarations across
 three repository proof packages (18 in \code{WirehairV3Bounds},
-35 in \code{TowerLchShardEc}, and 19 in \code{TransposedParityMds}). We distinguish algebraic guarantees, exhaustive
+38 in \code{TowerLchShardEc}, and 26 in \code{TransposedParityMds}). We distinguish algebraic guarantees, exhaustive
 finite checks, statistical models, measured results, and proposed
 generalizations throughout.
 \end{abstract}
@@ -1897,7 +1897,7 @@ The zero-silent-miscorrection guarantee is confined to its
 stated radius.
 
 \paragraph{Complete TowerLchShardEc declaration inventory.}
-All 35 names below are relative to namespace
+All 38 names below are relative to namespace
 \code{TowerLchShardEc}. Their numbering follows the comparator
 manifest.
 
@@ -1954,6 +1954,9 @@ manifest.
 \ledger{C33}{narrow\_prefix\_annihilated\_moments\_and\_hankel}{Cauchy-to-moment conversion, known-erasure annihilation over $t+|I_{\rm er}|<m$, and stacked degree minimality and monic locator uniqueness across all $t+L<2h$ equations for $u_{\rm act}\le h$ injective active roots with nonzero retained-column contributions.}
 \ledger{C34}{multiLane\_adversarial\_fallback\_step\_and\_prefix\_retention}{Strict discovery progress and uniqueness on already verified lanes under support enlargement.}
 \ledger{C35}{char2\_frobenius\_newton\_and\_subfield\_gcd\_split}{Characteristic-two reciprocal doubling, subfield and conjugate root isolation, and bounded basis-trace splitting.}
+\ledger{C36}{gf16\_closed\_form\_trace\_repair\_quotient}{Derivative-free $\GF(16)$ multi-erasure trace-repair quotient degree bound, subfield invariance, target isolation, and closed-form dual byte recovery.}
+\ledger{C37}{trace\_repair\_redundant\_bit\_finrank\_bound}{Null-erasure subspace $\GF(2)$ dimension bound and helper transmission space dimension ceiling.}
+\ledger{C38}{nonvacuous\_gf256\_trace\_repair\_192\_64\_h4\_cut}{Concrete $\GF(256)$ $192+64$, $h=4$ trace-repair subspace witness achieving $960$-bit ($120$-shard) helper bandwidth.}
 }
 
 For C33, moment weighting of an $m$-row clean Cauchy prefix uses the
@@ -2417,7 +2420,7 @@ $x_{i_{\rm err}}^j\delta$ across $0\le j<5$ (arbitrary independent
 corruption of the five aggregated moments lies outside the theorem).
 
 \paragraph{Complete TransposedParityMds declaration inventory.}
-All 19 names are relative to \code{TransposedParityMds}.
+All 26 names are relative to \code{TransposedParityMds}.
 
 {\footnotesize
 \ledger{L01}{transposed\_parity\_mds\_unique\_recovery}{Finite-field power-of-two dimension ($a=2^d$) uniqueness in Theorem~\ref{thm:transpose} under MDS $V$, unit column sums of $V,U,P$, and $\deg\min_F(\gamma^2)=a$.}
@@ -2439,6 +2442,13 @@ All 19 names are relative to \code{TransposedParityMds}.
 \ledger{L17}{nonvacuous\_flat\_T16\_64\_plus\_16}{Existential $F_8=\GF(256)$ Vandermonde witness satisfying the $64+16$ Flat-T16 MDS, systematic, and flat-repair hypotheses.}
 \ledger{L18}{nonvacuous\_flat\_T8\_64\_plus\_16}{Constructive $\GF(256)$ witness for $64+16$ Flat-T8 with eight omitted foreign helpers per group and invertible projections.}
 \ledger{L19}{nonvacuous\_rack\_T8\_64\_plus\_16}{Constructive balanced $\GF(256)$ Rack-T8 witness with distinct nonzero labels and four-moment repair projections.}
+\ledger{L20}{mr2\_gf8\_mother\_curve\_block\_symmetry\_and\_rank}{Two-global-parity $\GF(256)$ mother-curve block symmetry and nonsingular mixed-difference rank.}
+\ledger{L21}{mr3\_gf8\_coset\_hyperplane\_exclusion\_and\_rank}{Three-global-parity $\GF(256)$ hyperplane-coset exclusion and $3\times3$ pivot-difference invertibility.}
+\ledger{L22}{nonvacuous\_mr2\_gf256\_20\_2\_3}{Concrete $\GF(256)$ $20+2+3$ maximally recoverable local-repair witness.}
+\ledger{L23}{nonvacuous\_mr3\_gf256\_21\_3\_3}{Concrete $\GF(256)$ $21+3+3$ hyperplane-coset maximally recoverable local-repair witness.}
+\ledger{L24}{circular\_interleaved\_burst\_recovery\_bound}{Circular group-interleaved ring placement $(g+h)$-length contiguous burst admissibility and optimality.}
+\ledger{L25}{flat\_t16\_slot\_rotation\_horizon\_bound}{Flat-T16 physical slot-rotation horizon collision ceiling $\lceil W/16\rceil$ and matching pigeonhole lower bound.}
+\ledger{L26}{clay64\_sixty\_six\_runs\_five\_extent\_lower\_bound}{Sixty-four-plane Clay partial-read $66$-run total, $5$-extent minimax lower bound, and tight $5$-extent permutation.}
 }
 
 The three non-vacuity theorems establish feasibility over $\GF(256)$:
@@ -2667,7 +2677,7 @@ and examines the AUTO, FULL, and PAIR schedules for all 190 pairs.
 The source unit test checks quadruple decoding and schedule
 properties. The global nonzero-minimum calculation is the
 separate matrix enumeration specified here. Neither result is
-one of the 19 transposed-parity Lean declarations.
+one of the 26 transposed-parity Lean declarations.
 Similarly, the grouped syndrome computation is justified by
 linearity of \eqref{eq:couple} and the parity checks. It has no
 separate advertised Lean theorem.
@@ -3046,19 +3056,19 @@ MDS, duality and multi-lane uniqueness\\
 Moebius, Forney and degree tests\\
 \code{TowerLchShardEc} & C21--C22 &2&
 Symbolic non-vacuity witnesses\\
-\code{TowerLchShardEc} & C23--C35 &13&
-Cauchy, updates, transforms, rank and solvers\\
+\code{TowerLchShardEc} & C23--C38 &16&
+Cauchy, updates, transforms, rank, solvers and trace repair\\
 \code{TransposedParityMds} & L01--L06 &6&
 MDS, systematic encoding and determinant identities\\
 \code{TransposedParityMds} & L07--L10 &4&
 Flat repair uniqueness and volumes\\
 \code{TransposedParityMds} & L11--L16 &6&
 Rack repair and remote error conditions\\
-\code{TransposedParityMds} & L17--L19 &3&
-Finite-field existence witnesses\\
+\code{TransposedParityMds} & L17--L26 &10&
+Witnesses, MR-LRC mother curves, burst rings and extent bounds\\
 \midrule
-\textbf{Native total}&&\textbf{72}&
-$18+35+19$ advertised declarations\\
+\textbf{Native total}&&\textbf{82}&
+$18+38+26$ advertised declarations\\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -3067,8 +3077,8 @@ The Wirehair package advertises 18 theorems and 17 public
 definitions (16 \code{def} declarations and one \code{abbrev}),
 accompanied by 18 constructive ground witnesses in
 \code{AxiomAudit.lean} and zero \code{native\_decide} dependencies.
-The Cheetah package advertises 35 theorems and provides 12 core
-definitions. The Lynx package advertises 19 theorems.
+The Cheetah package advertises 38 theorems and provides 12 core
+definitions. The Lynx package advertises 26 theorems.
 
 Each proof package contains \code{Challenge.lean},
 \code{Solution.lean}, the namespace implementation modules,

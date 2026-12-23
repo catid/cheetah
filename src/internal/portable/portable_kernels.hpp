@@ -91,8 +91,10 @@ struct PortableKernelTable {
     // Computes for r in [0, num_dst):
     //   dsts[r][dst_offset .. dst_offset + len) (^)= XOR_{j=0..num_src-1}
     //       tw[r * num_src + j] * srcs[j][src_offset .. src_offset + len)
-    // Requires len > 0, (len & 63) == 0, all payload shard buffers (dsts[r] + dst_offset,
-    // srcs[j] + src_offset) 64B-aligned.
+    // Requires len > 0 and (len & 63) == 0. Payload shard slices (dsts[r] + dst_offset,
+    // srcs[j] + src_offset) may have arbitrary 1-byte alignment (matching cheetah.h); any
+    // backend fastpath using aligned vector loads/stores must check pointer alignment dynamically.
+    // row_major_tw is naturally aligned for TowerTwiddle.
     // When src_planar == false, each source is deinterleaved ONCE across all rows (M*K -> K).
     // When dst_planar == false, each output row is interleaved on store.
     void (*gf16_matmul)(uint8_t* const* __restrict dsts,

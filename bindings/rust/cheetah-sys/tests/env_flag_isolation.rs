@@ -881,3 +881,152 @@ fn msvc_and_clang_cl_flags_enforce_no_exceptions_no_rtti_no_lto() {
         "build.rs must configure groups via common_cxx_group_defines + common_cxx_group_flags"
     );
 }
+
+
+#[test]
+fn system_cheetah_resolution_falls_back_cleanly_without_cheetah_lib_dir_or_monorepo() {
+    let uniq = format!(
+        "cheetah_sys_standalone_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let tmp_root = env::temp_dir().join(uniq);
+    let standalone_manifest = tmp_root.join("deep/unpacked/crate/cheetah-sys");
+    fs::create_dir_all(&standalone_manifest).expect("create temp standalone dir");
+
+    // 1. Standalone unpacked crate with unset/empty CHEETAH_LIB_DIR and no pkg-config must NEVER panic
+    //    and must fall back to SystemDefault (`cargo:rustc-link-lib=cheetah`).
+    assert!(guard::try_locate_source_root(&standalone_manifest).is_none());
+    assert_eq!(
+        guard::resolve_system_cheetah_plan(&standalone_manifest, None, None),
+        guard::SystemCheetahResolution::SystemDefault
+    );
+    assert_eq!(
+        guard::resolve_system_cheetah_plan(&standalone_manifest, Some(OsStr::new("")), None),
+        guard::SystemCheetahResolution::SystemDefault
+    );
+
+    // 2. pkg-config fallback parses -L and -l tokens when CHEETAH_LIB_DIR is unset.
+    assert_eq!(
+        guard::resolve_system_cheetah_plan(
+            &standalone_manifest,
+            None,
+            Some("-L/opt/cheetah/lib -lcheetah
+"),
+        ),
+        guard::SystemCheetahResolution::PkgConfig {
+            search_dirs: vec![PathBuf::from("/opt/cheetah/lib")],
+            libs: vec!["cheetah".to_string()],
+        }
+    );
+
+    // 3. Explicit CHEETAH_LIB_DIR wins unconditionally.
+    let custom_dir = tmp_root.join("custom_lib");
+    assert_eq!(
+        guard::resolve_system_cheetah_plan(
+            &standalone_manifest,
+            Some(custom_dir.as_os_str()),
+            Some("-L/opt/cheetah/lib -lcheetah"),
+        ),
+        guard::SystemCheetahResolution::ExplicitDir(custom_dir)
+    );
+
+    // 4. Inside a monorepo layout, <repo>/build is used ONLY when a built libcheetah artifact exists;
+    //    an empty build/ directory still falls back cleanly instead of failing the link search.
+    let fake_repo = tmp_root.join("repo");
+    let repo_manifest = fake_repo.join("bindings/rust/cheetah-sys");
+    fs::create_dir_all(fake_repo.join("include")).unwrap();
+    fs::create_dir_all(fake_repo.join("build")).unwrap();
+    fs::create_dir_all(&repo_manifest).unwrap();
+    fs::write(fake_repo.join("include/cheetah.h"), "/* stub */
+").unwrap();
+    assert_eq!(
+        guard::try_locate_source_root(&repo_manifest),
+        Some(fake_repo.clone())
+    );
+    assert_eq!(
+        guard::resolve_system_cheetah_plan(&repo_manifest, None, None),
+        guard::SystemCheetahResolution::SystemDefault
+    );
+    fs::write(fake_repo.join("build/libcheetah.so"), b"").unwrap();
+    assert_eq!(
+        guard::resolve_system_cheetah_plan(&repo_manifest, None, None),
+        guard::SystemCheetahResolution::ExplicitDir(fake_repo.join("build"))
+    );
+
+    // 5. Staged `_csrc/include/cheetah.h` inside standalone crate is discovered by try_locate_source_root.
+    fs::create_dir_all(standalone_manifest.join("_csrc/include")).unwrap();
+    fs::write(standalone_manifest.join("_csrc/include/cheetah.h"), "/* staged */
+").unwrap();
+    assert_eq!(
+        guard::try_locate_source_root(&standalone_manifest),
+        Some(standalone_manifest.join("_csrc"))
+    );
+
+    let _ = fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn msvc_compiled_tus_contain_zero_unguarded_gnu_builtins_or_inline_asm() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = guard::try_locate_source_root(&manifest_dir).expect("locate cheetah source root");
+    let mut stack = vec![
+        repo_root.join("include"),
+        repo_root.join("src"),
+        repo_root.join("tools"),
+    ];
+    let mut checked_files = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if !matches!(ext, "c" | "cpp" | "h" | "hpp") {
+                continue;
+            }
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            // ARM/NEON/SVE2/WASM-only TUs are never compiled on MSVC x64.
+            if fname.contains("neon") || fname.contains("sve2") || fname.contains("wasm") {
+                continue;
+            }
+            checked_files += 1;
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let lines: Vec<&str> = text.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") || trimmed.starts_with('*') {
+                    continue;
+                }
+                if line.contains("__builtin_") || line.contains("__asm__") {
+                    // Verify an enclosing preprocessor guard within 25 lines above excludes native _MSC_VER.
+                    let win_start = idx.saturating_sub(25);
+                    let window = lines[win_start..=idx].join("
+");
+                    let guarded = window.contains("_MSC_VER")
+                        || window.contains("__GNUC__")
+                        || window.contains("__clang__")
+                        || window.contains("__linux__")
+                        || window.contains("__aarch64__");
+                    assert!(
+                        guarded,
+                        "unguarded GNU builtin / inline asm on MSVC-compiled TU {}:{}: {}",
+                        path.display(),
+                        idx + 1,
+                        line
+                    );
+                }
+            }
+        }
+    }
+    assert!(checked_files >= 40, "expected >= 40 C/C++ files scanned, got {checked_files}");
+}

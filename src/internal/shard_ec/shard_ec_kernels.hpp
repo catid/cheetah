@@ -119,7 +119,10 @@ struct ShardECKernelTable {
     //     baseline-ISA orchestrator in the EXACT wire-packet layout of `syn_row`
     //     (reused across all `R` rows -> O(1) SplitMix64 work per tile!).
     //   - XOR-accumulates into `acc_out[0..num_cols-1]` (caller initializes `acc_out`).
-    //   - `len % 64 == 0`; all pointers 64B-aligned.
+    //   - `len % 64 == 0`; payload buffers `syn_row` and each `weight_cols[c]` slice are
+    //     64B-aligned, while the `weight_cols` pointer table and `acc_out` require only
+    //     natural alignment (`alignof(const uint8_t*)` and `alignof(uint8_t)` /
+    //     `alignof(uint16_t)` / `alignof(uint32_t)` respectively).
     // ------------------------------------------------------------------------
 
     // GF(2^8) (0x11D): `1 <= num_cols <= 4`, `acc_out[c] ^= XOR_i gf256_mul(syn[i], w[c][i])`.

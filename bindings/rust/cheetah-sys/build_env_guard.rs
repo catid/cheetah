@@ -301,6 +301,8 @@ pub fn is_allowed_baseline_m_flag(raw_case_tok: &str) -> bool {
             | "-mno-outline-atomics"
             | "-mno-lse"
             | "-mno-crc"
+            | "-mno-simd128"
+            | "-mno-relaxed-simd"
     ) {
         return true;
     }
@@ -884,4 +886,97 @@ where
     F: FnMut(&str) -> Option<String>,
 {
     find_first_unsafe_env_flag_os(target, host, |k| get_var(k).map(OsString::from))
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemCheetahResolution {
+    ExplicitDir(std::path::PathBuf),
+    PkgConfig {
+        search_dirs: Vec<std::path::PathBuf>,
+        libs: Vec<String>,
+    },
+    SystemDefault,
+}
+
+pub fn try_locate_source_root(manifest_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let staged = manifest_dir.join("_csrc");
+    if staged.join("include/cheetah.h").is_file() {
+        return Some(staged);
+    }
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())?;
+    if repo_root.join("include/cheetah.h").is_file() {
+        Some(repo_root.to_path_buf())
+    } else {
+        None
+    }
+}
+
+pub fn has_cheetah_library_artifact(dir: &std::path::Path) -> bool {
+    dir.join("libcheetah.so").exists()
+        || dir.join("libcheetah.dylib").exists()
+        || dir.join("cheetah.dll").exists()
+        || dir.join("libcheetah.a").exists()
+        || dir.join("cheetah.lib").exists()
+}
+
+pub fn parse_pkg_config_libs(stdout: &str) -> (Vec<std::path::PathBuf>, Vec<String>) {
+    let mut dirs = Vec::new();
+    let mut libs = Vec::new();
+    if let Ok(tokens) = tokenize_cc_flags(stdout, false) {
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            let tok = &tokens[idx];
+            if let Some(rest) = tok.strip_prefix("-L") {
+                if !rest.is_empty() {
+                    dirs.push(std::path::PathBuf::from(rest));
+                } else if idx + 1 < tokens.len() {
+                    idx += 1;
+                    if !tokens[idx].is_empty() {
+                        dirs.push(std::path::PathBuf::from(&tokens[idx]));
+                    }
+                }
+            } else if let Some(rest) = tok.strip_prefix("-l") {
+                if !rest.is_empty() {
+                    libs.push(rest.to_string());
+                } else if idx + 1 < tokens.len() {
+                    idx += 1;
+                    if !tokens[idx].is_empty() {
+                        libs.push(tokens[idx].clone());
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+    if libs.is_empty() {
+        libs.push("cheetah".to_string());
+    }
+    (dirs, libs)
+}
+
+pub fn resolve_system_cheetah_plan(
+    manifest_dir: &std::path::Path,
+    cheetah_lib_dir: Option<&OsStr>,
+    pkg_config_stdout: Option<&str>,
+) -> SystemCheetahResolution {
+    if let Some(raw_dir) = cheetah_lib_dir {
+        if !raw_dir.is_empty() {
+            return SystemCheetahResolution::ExplicitDir(std::path::PathBuf::from(raw_dir));
+        }
+    }
+    if let Some(src_root) = try_locate_source_root(manifest_dir) {
+        let candidate = src_root.join("build");
+        if candidate.is_dir() && has_cheetah_library_artifact(&candidate) {
+            return SystemCheetahResolution::ExplicitDir(candidate);
+        }
+    }
+    if let Some(stdout) = pkg_config_stdout {
+        let (search_dirs, libs) = parse_pkg_config_libs(stdout);
+        return SystemCheetahResolution::PkgConfig { search_dirs, libs };
+    }
+    SystemCheetahResolution::SystemDefault
 }

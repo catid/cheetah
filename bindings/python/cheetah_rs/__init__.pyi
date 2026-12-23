@@ -109,6 +109,7 @@ class CpuIsa(IntEnum):
     AVX512 = 7
     NEON_SHA3 = 8
     SVE2 = 9
+    WASM_SIMD128 = 10
 
 class NtPolicy(IntEnum):
     AUTO = 0

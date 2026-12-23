@@ -3302,7 +3302,9 @@ struct Avx512LutOps {
             }
             uint8_t r = avx512_bs_reduce8(a7, a6, a5, a4, a3, a2, a1, a0);
             for (; i < len; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
                 __asm__ volatile("" : "+r"(i));
+#endif
                 r = static_cast<uint8_t>(r ^ avx512_s_gf8_mul(syn_row[i], wc[i]));
             }
             acc_out[c] ^= r;

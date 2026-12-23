@@ -21,8 +21,14 @@ Measured on an `AMD Ryzen Threadripper 9980X` (`ARM64` scaling measured on `Neov
 | **Storage Encode & Rebuild** | `10+6` (`32 KiB`–`4 MiB`) | **`524.6 GB/s`** `8T` encode · **`1,199.3 GB/s`** `1`-loss repair | **`1.32×–2.97×` faster** than 512-bit Intel ISA-L across `1T` warm encode & `6`-loss decode |
 | **In-Place Delta Parity Update** | `10+6` (`1 MiB`) · `1000+64` (`4 KiB`) | **`1,854.7 GB/s`** (`8T`) · **`1,543.3 GB/s`** (`1T`) | **`5.7×`–`57.2×` faster** than full re-encoding (`0 B` workspace for `1`–`4` updates) |
 | **Unpadded Shreds & Wide DA** | `32+32` (`923–1,228 B`) · `16M+64` (`64 B`) | **`23.9–24.6 GB/s`** (`1T`) · **`158.1 GB/s`** (`63T` at `16M`) | Zero `64`-byte wire padding; scales cleanly to **`16,777,216`** shards |
+| **Cold-DRAM Object Storage (`Ceph` / `S3`)** | `10+4` to `4,096+1,024` (`64T`, `≥ 512 MiB` slab) | **`86.6–148.1 GB/s`** encode · **`84.1–191.7 GB/s`** decode | Sweeps all `11/11` storage workloads (**`1.55×–3.62×`** vs. Leopard 2 GFNI) |
+| **1–4 GiB Archival & AI Checkpoints** | `12,288+4,096` to `49,152+16,384` (`64T`, `64 KiB`) | **`100.0 / 72.5 GB/s`** (`1 GiB`) · **`62.2 / 46.8 GB/s`** (`2 GiB`) · **`57.1 / 42.0 GB/s`** (`4 GiB`) | **`9.9× / 14.8×`** at `2 GiB` & **`8.5× / 8.9×`** at `4 GiB` vs. Leopard 2 GFNI |
 | **Silent Bit-Rot Scrub & Heal** | `10+4` (`1 MiB`) · `16.7M+64` (`4 KiB`) | **`1,360.1 GB/s`** scrub · **`73.0 GB/s`** `16`-error heal (`64T`) | `0 B` verify workspace on Direct `GF(2⁸)` / RAID-5; atomic Verify-Then-Commit |
 | **ARM64 & Edge / WASM** | `16+4` (`1 MiB`, `Neoverse-V2` `8T`) | **`90.5 GB/s`** encode · **`71.4 GB/s`** `4`-loss decode | `10` `x86-64`/`ARM64`/`WASM SIMD128` tiers (iOS, Android `16 KiB` pages, RPi; `≤ 12 KiB` stacks) |
+
+| Part A — Cold-DRAM Object Storage (`Ceph` / `S3`) | Part B — 1–4 GiB Archival & AI Checkpoints |
+| :---: | :---: |
+| ![Large Object Storage Cold-DRAM Workloads](docs/charts/headline_large_workloads_a_storage.png) | ![1-4 GiB Archival & AI Checkpoints](docs/charts/headline_large_workloads_b_archival.png) |
 
 ![Cheetah vs 512-Bit Intel ISA-L RS(10+6) Shootout](docs/charts/cheetah_10plus6_vs_isal.png)
 

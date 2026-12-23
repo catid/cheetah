@@ -37,6 +37,9 @@ func TestABIAndSupportedISAs(t *testing.T) {
 	if cheetah.ISAName(cheetah.CpuIsaSVE2) != "SVE2" {
 		t.Fatalf("SVE2 name mismatch: %s", cheetah.ISAName(cheetah.CpuIsaSVE2))
 	}
+	if cheetah.ISAName(cheetah.CpuIsaWasmSIMD128) != "WASM_SIMD128" {
+		t.Fatalf("WASM_SIMD128 name mismatch: %s", cheetah.ISAName(cheetah.CpuIsaWasmSIMD128))
+	}
 	isas, err := cheetah.SupportedISAs()
 	if err != nil || len(isas) == 0 {
 		t.Fatalf("SupportedISAs failed: %v (len=%d)", err, len(isas))
@@ -630,5 +633,47 @@ func TestC8MaxUpdatesAndC5Precedence(t *testing.T) {
 	}
 	if err := p8.RecoverBytes(empty8, allEr, cheetah.RecoverDataOnly, nil); !errors.Is(err, cheetah.ErrNeedMoreData) {
 		t.Fatalf("all-erased RecoverBytes = %v, want ErrNeedMoreData", err)
+	}
+}
+
+func TestIsaAndResultEnumParity(t *testing.T) {
+	isaCases := []struct {
+		isa  cheetah.CpuIsa
+		raw  uint32
+		name string
+	}{
+		{cheetah.CpuIsaAuto, 0, "AUTO"},
+		{cheetah.CpuIsaScalar, 1, "SCALAR"},
+		{cheetah.CpuIsaSSSE3, 2, "SSSE3"},
+		{cheetah.CpuIsaAVX2, 3, "AVX2"},
+		{cheetah.CpuIsaAVX2GFNI, 4, "AVX2_GFNI"},
+		{cheetah.CpuIsaNEON, 5, "NEON"},
+		{cheetah.CpuIsaAVX512GFNI, 6, "AVX512_GFNI"},
+		{cheetah.CpuIsaAVX512, 7, "AVX512"},
+		{cheetah.CpuIsaNEONSHA3, 8, "NEON_SHA3"},
+		{cheetah.CpuIsaSVE2, 9, "SVE2"},
+		{cheetah.CpuIsaWasmSIMD128, 10, "WASM_SIMD128"},
+	}
+	for _, tc := range isaCases {
+		if uint32(tc.isa) != tc.raw {
+			t.Fatalf("CpuIsa %s = %d, want %d", tc.name, tc.isa, tc.raw)
+		}
+		if got := cheetah.ISAName(tc.isa); got != tc.name {
+			t.Fatalf("ISAName(%d) = %q, want %q", tc.raw, got, tc.name)
+		}
+	}
+	for code := cheetah.Result(0); code >= cheetah.Result(-11); code-- {
+		s := cheetah.ResultString(code)
+		if s == "" || s == "CHEETAH_UNKNOWN_RESULT" {
+			t.Fatalf("ResultString(%d) = %q", code, s)
+		}
+	}
+	opts := cheetah.DefaultOptions()
+	opts.CpuIsa = cheetah.CpuIsaWasmSIMD128
+	if p, err := cheetah.NewPlan(4, 2, &opts); err == nil {
+		p.Close()
+		t.Fatalf("NewPlan(CpuIsaWasmSIMD128) unexpectedly succeeded on native host")
+	} else if !errors.Is(err, cheetah.ErrPlatformUnsupported) {
+		t.Fatalf("NewPlan(CpuIsaWasmSIMD128) = %v, want ErrPlatformUnsupported", err)
 	}
 }

@@ -6046,8 +6046,7 @@ inline bool shard_ec_phys_bytes(const ShardECWireDescriptor& desc,
         out_phys = S;
         return true;
     }
-    if (!checked_add_sz(S, pkt - rem, out_phys) ||
-        out_phys > (std::numeric_limits<size_t>::max() / 4u)) {
+    if (!checked_add_sz(S, pkt - rem, out_phys)) {
         return false;
     }
     return true;
@@ -11199,7 +11198,7 @@ void infallible_direct_syn_row_aligned(const ShardECModel& model,
     const size_t pkt = (model.f.bits == 32u) ? size_t{128u} : size_t{64u};
     const bool pure_xor =
         (row_idx == 0u) && model.is_direct &&
-        (model.desc.is_raid5 || model.desc.is_raid6 ||
+        (model.desc.is_raid5 || model.desc.is_raid6 || model.desc.direct_canonical_cauchy ||
          (model.desc.direct_parity_mat_8 == nullptr && model.desc.direct_parity_mat_16 == nullptr));
 
     auto run_range = [&](size_t b_lo, size_t b_hi) noexcept {
@@ -11277,7 +11276,7 @@ void infallible_direct_syn_row(const ShardECModel& model,
     }
     const bool pure_xor =
         (row_idx == 0u) && model.is_direct &&
-        (model.desc.is_raid5 || model.desc.is_raid6 ||
+        (model.desc.is_raid5 || model.desc.is_raid6 || model.desc.direct_canonical_cauchy ||
          (model.desc.direct_parity_mat_8 == nullptr && model.desc.direct_parity_mat_16 == nullptr));
     const ShardTailLayout tl = make_desc_tail_layout(model.desc, tail_bytes);
     const size_t abs_tail = abs_off + bulk_sub;
@@ -12484,7 +12483,7 @@ CHEETAH_NOINLINE void ingest_global_collab_column(GlobalCollabRankCtx& g,
     } else {
         PolyArena tmp_arena{};
         FftMulScratch tmp_fft{};
-        tmp_arena.init(f, ws.ov2_arena, ws.ov2_arena_bytes);
+        tmp_arena.init(f, ws.ov2_arena, std::min<size_t>(ws.ov2_arena_bytes, (size_t{4u} * (static_cast<size_t>(R) + 4u) * sb + size_t{63u}) & ~size_t{63u}));
         tmp_fft.init(f, ws.ov2_fft, ws.ov2_fft_slot_bytes, ws.ov2_fft_sz, &kt, pool);
         PolySpan g_sp = tmp_arena.make_from_raw(g.persist_arena.ptr_of(g.gamma.off), g.gamma.len);
         PolySpan S_sp = tmp_arena.make_from_raw(S_out, R);
@@ -13452,6 +13451,11 @@ struct Nw3Candidate {
     alignas(64) uint8_t m_inv[kNw3MaxData * kNw3MaxData * 4u]{};
 };
 
+inline bool direct_has_custom_non_cauchy_mat(const ShardECWireDescriptor& desc) noexcept {
+    return !desc.direct_canonical_cauchy &&
+           (desc.direct_parity_mat_8 != nullptr || desc.direct_parity_mat_16 != nullptr);
+}
+
 inline bool nw3_eligible_for_m(const ShardECModel& model,
                                uint32_t s_D,
                                uint32_t s_P,
@@ -13460,8 +13464,7 @@ inline bool nw3_eligible_for_m(const ShardECModel& model,
     if (e_max == 0u || s_D > kNw3MaxErasuresD || m <= s_D || m > kNw3MaxM) return false;
     if (model.is_direct &&
         (model.desc.is_raid5 || model.desc.is_raid6 ||
-         model.desc.direct_parity_mat_8 != nullptr ||
-         model.desc.direct_parity_mat_16 != nullptr)) {
+         direct_has_custom_non_cauchy_mat(model.desc))) {
         return false;
     }
     return (model.R > m) && (model.R - s_P >= m);
@@ -14422,8 +14425,7 @@ inline bool q1_cauchy_eligible(const ShardECModel& model,
                                uint32_t e_bdd) noexcept {
     if (!model.is_direct || model.f.sym_bytes > 2u) return false;
     if (model.desc.is_raid5 || model.desc.is_raid6 ||
-        model.desc.direct_parity_mat_8 != nullptr ||
-        model.desc.direct_parity_mat_16 != nullptr) {
+        direct_has_custom_non_cauchy_mat(model.desc)) {
         return false;
     }
     if (e_bdd == 0u || s_D > kQ1MaxErasuresD) return false;
@@ -14716,6 +14718,14 @@ CHEETAH_NOINLINE bool verify_q1_cauchy_tile(const ShardECModel& model,
     if (cand.dirty_par_cnt > max_dirty_p) return false;
     if (2u * (cand.tprime_cnt + cand.dirty_par_cnt) + s_D + s_P > R) return false;
 
+    // Stage transactional copies so any subtile / Mode-2 tile rejection leaves `cand` unpolluted.
+    uint32_t staged_dirty_cnt = cand.dirty_par_cnt;
+    uint32_t staged_dirty_par[kQ1MaxU]{};
+    for (uint32_t i = 0u; i < staged_dirty_cnt; ++i) {
+        staged_dirty_par[i] = cand.dirty_par[i];
+    }
+    uint32_t staged_nz_mask = cand.tprime_nz_mask;
+
     auto is_erased_p = [&](uint32_t r) noexcept -> bool {
         return std::binary_search(erased_p, erased_p + s_P, r);
     };
@@ -14728,12 +14738,12 @@ CHEETAH_NOINLINE bool verify_q1_cauchy_tile(const ShardECModel& model,
     };
     auto record_dirty_par = [&](uint32_t r) noexcept -> bool {
         if (is_clean_pref(r)) return false;  // Contradiction on a `w_r != 0` prefix check row!
-        for (uint32_t i = 0u; i < cand.dirty_par_cnt; ++i) {
-            if (cand.dirty_par[i] == r) return true;
+        for (uint32_t i = 0u; i < staged_dirty_cnt; ++i) {
+            if (staged_dirty_par[i] == r) return true;
         }
-        if (cand.dirty_par_cnt >= max_dirty_p) return false;
-        if (2u * (cand.tprime_cnt + cand.dirty_par_cnt + 1u) + s_D + s_P > R) return false;
-        cand.dirty_par[cand.dirty_par_cnt++] = r;
+        if (staged_dirty_cnt >= max_dirty_p) return false;
+        if (2u * (cand.tprime_cnt + staged_dirty_cnt + 1u) + s_D + s_P > R) return false;
+        staged_dirty_par[staged_dirty_cnt++] = r;
         return true;
     };
 
@@ -14818,13 +14828,13 @@ CHEETAH_NOINLINE bool verify_q1_cauchy_tile(const ShardECModel& model,
             }
         }
 
-        // Track strictly nonzero reconstructed error on every `T'` slot.
-        uint32_t need_nz = cand.tprime_udata_mask & ~cand.tprime_nz_mask;
+        // Track strictly nonzero reconstructed error on every `T'` slot (staged until commit).
+        uint32_t need_nz = cand.tprime_udata_mask & ~staged_nz_mask;
         while (need_nz != 0u) {
             const uint32_t b = static_cast<uint32_t>(std::countr_zero(need_nz));
             need_nz &= (need_nz - 1u);
             if (kt.or_reduce(ed_sub + static_cast<size_t>(b) * sub_len, sub_len) != 0u) {
-                cand.tprime_nz_mask |= (uint32_t{1u} << b);
+                staged_nz_mask |= (uint32_t{1u} << b);
             }
         }
 
@@ -14907,9 +14917,14 @@ CHEETAH_NOINLINE bool verify_q1_cauchy_tile(const ShardECModel& model,
         rel += sub_len;
     }
 
-    if (is_discovery_tile && (cand.tprime_nz_mask != cand.tprime_udata_mask)) {
+    if (is_discovery_tile && (staged_nz_mask != cand.tprime_udata_mask)) {
         return false;
     }
+    for (uint32_t i = cand.dirty_par_cnt; i < staged_dirty_cnt; ++i) {
+        cand.dirty_par[i] = staged_dirty_par[i];
+    }
+    cand.dirty_par_cnt = staged_dirty_cnt;
+    cand.tprime_nz_mask = staged_nz_mask;
     return true;
 }
 

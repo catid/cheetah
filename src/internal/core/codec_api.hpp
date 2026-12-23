@@ -526,6 +526,7 @@ struct ShardECWireDescriptor {
     const uint8_t*      direct_parity_mat_8 = nullptr;
     const uint8_t*      raid6_q_coefs_8 = nullptr;
     const uint16_t*     direct_parity_mat_16 = nullptr;
+    bool                direct_canonical_cauchy = false; // True when direct_parity_mat_{8,16} is canonical C'[r,j]
 
     const uint8_t*      spill_mini_lam_surv_8 = nullptr;
     const uint8_t*      spill_mini_inv_lam_d_8 = nullptr;

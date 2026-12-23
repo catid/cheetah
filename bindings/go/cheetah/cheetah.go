@@ -176,20 +176,21 @@ func ParseWireEngineName(name string, k, r uint32) (Engine, error) {
 	return ParseEngineName(name)
 }
 
-// CpuIsa mirrors CheetahCpuIsa from include/cheetah.h (CHEETAH_2.0, 9 concrete ISAs + Auto).
+// CpuIsa mirrors CheetahCpuIsa from include/cheetah.h (CHEETAH_3.0, 10 concrete ISAs + Auto).
 type CpuIsa uint32
 
 const (
-	CpuIsaAuto       CpuIsa = C.CHEETAH_ISA_AUTO
-	CpuIsaScalar     CpuIsa = C.CHEETAH_ISA_SCALAR
-	CpuIsaSSSE3      CpuIsa = C.CHEETAH_ISA_SSSE3
-	CpuIsaAVX2       CpuIsa = C.CHEETAH_ISA_AVX2
-	CpuIsaAVX2GFNI   CpuIsa = C.CHEETAH_ISA_AVX2_GFNI
-	CpuIsaNEON       CpuIsa = C.CHEETAH_ISA_NEON
-	CpuIsaAVX512GFNI CpuIsa = C.CHEETAH_ISA_AVX512_GFNI
-	CpuIsaAVX512     CpuIsa = C.CHEETAH_ISA_AVX512
-	CpuIsaNEONSHA3   CpuIsa = C.CHEETAH_ISA_NEON_SHA3
-	CpuIsaSVE2       CpuIsa = C.CHEETAH_ISA_SVE2
+	CpuIsaAuto        CpuIsa = C.CHEETAH_ISA_AUTO
+	CpuIsaScalar      CpuIsa = C.CHEETAH_ISA_SCALAR
+	CpuIsaSSSE3       CpuIsa = C.CHEETAH_ISA_SSSE3
+	CpuIsaAVX2        CpuIsa = C.CHEETAH_ISA_AVX2
+	CpuIsaAVX2GFNI    CpuIsa = C.CHEETAH_ISA_AVX2_GFNI
+	CpuIsaNEON        CpuIsa = C.CHEETAH_ISA_NEON
+	CpuIsaAVX512GFNI  CpuIsa = C.CHEETAH_ISA_AVX512_GFNI
+	CpuIsaAVX512      CpuIsa = C.CHEETAH_ISA_AVX512
+	CpuIsaNEONSHA3    CpuIsa = C.CHEETAH_ISA_NEON_SHA3
+	CpuIsaSVE2        CpuIsa = C.CHEETAH_ISA_SVE2
+	CpuIsaWasmSIMD128 CpuIsa = C.CHEETAH_ISA_WASM_SIMD128
 )
 
 func (isa CpuIsa) String() string {
@@ -290,6 +291,7 @@ func SupportedISAs() ([]CpuIsa, error) {
 		CpuIsaSVE2,
 		CpuIsaNEONSHA3,
 		CpuIsaNEON,
+		CpuIsaWasmSIMD128,
 		CpuIsaScalar,
 	}
 	out := make([]CpuIsa, 0, len(candidates))

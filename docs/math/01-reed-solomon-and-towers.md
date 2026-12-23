@@ -37,11 +37,12 @@ Cheetah's **canonical AUTO wire dispatch** selects direct matrix coding only whe
 
 | Regime | Canonical Condition | Algebraic Code |
 | :--- | :--- | :--- |
-| **Regime 0 (Direct $`\mathbb{F}_{2^8}`$)** | $`N \le 256`$ and ($`R \le 4`$ or $`K \le 4`$) | RAID-5 pure XOR ($`R=1`$); projective RAID-6 ($`R=2`$, $`P_0`$ pure XOR, $`P_1`$ uses $`\mathtt{0x02}^j`$ field multiplies); Row-0/Col-0 Normalized Cauchy ($`R \ge 3`$). |
+| **No-Op Zero-Parity** | $`R = 0`$, $`1 \le K \le 2^{24}`$ | Zero parity bytes (`granularity = 1`; `resolved_engine` reports `DIRECT` for $`N \le 256`$, `PHILCH16` for $`256 \lt N \le 65{,}536`$, and `PHILCH32` for $`65{,}536 \lt N \le 2^{24}`$). |
+| **Regime 0 (Direct $`\mathbb{F}_{2^8}`$)** | $`N \le 256`$, $`R \ge 1`$, and ($`R \le 4`$ or $`K \le 4`$) | RAID-5 pure XOR ($`R=1`$); projective RAID-6 ($`R=2`$, $`P_0`$ pure XOR, $`P_1`$ uses $`\mathtt{0x02}^j`$ field multiplies); Row-0/Col-0 Normalized Cauchy ($`R \ge 3`$). |
 | **Regime 1 ($`\mathbb{F}_{2^8}`$ LCH)** | $`N \le 256`$, $`R \gt 4`$, $`K \gt 4`$ | Two-Profile Zero-`MidRateFull` $`\mathbb{F}_{2^8}`$ LCH-FFT (§3.5). |
-| **Regime 0 (Direct $`\mathbb{F}_{2^{16}}`$)** | $`256 \lt N \le 65{,}536`$ and $`R \le 2`$ | RAID-5 pure XOR ($`R=1`$); Row-0/Col-0 Normalized Cauchy over $`\mathbb{F}_{2^{16}}`$ ($`R=2`$). |
+| **Regime 0 (Direct $`\mathbb{F}_{2^{16}}`$)** | $`256 \lt N \le 65{,}536`$ and $`1 \le R \le 2`$ | RAID-5 pure XOR ($`R=1`$); Row-0/Col-0 Normalized Cauchy over $`\mathbb{F}_{2^{16}}`$ ($`R=2`$). |
 | **Regime 2B (`PhiLCH16`)** | $`256 \lt N \le 65{,}536`$ and $`R \ge 3`$ | Subfield-Collapsed Quadratic Tower-LCH (§4.1). |
-| **Regime 2B (`PhiLCH32`)** | $`65{,}536 \lt N \le 2^{24}`$ | Double-Subfield-Collapsed Quartic Tower-LCH (§4.3). |
+| **Regime 2B (`PhiLCH32`)** | $`65{,}536 \lt N \le 2^{24}`$ and $`R \ge 1`$ | Double-Subfield-Collapsed Quartic Tower-LCH (§4.3). |
 
 *(Unlike XOR-only RAID-5, projective RAID-6 requires nonzero $`\mathbb{F}_{2^8}`$ field multipliers $`\mathtt{0x02}^j`$ on its second parity row $`P_1`$. Under Regime 0 $`\mathbb{F}_{2^8}`$ GFNI streaming, non-temporal stores engage when $`S \ge 262{,}144`$ or ($`S \ge 65{,}536`$ and $`N \ge 12`$) on eligible aligned outputs with a single source batch of $`\le 32`$ sources — an engineering policy with unchanged generator algebra.)*
 

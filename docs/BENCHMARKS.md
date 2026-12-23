@@ -196,7 +196,7 @@ Additional certified 9980X highlights ([results/](../results/)):
 
 ## Silent-Corruption Detection & Self-Healing (`verify`, `locate`, `correct`)
 
-Cheetah detects silent bit-rot and heals corrupted plus erased shards directly over its standard Reed–Solomon parity (**`0` extra wire bytes**, `N = 2 .. 16,777,216`, all **9 concrete CPU ISAs (`+ AUTO`)**, zero hot-path allocations):
+Cheetah detects silent bit-rot and heals corrupted plus erased shards directly over its standard Reed–Solomon parity (**`0` extra wire bytes**, `N = 2 .. 16,777,216`, all **10 concrete ISA backends (`+ AUTO`)**, zero hot-path allocations):
 
 - **`verify` (`cheetah_plan_verify`):** Fused single-pass scrub across every engine with early-exit on mismatch and **`0 B` workspace** on all `DIRECT` `GF(2^8)` stripes, `DIRECT` `GF(2^16)` (`K <= 1,024`), portable direct paths, and `R = 1` stripes.
 - **`locate` (`cheetah_plan_locate`):** Strictly read-only (`const void* const*`, safe on `PROT_READ` / `mmap`) locator accepting `erased[0..K+R-1]` (surviving slots non-`NULL`, erased slots ignored) and writing up to `max_locations` (`min(num_errors, max_locations)`) sorted corrupted shard indices in `[0, K + R)` into `out_report->error_indices` (`NULL` permitted when `max_locations == 0`), while `out_report->num_errors` always reports total located errors (`out_report->num_erasures` reports `s`) and `out_report->flags_out` sets `CHEETAH_REPORT_TRUNCATED` iff `num_errors > max_locations`.

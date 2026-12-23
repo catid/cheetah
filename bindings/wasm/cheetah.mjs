@@ -72,6 +72,9 @@ export const CHEETAH_CORRECT_FLAGS = Object.freeze({
 });
 
 export const CHEETAH_ALIGNMENT = 64;
+const MAX_WASM_ALLOC_BYTES = 0x7fffff00;
+const MAX_WASM_SHARD_BYTES = 0x3fffffff;
+const MAX_SHARDS = 0x01000000;
 
 const TEXT_DEC = new TextDecoder("utf-8");
 
@@ -80,6 +83,11 @@ function readCString(u8, ptr) {
   let end = ptr;
   while (u8[end] !== 0) end++;
   return TEXT_DEC.decode(u8.subarray(ptr, end));
+}
+
+function alignUp64Safe(n) {
+  const rem = n % 64;
+  return rem === 0 ? n : n + (64 - rem);
 }
 
 export class CheetahWasmModule {
@@ -121,13 +129,24 @@ export class CheetahWasmModule {
   }
 
   view(ptr, len) {
+    if (!Number.isSafeInteger(ptr) || ptr < 0 || !Number.isSafeInteger(len) || len < 0) {
+      throw new RangeError(`view(${ptr}, ${len}): invalid bounds`);
+    }
     this._refreshViews();
+    if (ptr + len > this._u8.byteLength) {
+      throw new RangeError(`view(${ptr}, ${len}) exceeds WASM memory (${this._u8.byteLength} B)`);
+    }
     return this._u8.subarray(ptr, ptr + len);
   }
 
   allocAligned(bytes) {
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > MAX_WASM_ALLOC_BYTES) {
+      throw new RangeError(
+        `allocAligned(${bytes}): bytes must be a safe integer in [0, 0x7fffff00]`
+      );
+    }
     if (bytes === 0) return 0;
-    const ptr = this.exports.cheetah_alloc_aligned(bytes >>> 0) >>> 0;
+    const ptr = this.exports.cheetah_alloc_aligned(bytes) >>> 0;
     if (ptr === 0) {
       throw new Error(`cheetah_alloc_aligned(${bytes}) failed`);
     }
@@ -135,9 +154,11 @@ export class CheetahWasmModule {
   }
 
   freeAligned(ptr) {
-    if (ptr) {
-      this.exports.cheetah_free_aligned(ptr >>> 0);
+    if (ptr === 0 || ptr === null || ptr === undefined) return;
+    if (!Number.isSafeInteger(ptr) || ptr < 0 || ptr > 0xffffffff) {
+      throw new RangeError(`freeAligned(${ptr}): invalid pointer`);
     }
+    this.exports.cheetah_free_aligned(ptr >>> 0);
   }
 
   detectedIsa() {
@@ -190,13 +211,67 @@ export async function loadCheetahWasm(source) {
  */
 export class CheetahStripeSession {
   constructor(wasm, K, R, shardBytes, options = {}) {
+    if (!(wasm instanceof CheetahWasmModule)) {
+      throw new TypeError("CheetahStripeSession expected a CheetahWasmModule instance");
+    }
+    if (!Number.isSafeInteger(K) || K <= 0 || K > MAX_SHARDS) {
+      throw new RangeError(`originalCount (${K}) must be an integer in [1, ${MAX_SHARDS}]`);
+    }
+    if (!Number.isSafeInteger(R) || R < 0 || K + R > MAX_SHARDS) {
+      throw new RangeError(
+        `recoveryCount (${R}) must be an integer >= 0 with K + R <= ${MAX_SHARDS}`
+      );
+    }
+    if (!Number.isSafeInteger(shardBytes) || shardBytes <= 0 || shardBytes > MAX_WASM_SHARD_BYTES) {
+      throw new RangeError(
+        `shardBytes (${shardBytes}) must be an integer in [1, 0x3fffffff]`
+      );
+    }
+    if (options === null || typeof options !== "object") {
+      throw new TypeError("options must be an object");
+    }
+    if (
+      options.maxUpdates !== undefined &&
+      (!Number.isSafeInteger(options.maxUpdates) || options.maxUpdates < 1)
+    ) {
+      throw new RangeError(`options.maxUpdates (${options.maxUpdates}) must be a positive integer`);
+    }
+
     this.wasm = wasm;
-    this.K = K >>> 0;
-    this.R = R >>> 0;
-    this.N = (this.K + this.R) >>> 0;
-    this.shardBytes = shardBytes >>> 0;
-    this.shardPitch = Math.max(64, (this.shardBytes + 63) & ~63);
-    this.maxUpdates = Math.min(this.K, Math.max(1, options.maxUpdates ?? Math.min(this.K, 16)));
+    this.K = K;
+    this.R = R;
+    this.N = K + R;
+    this.shardBytes = shardBytes;
+    this.shardPitch = Math.max(64, alignUp64Safe(shardBytes));
+    this.maxUpdates = Math.min(this.K, options.maxUpdates ?? Math.min(this.K, 16));
+    this.workspaceBytes = 0;
+
+    this._metaPtr = 0;
+    this._planPtr = 0;
+    this._wsPtr = 0;
+    this._shardsPtr = 0;
+    this._updBufPtr = 0;
+    this._validPtr = 0;
+    this._reportPtr = 0;
+    this._errIdxPtr = 0;
+    this._origPtrsPtr = 0;
+    this._recPtrsPtr = 0;
+    this._allPtrsPtr = 0;
+    this._updArrPtr = 0;
+    this._erasedPtr = 0;
+
+    const totalShardsBytes = this.N * this.shardPitch;
+    const totalUpdBytes = this.maxUpdates * 2 * this.shardPitch;
+    if (
+      !Number.isSafeInteger(totalShardsBytes) ||
+      totalShardsBytes > MAX_WASM_ALLOC_BYTES ||
+      !Number.isSafeInteger(totalUpdBytes) ||
+      totalUpdBytes > MAX_WASM_ALLOC_BYTES
+    ) {
+      throw new RangeError(
+        `Stripe buffer footprint (${totalShardsBytes} B) exceeds 32-bit WASM allocation limit`
+      );
+    }
 
     // Meta scratch block (64B aligned):
     //   [0..28)    CheetahOptions
@@ -216,15 +291,10 @@ export class CheetahStripeSession {
     const allPtrsOff = recPtrsOff + Math.max(1, this.R) * 4;
     const updArrOff = allPtrsOff + this.N * 4;
     const erasedOff = updArrOff + this.maxUpdates * 12;
-    const metaBytes = (erasedOff + this.N + 63) & ~63;
-
-    this._metaPtr = wasm.allocAligned(metaBytes);
-    this._planPtr = 0;
-    this._wsPtr = 0;
-    this._shardsPtr = 0;
-    this._updBufPtr = 0;
+    const metaBytes = alignUp64Safe(erasedOff + this.N);
 
     try {
+      this._metaPtr = wasm.allocAligned(metaBytes);
       const dv = wasm.dataView;
       const u8 = wasm.heapU8;
       u8.fill(0, this._metaPtr, this._metaPtr + metaBytes);
@@ -264,8 +334,8 @@ export class CheetahStripeSession {
         this._wsPtr = wasm.allocAligned(this.workspaceBytes);
       }
 
-      this._shardsPtr = wasm.allocAligned(this.N * this.shardPitch);
-      this._updBufPtr = wasm.allocAligned(this.maxUpdates * 2 * this.shardPitch);
+      this._shardsPtr = wasm.allocAligned(totalShardsBytes);
+      this._updBufPtr = wasm.allocAligned(totalUpdBytes);
 
       this._validPtr = this._metaPtr + 40;
       this._reportPtr = this._metaPtr + 44;
@@ -294,15 +364,24 @@ export class CheetahStripeSession {
     }
   }
 
+  _assertAlive() {
+    if (!this._planPtr) {
+      throw new Error("CheetahStripeSession has already been destroyed");
+    }
+  }
+
   get engine() {
+    this._assertAlive();
     return this.wasm.exports.cheetah_plan_engine(this._planPtr) >>> 0;
   }
 
   get isa() {
+    this._assertAlive();
     return this.wasm.exports.cheetah_plan_isa(this._planPtr) >>> 0;
   }
 
   get engineDetail() {
+    this._assertAlive();
     return readCString(
       this.wasm.heapU8,
       this.wasm.exports.cheetah_plan_engine_detail(this._planPtr) >>> 0
@@ -310,21 +389,27 @@ export class CheetahStripeSession {
   }
 
   get granularity() {
+    this._assertAlive();
     return this.wasm.exports.cheetah_plan_granularity(this._planPtr) >>> 0;
   }
 
   /** Direct zero-copy `Uint8Array` view of shard `idx` (`0..K-1` data, `K..K+R-1` parity). */
   shardView(idx) {
-    if (idx < 0 || idx >= this.N) throw new RangeError(`shard index ${idx} out of [0, ${this.N})`);
+    this._assertAlive();
+    if (!Number.isInteger(idx) || idx < 0 || idx >= this.N) {
+      throw new RangeError(`shard index ${idx} out of [0, ${this.N})`);
+    }
     return this.wasm.view(this._shardsPtr + idx * this.shardPitch, this.shardBytes);
   }
 
   /** Direct zero-copy `Uint8Array` view of the N-byte erasure mask (`0` = present, `1` = erased). */
   erasedMaskView() {
+    this._assertAlive();
     return this.wasm.view(this._erasedPtr, this.N);
   }
 
   encode() {
+    this._assertAlive();
     const rc =
       this.wasm.exports.cheetah_plan_encode(
         this._planPtr,
@@ -340,6 +425,7 @@ export class CheetahStripeSession {
   }
 
   recover(flags = CHEETAH_RECOVER_FLAGS.ALL) {
+    this._assertAlive();
     const rc =
       this.wasm.exports.cheetah_plan_recover(
         this._planPtr,
@@ -356,6 +442,7 @@ export class CheetahStripeSession {
   }
 
   verify() {
+    this._assertAlive();
     const rc =
       this.wasm.exports.cheetah_plan_verify(
         this._planPtr,
@@ -373,6 +460,7 @@ export class CheetahStripeSession {
   }
 
   locate(hasErasures = true) {
+    this._assertAlive();
     const dv = this.wasm.dataView;
     dv.setUint32(this._reportPtr + 0, this._errIdxPtr, true);
     dv.setUint32(this._reportPtr + 4, this.N, true);
@@ -389,12 +477,15 @@ export class CheetahStripeSession {
         this._wsPtr,
         this.workspaceBytes
       ) | 0;
-    if (rc !== CHEETAH_RESULT.SUCCESS) {
-      return { ok: false, status: rc, numErrors: 0, numErasures: 0, errorIndices: [] };
-    }
     const dv2 = this.wasm.dataView;
+    const numErasures =
+      rc !== CHEETAH_RESULT.INVALID_ARGUMENT
+        ? dv2.getUint32(this._reportPtr + 12, true)
+        : 0;
+    if (rc !== CHEETAH_RESULT.SUCCESS) {
+      return { ok: false, status: rc, numErrors: 0, numErasures, errorIndices: [] };
+    }
     const numErrors = dv2.getUint32(this._reportPtr + 8, true);
-    const numErasures = dv2.getUint32(this._reportPtr + 12, true);
     const count = Math.min(numErrors, this.N);
     const errorIndices = [];
     for (let i = 0; i < count; i++) {
@@ -404,6 +495,7 @@ export class CheetahStripeSession {
   }
 
   correct(flags = CHEETAH_CORRECT_FLAGS.ALL, hasErasures = true) {
+    this._assertAlive();
     const dv = this.wasm.dataView;
     dv.setUint32(this._reportPtr + 0, this._errIdxPtr, true);
     dv.setUint32(this._reportPtr + 4, this.N, true);
@@ -421,12 +513,15 @@ export class CheetahStripeSession {
         this._wsPtr,
         this.workspaceBytes
       ) | 0;
-    if (rc !== CHEETAH_RESULT.SUCCESS) {
-      return { ok: false, status: rc, numErrors: 0, numErasures: 0, errorIndices: [] };
-    }
     const dv2 = this.wasm.dataView;
+    const numErasures =
+      rc !== CHEETAH_RESULT.INVALID_ARGUMENT
+        ? dv2.getUint32(this._reportPtr + 12, true)
+        : 0;
+    if (rc !== CHEETAH_RESULT.SUCCESS) {
+      return { ok: false, status: rc, numErrors: 0, numErasures, errorIndices: [] };
+    }
     const numErrors = dv2.getUint32(this._reportPtr + 8, true);
-    const numErasures = dv2.getUint32(this._reportPtr + 12, true);
     const count = Math.min(numErrors, this.N);
     const errorIndices = [];
     for (let i = 0; i < count; i++) {
@@ -436,9 +531,48 @@ export class CheetahStripeSession {
   }
 
   updateParity(updates) {
+    this._assertAlive();
+    if (!Array.isArray(updates)) {
+      throw new TypeError("updates must be an Array of CheetahParityUpdateInput");
+    }
     if (updates.length > this.maxUpdates) {
       throw new RangeError(`updates.length (${updates.length}) > maxUpdates (${this.maxUpdates})`);
     }
+    // Pre-validate every entry before mutating WASM staging memory (transactional contract).
+    for (let i = 0; i < updates.length; i++) {
+      const u = updates[i];
+      if (u === null || typeof u !== "object") {
+        throw new TypeError(`updates[${i}] must be an object`);
+      }
+      if (
+        !Number.isInteger(u.originalIndex) ||
+        u.originalIndex < 0 ||
+        u.originalIndex >= this.K
+      ) {
+        throw new RangeError(
+          `updates[${i}].originalIndex (${u.originalIndex}) out of [0, ${this.K})`
+        );
+      }
+      if (u.oldData !== undefined && u.oldData !== null) {
+        if (!(u.oldData instanceof Uint8Array)) {
+          throw new TypeError(`updates[${i}].oldData must be a Uint8Array, null, or undefined`);
+        }
+        if (u.oldData.byteLength !== this.shardBytes) {
+          throw new RangeError(
+            `updates[${i}].oldData.byteLength (${u.oldData.byteLength}) !== shardBytes (${this.shardBytes})`
+          );
+        }
+      }
+      if (!(u.newData instanceof Uint8Array)) {
+        throw new TypeError(`updates[${i}].newData must be a Uint8Array`);
+      }
+      if (u.newData.byteLength !== this.shardBytes) {
+        throw new RangeError(
+          `updates[${i}].newData.byteLength (${u.newData.byteLength}) !== shardBytes (${this.shardBytes})`
+        );
+      }
+    }
+
     const u8 = this.wasm.heapU8;
     const dv = this.wasm.dataView;
     for (let i = 0; i < updates.length; i++) {
@@ -446,21 +580,21 @@ export class CheetahStripeSession {
       const oldSlot = this._updBufPtr + (2 * i + 0) * this.shardPitch;
       const newSlot = this._updBufPtr + (2 * i + 1) * this.shardPitch;
       let oldPtr = 0;
-      if (u.oldData) {
+      if (u.oldData !== undefined && u.oldData !== null) {
         u8.set(u.oldData, oldSlot);
         oldPtr = oldSlot;
       }
       u8.set(u.newData, newSlot);
       dv.setUint32(this._updArrPtr + i * 12 + 0, oldPtr, true);
       dv.setUint32(this._updArrPtr + i * 12 + 4, newSlot, true);
-      dv.setUint32(this._updArrPtr + i * 12 + 8, u.originalIndex >>> 0, true);
+      dv.setUint32(this._updArrPtr + i * 12 + 8, u.originalIndex, true);
     }
     const rc =
       this.wasm.exports.cheetah_plan_update_parity(
         this._planPtr,
         this.shardBytes,
         this._updArrPtr,
-        updates.length >>> 0,
+        updates.length,
         this._recPtrsPtr,
         this._wsPtr,
         this.workspaceBytes
@@ -483,5 +617,13 @@ export class CheetahStripeSession {
     this._wsPtr = 0;
     this.wasm.freeAligned(this._metaPtr);
     this._metaPtr = 0;
+    this._validPtr = 0;
+    this._reportPtr = 0;
+    this._errIdxPtr = 0;
+    this._origPtrsPtr = 0;
+    this._recPtrsPtr = 0;
+    this._allPtrsPtr = 0;
+    this._updArrPtr = 0;
+    this._erasedPtr = 0;
   }
 }

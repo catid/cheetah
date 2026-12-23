@@ -971,8 +971,14 @@ int main() {
             CHEETAH_ISA_NEON, CHEETAH_ISA_AVX512_GFNI, CHEETAH_ISA_AVX512,
             CHEETAH_ISA_NEON_SHA3, CHEETAH_ISA_SVE2, CHEETAH_ISA_WASM_SIMD128
         };
+        // Modes:
+        //   0: rank = 3 (`1..7` over basis[0..2])
+        //   1: rank = 4 (`0x01..0x0F` over basis[0..3], exact 4-basis exercise)
+        //   2: rank = 8 (`0x01..0xFF` over basis[0..7], exact `kLowRankMaxBasis = 8` boundary)
+        //   3: rank = 9 (`0x001..0x1FF` over basis[0..8], `rank > kLowRankMaxBasis` immediate bailout)
+        //   4: late-diverging `[65408, 65536)` bailout (`rank = 2` head -> full rank 24 tail)
         for (uint32_t R_lr : {32u, 64u}) {
-            for (int mode = 0; mode < 2; ++mode) {
+            for (int mode = 0; mode < 5; ++mode) {
                 std::vector<uint8_t> old_shards(static_cast<size_t>(K_lr) * S_lr);
                 std::vector<uint8_t> new_shards(static_cast<size_t>(K_lr) * S_lr);
                 for (size_t b = 0u; b < old_shards.size(); ++b) {
@@ -980,11 +986,14 @@ int main() {
                 }
                 new_shards = old_shards;
 
-                std::vector<uint8_t> basis(8u * S_lr);
-                for (uint32_t k = 0u; k < 8u; ++k) {
+                // Construct 9 provably F2-independent basis vectors (identity pivot block on bytes 0..8).
+                std::vector<uint8_t> basis(9u * S_lr, 0u);
+                for (uint32_t k = 0u; k < 9u; ++k) {
                     for (size_t b = 0u; b < S_lr; ++b) {
                         basis[static_cast<size_t>(k) * S_lr + b] =
-                            static_cast<uint8_t>(((b * (37u + 13u * k) + k * 59u + 1u) ^ (b >> 6u)) & 0xFFu);
+                            (b < 16u)
+                                ? ((b == k) ? uint8_t{0xA5u} : uint8_t{0u})
+                                : static_cast<uint8_t>(((b * (37u + 13u * k) + k * 59u + 1u) ^ (b >> 6u)) & 0xFFu);
                     }
                 }
 
@@ -992,10 +1001,24 @@ int main() {
                 for (uint32_t u = 0u; u < U_lr; ++u) {
                     upd_indices[u] = u * 5u + 1u;
                     uint8_t* dst_new = new_shards.data() + static_cast<size_t>(upd_indices[u]) * S_lr;
-                    if (mode == 0) {
-                        const uint8_t m6 = static_cast<uint8_t>((u % 7u) + 1u) & 0x3Fu;
-                        for (uint32_t k = 0u; k < 6u; ++k) {
-                            if ((m6 >> k) & 1u) {
+                    if (mode <= 3) {
+                        uint16_t mask = 0u;
+                        uint32_t n_basis = 0u;
+                        if (mode == 0) {
+                            n_basis = 3u;
+                            mask = static_cast<uint16_t>((u < 3u) ? (1u << u) : (((u % 7u) + 1u) & 0x07u));
+                        } else if (mode == 1) {
+                            n_basis = 4u;
+                            mask = static_cast<uint16_t>((u < 4u) ? (1u << u) : (((u * 7u) % 15u) + 1u));
+                        } else if (mode == 2) {
+                            n_basis = 8u;
+                            mask = static_cast<uint16_t>((u < 8u) ? (1u << u) : (((u * 37u) % 255u) + 1u));
+                        } else {
+                            n_basis = 9u;
+                            mask = static_cast<uint16_t>((u < 9u) ? (1u << u) : (((u * 53u) % 511u) + 1u));
+                        }
+                        for (uint32_t k = 0u; k < n_basis; ++k) {
+                            if ((mask >> k) & 1u) {
                                 const uint8_t* bk = basis.data() + static_cast<size_t>(k) * S_lr;
                                 for (size_t b = 0u; b < S_lr; ++b) dst_new[b] ^= bk[b];
                             }

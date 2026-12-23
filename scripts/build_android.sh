@@ -29,14 +29,36 @@ for abi in "${ABIS[@]}"; do
     cmake --build "${bdir}" --config Release --parallel
 
     so_path="$(find "${bdir}" -maxdepth 2 -name "libcheetah.so*" -type f | head -n 1)"
-    if [[ -n "${so_path}" ]]; then
-        readelf_bin="$(find "${NDK_DIR}/toolchains/llvm/prebuilt" -name "llvm-readelf" | head -n 1 || true)"
-        readelf_bin="${readelf_bin:-readelf}"
-        if "${readelf_bin}" -W -l "${so_path}" | awk '/^[[:space:]]*LOAD/ { if (strtonum($NF) < 16384) exit 1 }'; then
-            echo "[PASS] ${abi}: ${so_path} LOAD segment alignment >= 16 KiB (0x4000)"
-        else
-            echo "ERROR: ${abi}: ${so_path} failed 16 KiB LOAD segment alignment!" >&2
-            exit 1
-        fi
+    if [[ -z "${so_path}" || ! -f "${so_path}" ]]; then
+        echo "ERROR: ${abi}: build failed to produce libcheetah.so under ${bdir}" >&2
+        exit 1
+    fi
+    readelf_bin="$(find "${NDK_DIR}/toolchains/llvm/prebuilt" -name "llvm-readelf" -type f | head -n 1 || true)"
+    if [[ -z "${readelf_bin}" ]]; then
+        readelf_bin="$(command -v llvm-readelf || command -v readelf || true)"
+    fi
+    if [[ -z "${readelf_bin}" || ! -x "${readelf_bin}" ]]; then
+        echo "ERROR: ${abi}: neither NDK llvm-readelf nor system readelf is executable" >&2
+        exit 1
+    fi
+    if "${readelf_bin}" -W -l "${so_path}" | python3 -B -c '
+import sys
+loads = 0
+for line in sys.stdin:
+    parts = line.split()
+    if parts and parts[0] == "LOAD":
+        loads += 1
+        align = int(parts[-1], 0)
+        if align < 0x4000:
+            sys.stderr.write(f"LOAD segment align {hex(align)} < 0x4000: {line}")
+            sys.exit(1)
+if loads == 0:
+    sys.stderr.write("No ELF LOAD segments found in readelf output\n")
+    sys.exit(1)
+'; then
+        echo "[PASS] ${abi}: ${so_path} LOAD segment alignment >= 16 KiB (0x4000)"
+    else
+        echo "ERROR: ${abi}: ${so_path} failed 16 KiB LOAD segment alignment!" >&2
+        exit 1
     fi
 done

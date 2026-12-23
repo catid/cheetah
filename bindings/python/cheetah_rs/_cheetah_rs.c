@@ -3779,6 +3779,7 @@ static PyObject* mod_supported_isas(PyObject* self, PyObject* ignored) {
         CHEETAH_ISA_SVE2,
         CHEETAH_ISA_NEON_SHA3,
         CHEETAH_ISA_NEON,
+        CHEETAH_ISA_WASM_SIMD128,
         CHEETAH_ISA_SCALAR,
     };
     PyObject* lst = PyList_New(0);
@@ -4004,6 +4005,7 @@ PyMODINIT_FUNC PyInit__cheetah_rs(void) {
     if (PyModule_AddIntConstant(mod, "CHEETAH_ISA_AVX512", (long)CHEETAH_ISA_AVX512) < 0) goto fail;
     if (PyModule_AddIntConstant(mod, "CHEETAH_ISA_NEON_SHA3", (long)CHEETAH_ISA_NEON_SHA3) < 0) goto fail;
     if (PyModule_AddIntConstant(mod, "CHEETAH_ISA_SVE2", (long)CHEETAH_ISA_SVE2) < 0) goto fail;
+    if (PyModule_AddIntConstant(mod, "CHEETAH_ISA_WASM_SIMD128", (long)CHEETAH_ISA_WASM_SIMD128) < 0) goto fail;
 
     if (PyModule_AddIntConstant(mod, "CHEETAH_NT_AUTO", (long)CHEETAH_NT_AUTO) < 0) goto fail;
     if (PyModule_AddIntConstant(mod, "CHEETAH_NT_OFF", (long)CHEETAH_NT_OFF) < 0) goto fail;

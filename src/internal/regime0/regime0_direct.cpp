@@ -2756,6 +2756,7 @@ ShardECWireDescriptor Regime0DirectGF256::describe_shard_ec() const noexcept {
     d.is_raid5 = is_raid5_fastpath_;
     d.is_raid6 = is_raid6_fastpath_;
     d.direct_parity_mat_8 = parity_mat_.empty() ? nullptr : parity_mat_.data();
+    d.direct_canonical_cauchy = !parity_mat_.empty();
     d.raid6_q_coefs_8 = raid6_q_coefs_.empty() ? nullptr : raid6_q_coefs_.data();
     return d;
 }
@@ -3929,6 +3930,7 @@ ShardECWireDescriptor Regime0DirectGF65536::describe_shard_ec() const noexcept {
     d.is_highrate = (cfg_.M <= cfg_.K);
     d.is_raid5 = is_raid5_fastpath_;
     d.direct_parity_mat_16 = parity_mat_.empty() ? nullptr : parity_mat_.data();
+    d.direct_canonical_cauchy = !parity_mat_.empty();
     return d;
 }
 

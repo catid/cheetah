@@ -56,6 +56,7 @@ def test_metadata_and_diagnostics():
     assert cheetah.isa_name(isa) != "UNKNOWN_ISA"
     assert cheetah.isa_name(cheetah.CpuIsa.NEON_SHA3) == "NEON_SHA3"
     assert cheetah.isa_name(cheetah.CpuIsa.SVE2) == "SVE2"
+    assert cheetah.isa_name(cheetah.CpuIsa.WASM_SIMD128) == "WASM_SIMD128"
     assert cheetah.engine_name(cheetah.Engine.PHILCH16) == "PHILCH16"
     assert cheetah.engine_name(cheetah.Engine.PHILCH32) == "PHILCH32"
 
@@ -2063,3 +2064,88 @@ def test_file_protect_heal_rejects_dotdot_dangling_symlink(tmp_path: Path):
     with pytest.raises((ValueError, OSError)):
         fp_mod.cmd_heal(sdir, sneaky_out)
     assert not victim.exists()
+
+
+def test_isa_engine_and_status_enum_parity():
+    expected_isas = [
+        (cheetah.CpuIsa.AUTO, 0, "AUTO"),
+        (cheetah.CpuIsa.SCALAR, 1, "SCALAR"),
+        (cheetah.CpuIsa.SSSE3, 2, "SSSE3"),
+        (cheetah.CpuIsa.AVX2, 3, "AVX2"),
+        (cheetah.CpuIsa.AVX2_GFNI, 4, "AVX2_GFNI"),
+        (cheetah.CpuIsa.NEON, 5, "NEON"),
+        (cheetah.CpuIsa.AVX512_GFNI, 6, "AVX512_GFNI"),
+        (cheetah.CpuIsa.AVX512, 7, "AVX512"),
+        (cheetah.CpuIsa.NEON_SHA3, 8, "NEON_SHA3"),
+        (cheetah.CpuIsa.SVE2, 9, "SVE2"),
+        (cheetah.CpuIsa.WASM_SIMD128, 10, "WASM_SIMD128"),
+    ]
+    assert len(list(cheetah.CpuIsa)) == 11
+    for member, raw, name in expected_isas:
+        assert int(member) == raw
+        assert cheetah.CpuIsa(raw) is member
+        assert cheetah.isa_name(member) == name
+
+    expected_engines = [
+        (cheetah.Engine.AUTO, 0, "AUTO"),
+        (cheetah.Engine.DIRECT, 1, "DIRECT"),
+        (cheetah.Engine.GF256_LCH, 2, "GF256_LCH"),
+        (cheetah.Engine.PHILCH16, 3, "PHILCH16"),
+        (cheetah.Engine.PHILCH32, 4, "PHILCH32"),
+    ]
+    assert len(list(cheetah.Engine)) == 5
+    for eng, raw, name in expected_engines:
+        assert int(eng) == raw
+        assert cheetah.Engine(raw) is eng
+        assert cheetah.engine_name(eng) == name
+
+    assert len(list(cheetah.Result)) == 12
+    for code in range(0, -12, -1):
+        res = cheetah.Result(code)
+        s = cheetah.result_string(res)
+        assert s.startswith("CHEETAH_") and s != "CHEETAH_UNKNOWN_RESULT"
+
+    for alias in ("wasm_simd128", "wasm-simd128", "simd128", cheetah.CpuIsa.WASM_SIMD128):
+        with pytest.raises(cheetah.UnsupportedError) as exc_info:
+            cheetah.Plan(4, 2, cpu_isa=alias)
+        assert exc_info.value.code == cheetah.Result.PLATFORM_UNSUPPORTED
+
+    # CHEETAH-R2-006: uninitialized Plan.__repr__ must not raise AttributeError
+    uninit_plan = cheetah.Plan.__new__(cheetah.Plan)
+    assert repr(uninit_plan) == "Plan(<uninitialized>)"
+    closed_plan = cheetah.Plan(4, 2)
+    closed_plan.close()
+    assert repr(closed_plan) == "Plan(k=4, r=2, closed=True)"
+
+
+
+def test_scratch_for_plan_ignores_max_updates_without_update_op():
+    """Astra Round-2 P1 regression: Scratch.for_plan must not reserve update metadata when OpMask.UPDATE is omitted."""
+    plan = cheetah.Plan(4, 2)
+    non_update_mask = (
+        cheetah.OpMask.ENCODE
+        | cheetah.OpMask.RECOVER
+        | cheetah.OpMask.VERIFY
+        | cheetah.OpMask.LOCATE
+        | cheetah.OpMask.CORRECT
+    )
+    # 1. max_updates > CHEETAH_MAX_SHARDS (16,777,217) is accepted by plan.scratch_bytes when UPDATE is absent;
+    #    Scratch.for_plan must match and pass 0 to reserve_meta rather than failing with CheetahInvalidArgumentError.
+    expected_ws = plan.scratch_bytes(64, op_mask=cheetah.OpMask.ENCODE, max_updates=16_777_217)
+    sc_hi = cheetah.Scratch.for_plan(plan, 64, op_mask=cheetah.OpMask.ENCODE, max_updates=16_777_217)
+    assert sc_hi.nbytes >= expected_ws
+
+    # 2. max_updates == CHEETAH_MAX_SHARDS (16,777,216) without UPDATE must still work cleanly for encode/verify
+    #    without reserving 384 MiB of unused CheetahParityUpdate metadata.
+    sc_no_upd = cheetah.Scratch.for_plan(plan, 64, op_mask=non_update_mask, max_updates=16_777_216)
+    data = [bytes([i + 1]) * 64 for i in range(4)]
+    parity = plan.encode(data, workspace=sc_no_upd)
+    assert plan.verify(data, parity, workspace=sc_no_upd)
+
+    # 3. When OpMask.UPDATE IS requested, max_updates > plan.k must still fail closed, and type/sign checks hold.
+    with pytest.raises(cheetah.InvalidArgumentError):
+        cheetah.Scratch.for_plan(plan, 64, op_mask=cheetah.OpMask.UPDATE, max_updates=plan.k + 1)
+    with pytest.raises((ValueError, OverflowError, cheetah.InvalidArgumentError)):
+        cheetah.Scratch.for_plan(plan, 64, op_mask=cheetah.OpMask.ENCODE, max_updates=-1)
+    with pytest.raises(TypeError):
+        cheetah.Scratch.for_plan(plan, 64, op_mask=cheetah.OpMask.ENCODE, max_updates=True)  # type: ignore[arg-type]

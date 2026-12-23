@@ -5574,12 +5574,17 @@ struct PortableKernelImpl {
             ck.k1[k] = tw.k1;
             ck.k2[k] = tw.k2;
         }
+#if defined(__GNUC__) || defined(__clang__)
+#define CHEETAH_PK_OPAQUE_PTR(x) __asm__ volatile("" : "+r"(x))
+#else
+#define CHEETAH_PK_OPAQUE_PTR(x) ((void)(x))
+#endif
 #if defined(CHEETAH_PK_IMPL_AVX512)
         const __m512i mask_0f = _mm512_set1_epi8(0x0F);
         size_t i = 0u;
         for (; i + 128u <= len; i += 128u) {
             const K4* kp = &ck;
-            __asm__ volatile("" : "+r"(kp));
+            CHEETAH_PK_OPAQUE_PTR(kp);
             const __m512i x0 = _mm512_loadu_si512(src + i);
             const __m512i x1 = _mm512_loadu_si512(src + i + 64u);
             const __m512i xl = _mm512_shuffle_i64x2(x0, x1, 0x44);
@@ -5622,7 +5627,7 @@ struct PortableKernelImpl {
         const __m256i mask_0f = _mm256_set1_epi8(0x0F);
         for (size_t i = 0u; i + 64u <= len; i += 64u) {
             const K4* kp = &ck;
-            __asm__ volatile("" : "+r"(kp));
+            CHEETAH_PK_OPAQUE_PTR(kp);
             const __m256i xl = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
             const __m256i xh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32u));
             const __m256i xs = _mm256_xor_si256(xl, xh);
@@ -5656,7 +5661,7 @@ struct PortableKernelImpl {
         for (size_t i = 0u; i + 64u <= len; i += 64u) {
             for (size_t h = 0u; h < 32u; h += 16u) {
                 const K4* kp = &ck;
-                __asm__ volatile("" : "+r"(kp));
+                CHEETAH_PK_OPAQUE_PTR(kp);
                 const __m128i xl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + h));
                 const __m128i xh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 32u + h));
                 const __m128i xs = _mm_xor_si128(xl, xh);
@@ -5726,7 +5731,7 @@ struct PortableKernelImpl {
         for (size_t i = 0u; i + 64u <= len; i += 64u) {
             for (size_t h = 0u; h < 32u; h += 16u) {
                 const K4* kp = &ck;
-                __asm__ volatile("" : "+r"(kp));
+                CHEETAH_PK_OPAQUE_PTR(kp);
                 const uint8x16_t xl = vld1q_u8(src + i + h);
                 const uint8x16_t xh = vld1q_u8(src + i + 32u + h);
                 const uint8x16_t xs = veorq_u8(xl, xh);
@@ -5776,6 +5781,7 @@ struct PortableKernelImpl {
             }
         }
 #endif
+#undef CHEETAH_PK_OPAQUE_PTR
     }
 
     static CHEETAH_NOINLINE void sec_scale4_gf32(uint8_t* const dsts[4],

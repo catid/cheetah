@@ -214,8 +214,12 @@ def _extract_arm64_q_stack_access(
 ) -> Optional[Tuple[str, List[Tuple[str, int]]]]:
     """Return (W|R, [(base_tag, disp), ...]) for ARM64 Q/SVE-Z/SVE-P stack spill loads/stores."""
     low_mnem = mnem.lower()
-    is_store = low_mnem in ("str", "stur", "stp")
-    is_load = low_mnem in ("ldr", "ldur", "ldp")
+    is_store = low_mnem in ("str", "stur", "stp") or bool(
+        re.fullmatch(r"st(?:nt)?1[bhwd]", low_mnem)
+    )
+    is_load = low_mnem in ("ldr", "ldur", "ldp") or bool(
+        re.fullmatch(r"ld(?:nt|ff|nf)?1(?:s?[bhwd]|rq[bhwd]|ro[bhwd])", low_mnem)
+    )
     if not (is_store or is_load):
         return None
     has_q = bool(ARM64_QREG_RE.search(ops))
@@ -584,7 +588,7 @@ def analyze_disassembly_stats(
         for addr, mnem, ops in fn_insns:
             lm = mnem.lower()
             if arch == "x86_64":
-                if lm.startswith("j") and lm not in ("jmpq",) or lm == "jmp":
+                if lm.startswith("j"):
                     if not ops.startswith("*"):
                         m = X86_BR_TARGET_RE.search(ops)
                         if m:
@@ -1915,6 +1919,33 @@ _arm_macho_spill_loop:
     sym_x86_txt = "_x86:\n 0: 62 f1 fe 48 7f 44 24 01\tvmovdqu64 %zmm0, 0x40(%rsp)\n 8: 62 f1 fe 48 6f 4c 24 01\tvmovdqu64 0x40(%rsp), %zmm1\n 10: 48 ff c9\tdecq %rcx\n 13: 75 eb\tjne _x86\n 15: c3\tretq\n"
     if len(analyze_disassembly_text(sym_x86_txt, "sym_x86.o", arch_hint="x86_64")) != 2:
         raise AssertionError("Self-test #9g (raw text jne _x86 symbolic loop) failed")
+
+    # Self-test #9i (Fable 5.2 #4633): x86-64 backward `jmpq` loop back-edge MUST detect %zmm stack spill!
+    jmpq_x86_txt = (
+        "0000000000000000 <hot_jmpq>:\n"
+        " 0: 48 85 ff\ttestq %rdi, %rdi\n"
+        " 3: 74 17\tje 1c <hot_jmpq+0x1c>\n"
+        " 5: 62 f1 fe 48 7f 44 24 01\tvmovdqu64 %zmm0, 0x40(%rsp)\n"
+        " d: 62 f1 fe 48 6f 4c 24 01\tvmovdqu64 0x40(%rsp), %zmm1\n"
+        " 15: 48 ff cf\tdecq %rdi\n"
+        " 18: 74 02\tje 1c <hot_jmpq+0x1c>\n"
+        " 1a: eb e9\tjmpq 5 <hot_jmpq+0x5>\n"
+        " 1c: c3\tretq\n"
+    )
+    if len(analyze_disassembly_text(jmpq_x86_txt, "jmpq_x86.o", arch_hint="x86_64")) != 2:
+        raise AssertionError("Self-test #9i (x86-64 backward jmpq loop %zmm spill) failed")
+
+    # Self-test #9j (Fable 5.2 #4633): SVE `st1b` / `ld1b` stack access inside loop MUST be rejected!
+    sve_st1_ld1_txt = (
+        "0000000000000000 <sve_st1_loop>:\n"
+        " 0: e401e3e0\tst1b {z0.b}, p0, [sp, #1, mul vl]\n"
+        " 4: a401a3e1\tld1b {z1.b}, p0/z, [sp, #1, mul vl]\n"
+        " 8: f1000400\tsubs x0, x0, #0x1\n"
+        " c: 54ffffa1\tb.ne 0 <sve_st1_loop>\n"
+        " 10: d65f03c0\tret\n"
+    )
+    if len(analyze_disassembly_text(sve_st1_ld1_txt, "sve_st1.o", arch_hint="arm64")) != 2:
+        raise AssertionError("Self-test #9j (SVE st1b/ld1b [sp, #1, mul vl] in-loop stack spill) failed")
 
     print(
         "[PASS] verify_simd_spills.py --self-test: all 9 x86-64 %zmm, ARM64 Q/SVE Z/P-register, "

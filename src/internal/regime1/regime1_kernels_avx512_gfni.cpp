@@ -11,6 +11,9 @@
 #include <cstdint>
 #include <cstring>
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #include "cheetah_compiler.hpp"
 #include "core/gf256.hpp"
@@ -18,6 +21,16 @@
 namespace cheetah_core::r1_avx512_gfni {
 
 namespace {
+
+static CHEETAH_FORCE_INLINE uint32_t ctz32_u32(uint32_t x) noexcept {
+#if defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, x);
+    return static_cast<uint32_t>(idx);
+#else
+    return static_cast<uint32_t>(__builtin_ctz(x));
+#endif
+}
 
 using cheetah_core::gf256_mul_m128;
 using cheetah_core::gf256_mul_m256;
@@ -6355,8 +6368,10 @@ CHEETAH_NOINLINE void gf256_t64_scaled_inv_gfni(uint8_t* __restrict dst_slab,
     if (bytes == 0u) return;
     alignas(64) static constexpr uint8_t kZeroTile[256]{};
     constexpr size_t kTile = 128u;
-    constexpr size_t kGStep = size_t{8u} * kTile + size_t{64u};  // 2112 B (+64B anti-4K-alias)
-    alignas(64) uint8_t tmp_buf[size_t{8u} * kGStep];            // 16,896 B <= 24 KiB stack!
+    constexpr size_t kGStep = size_t{8u} * kTile + size_t{64u};  // 1,088 B (+64B anti-4K-alias)
+    alignas(64) uint8_t tmp_buf[size_t{8u} * kGStep];            // 8,704 B <= 12 KiB stack!
+    static_assert(sizeof(tmp_buf) == 8704u && sizeof(tmp_buf) <= 12u * 1024u,
+                  "gf256_t64_scaled_inv_gfni stack budget");
 
     for (size_t s = 0u; s < bytes; ) {
         const size_t rem = bytes - s;
@@ -6523,7 +6538,7 @@ CHEETAH_NOINLINE void gf256_t64_scaled_inv_gfni(uint8_t* __restrict dst_slab,
 
 // Fused single-pass L1d-tiled T=64 forward FFT + direct scaled emit into dirty shard slices:
 //   - Reads ONLY `src_rows <= 64` rows from `src_slab` (0 `memcpy`, 0 `memset`, skips stage-5 when `<= 32`!).
-//   - Runs leaf R8 in-place inside 2 KiB L1d `tmp_buf` and streams ONLY dirty rows directly into
+//   - Runs leaf R8 in-place inside 4.5 KiB L1d `tmp_buf` and streams ONLY dirty rows directly into
 //     `dst_ptrs[r]` (eliminating 100% of full-slab `slab2` writes & re-reads!). 0 ZMM spills GCC+Clang!
 CHEETAH_NOINLINE void gf256_t64_fwd_emit_gfni(const uint8_t* __restrict src_slab,
                                               uint32_t src_rows,
@@ -6537,8 +6552,10 @@ CHEETAH_NOINLINE void gf256_t64_fwd_emit_gfni(const uint8_t* __restrict src_slab
     if (bytes == 0u) return;
     alignas(64) static constexpr uint8_t kZeroTile[256]{};
     constexpr size_t kTile = 64u;
-    constexpr size_t kGStep = size_t{8u} * kTile + size_t{64u};  // 576 B
-    alignas(64) uint8_t tmp_buf[size_t{8u} * kGStep];            // 4,608 B <= 12 KiB stack!
+    constexpr size_t kGStep = size_t{8u} * kTile + size_t{64u};  // 576 B (+64B anti-4K-alias)
+    alignas(64) uint8_t tmp_buf[size_t{8u} * kGStep];            // 4,608 B <= 8 KiB stack!
+    static_assert(sizeof(tmp_buf) == 4608u && sizeof(tmp_buf) <= 8u * 1024u,
+                  "gf256_t64_fwd_emit_gfni stack budget");
 
     uint64_t dirty_mask = 0u;
     for (uint32_t r = 0u; r < 64u; ++r) {
@@ -6576,38 +6593,7 @@ CHEETAH_NOINLINE void gf256_t64_fwd_emit_gfni(const uint8_t* __restrict src_slab
                     const uint8_t* const* spp = sp;
                     CHEETAH_ASM_KEEP("+r"(spp));
                     const size_t r_off_tmp = static_cast<size_t>(r_in) * cur;
-                    size_t p = 0u;
-                    for (; p + 128u <= cur; p += 128u) {
-                        __m512i a0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[0] + p));
-                        __m512i b0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[0] + p + 64u));
-                        __m512i a1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[1] + p));
-                        __m512i b1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[1] + p + 64u));
-                        __m512i a2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[2] + p));
-                        __m512i b2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[2] + p + 64u));
-                        __m512i a3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[3] + p));
-                        __m512i b3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[3] + p + 64u));
-                        __m512i a4 = zero, a5 = zero, a6 = zero, a7 = zero;
-                        __m512i b4 = zero, b5 = zero, b6 = zero, b7 = zero;
-                        r8_fwd_stage12_512<true>(a0, a1, a2, a3, a4, a5, a6, a7, vhi, vm0, vm1);
-                        r8_fwd_stage12_512<true>(b0, b1, b2, b3, b4, b5, b6, b7, vhi, vm0, vm1);
-                        const __m512i vl0 = zmm_broadcast_u8(ttw[3]);
-                        const __m512i vl1 = zmm_broadcast_u8(ttw[4]);
-                        r8_fwd_stage3_half_512(a0, a1, a2, a3, vl0, vl1);
-                        r8_fwd_stage3_half_512(b0, b1, b2, b3, vl0, vl1);
-                        const __m512i vl2 = zmm_broadcast_u8(ttw[5]);
-                        const __m512i vl3 = zmm_broadcast_u8(ttw[6]);
-                        r8_fwd_stage3_half_512(a4, a5, a6, a7, vl2, vl3);
-                        r8_fwd_stage3_half_512(b4, b5, b6, b7, vl2, vl3);
-                        uint8_t* dp = tb + r_off_tmp + p;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a0); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b0); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a1); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b1); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a2); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b2); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a3); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b3); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a4); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b4); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a5); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b5); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a6); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b6); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a7); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b7);
-                    }
+                    constexpr size_t p = 0u;
                     if (p + 64u <= cur) {
                         __m512i a0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[0] + p));
                         __m512i a1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[1] + p));
@@ -6640,36 +6626,7 @@ CHEETAH_NOINLINE void gf256_t64_fwd_emit_gfni(const uint8_t* __restrict src_slab
                     const uint8_t* const* spp = sp;
                     CHEETAH_ASM_KEEP("+r"(spp));
                     const size_t r_off_tmp = static_cast<size_t>(r_in) * cur;
-                    size_t p = 0u;
-                    for (; p + 128u <= cur; p += 128u) {
-                        __m512i a0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[0] + p)); __m512i b0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[0] + p + 64u));
-                        __m512i a1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[1] + p)); __m512i b1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[1] + p + 64u));
-                        __m512i a2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[2] + p)); __m512i b2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[2] + p + 64u));
-                        __m512i a3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[3] + p)); __m512i b3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[3] + p + 64u));
-                        __m512i a4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[4] + p)); __m512i b4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[4] + p + 64u));
-                        __m512i a5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[5] + p)); __m512i b5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[5] + p + 64u));
-                        __m512i a6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[6] + p)); __m512i b6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[6] + p + 64u));
-                        __m512i a7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[7] + p)); __m512i b7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[7] + p + 64u));
-                        r8_fwd_stage12_512<false>(a0, a1, a2, a3, a4, a5, a6, a7, vhi, vm0, vm1);
-                        r8_fwd_stage12_512<false>(b0, b1, b2, b3, b4, b5, b6, b7, vhi, vm0, vm1);
-                        const __m512i vl0 = zmm_broadcast_u8(ttw[3]);
-                        const __m512i vl1 = zmm_broadcast_u8(ttw[4]);
-                        r8_fwd_stage3_half_512(a0, a1, a2, a3, vl0, vl1);
-                        r8_fwd_stage3_half_512(b0, b1, b2, b3, vl0, vl1);
-                        const __m512i vl2 = zmm_broadcast_u8(ttw[5]);
-                        const __m512i vl3 = zmm_broadcast_u8(ttw[6]);
-                        r8_fwd_stage3_half_512(a4, a5, a6, a7, vl2, vl3);
-                        r8_fwd_stage3_half_512(b4, b5, b6, b7, vl2, vl3);
-                        uint8_t* dp = tb + r_off_tmp + p;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a0); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b0); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a1); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b1); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a2); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b2); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a3); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b3); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a4); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b4); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a5); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b5); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a6); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b6); dp += g_step;
-                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a7); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b7);
-                    }
+                    constexpr size_t p = 0u;
                     if (p + 64u <= cur) {
                         __m512i a0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[0] + p));
                         __m512i a1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spp[1] + p));
@@ -6706,37 +6663,7 @@ CHEETAH_NOINLINE void gf256_t64_fwd_emit_gfni(const uint8_t* __restrict src_slab
             const __m512i vhi = zmm_broadcast_u8(tw[0]);
             const __m512i vm0 = zmm_broadcast_u8(tw[1]);
             const __m512i vm1 = zmm_broadcast_u8(tw[2]);
-            size_t p = 0u;
-            for (; p + 128u <= cur; p += 128u) {
-                uint8_t* sp = grp_buf + p;
-                __m512i a0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64u)); sp += cur;
-                __m512i a1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64u)); sp += cur;
-                __m512i a2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64u)); sp += cur;
-                __m512i a3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64u)); sp += cur;
-                __m512i a4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64u)); sp += cur;
-                __m512i a5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64u)); sp += cur;
-                __m512i a6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64u)); sp += cur;
-                __m512i a7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); __m512i b7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp + 64u));
-                r8_fwd_stage12_512<false>(a0, a1, a2, a3, a4, a5, a6, a7, vhi, vm0, vm1);
-                r8_fwd_stage12_512<false>(b0, b1, b2, b3, b4, b5, b6, b7, vhi, vm0, vm1);
-                const __m512i vl0 = zmm_broadcast_u8(tw[3]);
-                const __m512i vl1 = zmm_broadcast_u8(tw[4]);
-                r8_fwd_stage3_half_512(a0, a1, a2, a3, vl0, vl1);
-                r8_fwd_stage3_half_512(b0, b1, b2, b3, vl0, vl1);
-                const __m512i vl2 = zmm_broadcast_u8(tw[5]);
-                const __m512i vl3 = zmm_broadcast_u8(tw[6]);
-                r8_fwd_stage3_half_512(a4, a5, a6, a7, vl2, vl3);
-                r8_fwd_stage3_half_512(b4, b5, b6, b7, vl2, vl3);
-                uint8_t* dp = grp_buf + p;
-                _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a0); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b0); dp += cur;
-                _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a1); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b1); dp += cur;
-                _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a2); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b2); dp += cur;
-                _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a3); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b3); dp += cur;
-                _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a4); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b4); dp += cur;
-                _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a5); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b5); dp += cur;
-                _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a6); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b6); dp += cur;
-                _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp), a7); _mm512_storeu_si512(reinterpret_cast<__m512i*>(dp + 64u), b7);
-            }
+            constexpr size_t p = 0u;
             if (p + 64u <= cur) {
                 uint8_t* sp = grp_buf + p;
                 __m512i a0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sp)); sp += cur;
@@ -6762,7 +6689,7 @@ CHEETAH_NOINLINE void gf256_t64_fwd_emit_gfni(const uint8_t* __restrict src_slab
             }
             // Stream ONLY dirty rows in this 8-row group straight from L1d `grp_buf` -> shard slices!
             for (uint32_t m = gmask; m != 0u; m &= (m - 1u)) {
-                const uint32_t k = static_cast<uint32_t>(__builtin_ctz(m));
+                const uint32_t k = ctz32_u32(m);
                 const uint32_t row_idx = g * 8u + k;
                 const uint8_t* src_r = grp_buf + static_cast<size_t>(k) * cur;
                 uint8_t* dst_r = dst_ptrs[row_idx] + s;

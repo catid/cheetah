@@ -1,4 +1,4 @@
-> **Navigation:** [← Prev: Ch. 7 — Solvers & Repair](07-shard-ec-solvers-and-repair.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [9-ISA Implementation](../../code_details.md) · [Next: Ch. 8 — References & Lean Formalization →](08-references.md)
+> **Navigation:** [← Prev: Ch. 7 — Solvers & Repair](07-shard-ec-solvers-and-repair.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 8 — References & Lean Formalization →](08-references.md)
 
 # Chapter 7b: Proofs for Shard-EC Solvers, Deterministic Root Finders & Zero-Tail Repair
 
@@ -98,4 +98,4 @@ Recall $`\mathcal{U} = \mathcal{U}_D \cup \{K + r : r \in \mathcal{U}_P\}`$ ($`u
 
 ---
 
-> **Navigation:** [← Prev: Ch. 7 — Solvers & Repair](07-shard-ec-solvers-and-repair.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [9-ISA Implementation](../../code_details.md) · [Next: Ch. 8 — References & Lean Formalization →](08-references.md)
+> **Navigation:** [← Prev: Ch. 7 — Solvers & Repair](07-shard-ec-solvers-and-repair.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 8 — References & Lean Formalization →](08-references.md)

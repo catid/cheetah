@@ -1,4 +1,4 @@
-> **Navigation:** [← Prev: Ch. 6 — Shard-EC Duals & Syndromes](06-shard-ec-syndromes.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [9-ISA Implementation](../../code_details.md) · [Next: Ch. 7b — Solvers & Root-Finder Proofs →](07b-shard-ec-solvers-and-roots-proofs.md)
+> **Navigation:** [← Prev: Ch. 6 — Shard-EC Duals & Syndromes](06-shard-ec-syndromes.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 7b — Solvers & Root-Finder Proofs →](07b-shard-ec-solvers-and-roots-proofs.md)
 
 # Chapter 7: Native-Packet Projection, Adaptive Key-Equation Solvers & 2-Phase Repair
 
@@ -102,4 +102,4 @@ Verify-Only thus executes **0 IFFTs** when $`u = R`$ and **1 size-$`T`$ $`\mathr
 
 ---
 
-> **Navigation:** [← Prev: Ch. 6 — Shard-EC Duals & Syndromes](06-shard-ec-syndromes.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [9-ISA Implementation](../../code_details.md) · [Next: Ch. 7b — Solvers & Root-Finder Proofs →](07b-shard-ec-solvers-and-roots-proofs.md)
+> **Navigation:** [← Prev: Ch. 6 — Shard-EC Duals & Syndromes](06-shard-ec-syndromes.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 7b — Solvers & Root-Finder Proofs →](07b-shard-ec-solvers-and-roots-proofs.md)

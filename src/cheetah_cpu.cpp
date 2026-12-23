@@ -43,13 +43,17 @@
 # endif
 #elif defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
 # include <sys/sysctl.h>
-#elif (defined(__linux__) || defined(__ANDROID__)) && (defined(__aarch64__) || defined(__arm__))
+#elif (defined(__linux__) || defined(__ANDROID__) || defined(__FreeBSD__) || defined(__OpenBSD__)) && \
+      (defined(__aarch64__) || defined(__arm__))
 # include <sys/auxv.h>
 # if __has_include(<asm/hwcap.h>)
 #  include <asm/hwcap.h>
 # endif
 # if defined(__aarch64__)
-// Linux arm64 UAPI bit positions for older NDK and kernel headers.
+// Standard ELF AArch64 AT_HWCAP / AT_HWCAP2 bit positions across Linux, Android, FreeBSD, and OpenBSD.
+#  ifndef AT_HWCAP
+#   define AT_HWCAP 25
+#  endif
 #  ifndef AT_HWCAP2
 #   define AT_HWCAP2 26
 #  endif
@@ -82,6 +86,33 @@
 
 #if defined(_WIN32)
 # include <malloc.h>
+# if defined(__aarch64__) || defined(_M_ARM64)
+#  ifndef WIN32_LEAN_AND_MEAN
+#   define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#   define NOMINMAX
+#  endif
+#  include <windows.h>
+#  ifndef PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE
+#   define PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE 30
+#  endif
+#  ifndef PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+#   define PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE 43
+#  endif
+#  ifndef PF_ARM_SVE_INSTRUCTIONS_AVAILABLE
+#   define PF_ARM_SVE_INSTRUCTIONS_AVAILABLE 46
+#  endif
+#  ifndef PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE
+#   define PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE 47
+#  endif
+#  ifndef PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE
+#   define PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE 64
+#  endif
+#  ifndef PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE
+#   define PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE 66
+#  endif
+# endif
 #endif
 
 namespace cheetah_internal {
@@ -349,8 +380,31 @@ uint32_t probe_host_isa_caps() noexcept {
     feat.has_sha3    = (hwcap & HWCAP_SHA3) != 0UL;
     feat.has_sve     = (hwcap & HWCAP_SVE) != 0UL;
     feat.has_sve2    = (hwcap2 & HWCAP2_SVE2) != 0UL;
+#  elif defined(__FreeBSD__) || defined(__OpenBSD__)
+    unsigned long hwcap = 0UL;
+    unsigned long hwcap2 = 0UL;
+    (void)::elf_aux_info(AT_HWCAP, &hwcap, sizeof(hwcap));
+    (void)::elf_aux_info(AT_HWCAP2, &hwcap2, sizeof(hwcap2));
+    feat.has_asimd   = (hwcap == 0UL) ? true : ((hwcap & HWCAP_ASIMD) != 0UL);
+    feat.has_pmull   = (hwcap & HWCAP_PMULL) != 0UL;
+    feat.has_aes     = (hwcap & HWCAP_AES) != 0UL;
+    feat.has_dotprod = (hwcap & HWCAP_ASIMDDP) != 0UL;
+    feat.has_i8mm    = (hwcap2 & HWCAP2_I8MM) != 0UL;
+    feat.has_sha3    = (hwcap & HWCAP_SHA3) != 0UL;
+    feat.has_sve     = (hwcap & HWCAP_SVE) != 0UL;
+    feat.has_sve2    = (hwcap2 & HWCAP2_SVE2) != 0UL;
+#  elif defined(_WIN32)
+    feat.has_asimd = true;
+    const bool win_crypto = (::IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE) != 0);
+    feat.has_pmull   = win_crypto;
+    feat.has_aes     = win_crypto;
+    feat.has_dotprod = (::IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0);
+    feat.has_i8mm    = (::IsProcessorFeaturePresent(PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE) != 0);
+    feat.has_sha3    = (::IsProcessorFeaturePresent(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE) != 0);
+    feat.has_sve     = (::IsProcessorFeaturePresent(PF_ARM_SVE_INSTRUCTIONS_AVAILABLE) != 0);
+    feat.has_sve2    = (::IsProcessorFeaturePresent(PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE) != 0);
 #  else
-    // AArch64 on Windows ARM64, BSD, etc. guarantees ASIMD/NEON.
+    // Other AArch64 targets (e.g. NetBSD) guarantee ASIMD/NEON.
     feat.has_asimd = true;
 #  endif
 #  if defined(CHEETAH_HAS_ARM64_PMULL) || defined(CHEETAH_HAS_NEON_PMULL) || defined(CHEETAH_SWIFTPM_BUILD)

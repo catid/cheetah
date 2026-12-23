@@ -79,6 +79,11 @@ const GROUP_N_NEON: &[&str] = &[
     "src/internal/portable/kernels_neon.cpp",
 ];
 
+/// NP: ARMv8 Crypto PMULL64 leaf TU (1 file, -fno-exceptions).
+const GROUP_NP_NEON_PMULL: &[&str] = &[
+    "src/internal/portable/kernels_neon_pmull.cpp",
+];
+
 /// NS: ARMv8.2-A FEAT_SHA3 (EOR3) NEON leaf TU (1 file, -fno-exceptions).
 const GROUP_NS_NEON_SHA3: &[&str] = &[
     "src/internal/portable/kernels_neon_sha3.cpp",
@@ -87,6 +92,11 @@ const GROUP_NS_NEON_SHA3: &[&str] = &[
 /// SV: ARM64 SVE2 + FEAT_SHA3 leaf TU (1 file, -fno-exceptions).
 const GROUP_SV_SVE2: &[&str] = &[
     "src/internal/portable/kernels_sve2.cpp",
+];
+
+/// W: WebAssembly SIMD128 leaf TU (1 file, -msimd128 -mno-relaxed-simd -fno-exceptions).
+const GROUP_W_WASM_SIMD128: &[&str] = &[
+    "src/internal/portable/kernels_wasm_simd128.cpp",
 ];
 
 const X86_BASELINE_COMMON: &[&str] = &[
@@ -233,24 +243,13 @@ const X86_AVX512_GFNI_FLAGS: &[&str] = &[
 ];
 
 fn locate_source_root(manifest_dir: &Path) -> PathBuf {
-    let staged = manifest_dir.join("_csrc");
-    if staged.join("include/cheetah.h").is_file() {
-        return staged;
-    }
-    let repo_root = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .map(Path::to_path_buf)
-        .expect("cheetah-sys must live inside bindings/rust/cheetah-sys or bundle _csrc/");
-    if !repo_root.join("include/cheetah.h").is_file() {
+    try_locate_source_root(manifest_dir).unwrap_or_else(|| {
+        let staged = manifest_dir.join("_csrc");
         panic!(
-            "Could not locate include/cheetah.h under {} or {}",
-            staged.display(),
-            repo_root.display()
-        );
-    }
-    repo_root
+            "Could not locate include/cheetah.h under {} or repository root ../../../              (for standalone crates, run bindings/rust/stage_csrc.sh before `cargo package`              or enable feature `system-cheetah`)",
+            staged.display()
+        )
+    })
 }
 
 fn emit_rerun_for_tree(dir: &Path) {
@@ -298,43 +297,78 @@ fn check_unsafe_env_flags(target: &str) {
     }
 }
 
+fn probe_pkg_config_cheetah() -> Option<String> {
+    let pkg_cfg = env::var("PKG_CONFIG").unwrap_or_else(|_| "pkg-config".to_string());
+    let out = std::process::Command::new(pkg_cfg)
+        .args(["--libs-only-L", "--libs-only-l", "cheetah"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
 fn link_system_cheetah(manifest_dir: &Path) {
     println!("cargo:rerun-if-env-changed=CHEETAH_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
-    let lib_dir = if let Ok(dir) = env::var("CHEETAH_LIB_DIR") {
-        PathBuf::from(dir)
+    let env_lib_dir = env::var_os("CHEETAH_LIB_DIR");
+    let pkg_out = if env_lib_dir.as_ref().is_none_or(|v| v.is_empty()) {
+        probe_pkg_config_cheetah()
     } else {
-        let candidate = locate_source_root(manifest_dir).join("build");
-        if candidate.is_dir() {
-            candidate
-        } else {
-            panic!(
-                "system-cheetah feature enabled, but CHEETAH_LIB_DIR is unset and {} does not exist",
-                candidate.display()
-            );
-        }
+        None
     };
 
-    println!("cargo:rustc-link-search=native={}", lib_dir.display());
-    let has_shared = lib_dir.join("libcheetah.so").exists()
-        || lib_dir.join("libcheetah.dylib").exists()
-        || lib_dir.join("cheetah.dll").exists();
-    let has_static = lib_dir.join("libcheetah.a").exists() || lib_dir.join("cheetah.lib").exists();
+    match resolve_system_cheetah_plan(manifest_dir, env_lib_dir.as_deref(), pkg_out.as_deref()) {
+        SystemCheetahResolution::ExplicitDir(lib_dir) => {
+            println!("cargo:rustc-link-search=native={}", lib_dir.display());
+            let has_shared = lib_dir.join("libcheetah.so").exists()
+                || lib_dir.join("libcheetah.dylib").exists()
+                || lib_dir.join("cheetah.dll").exists();
+            let has_static =
+                lib_dir.join("libcheetah.a").exists() || lib_dir.join("cheetah.lib").exists();
 
-    if has_static && !has_shared {
-        println!("cargo:rustc-link-lib=static=cheetah");
-        if target_os == "macos" || target_os == "ios" {
-            println!("cargo:rustc-link-lib=c++");
-        } else if target_env != "msvc" && target_os != "windows" {
-            println!("cargo:rustc-link-lib=stdc++");
-            println!("cargo:rustc-link-lib=pthread");
+            if has_static && !has_shared {
+                println!("cargo:rustc-link-lib=static=cheetah");
+                let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+                if target_arch == "wasm32" || target_arch == "wasm64" {
+                    // Freestanding WASM target links neither libstdc++ nor libpthread.
+                } else if target_os == "macos" || target_os == "ios" {
+                    println!("cargo:rustc-link-lib=c++");
+                } else if target_os == "android" {
+                    println!("cargo:rustc-link-lib=c++_shared");
+                } else if target_env != "msvc" && target_os != "windows" {
+                    println!("cargo:rustc-link-lib=stdc++");
+                    println!("cargo:rustc-link-lib=pthread");
+                }
+            } else {
+                println!("cargo:rustc-link-lib=cheetah");
+                println!("cargo:lib_dir={}", lib_dir.display());
+                if target_os == "linux" || target_os == "freebsd" || target_os == "macos" {
+                    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+                }
+            }
         }
-    } else {
-        println!("cargo:rustc-link-lib=cheetah");
-        if target_os == "linux" || target_os == "freebsd" {
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+        SystemCheetahResolution::PkgConfig { search_dirs, libs } => {
+            for dir in &search_dirs {
+                println!("cargo:rustc-link-search=native={}", dir.display());
+                if target_os == "linux" || target_os == "freebsd" || target_os == "macos" {
+                    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+                }
+            }
+            if let Some(first) = search_dirs.first() {
+                println!("cargo:lib_dir={}", first.display());
+            }
+            for lib in &libs {
+                println!("cargo:rustc-link-lib={lib}");
+            }
+        }
+        SystemCheetahResolution::SystemDefault => {
+            println!("cargo:rustc-link-lib=cheetah");
         }
     }
 }
@@ -421,6 +455,107 @@ fn probe_cxx_flags(
     } else {
         cmd.arg("-o").arg(&obj_path);
     }
+    match cmd.output() {
+        Ok(out) => out.status.success() && obj_path.is_file(),
+        Err(_) => false,
+    }
+}
+
+fn probe_arm64_pmull_compile(
+    src_root: &Path,
+    out_dir: &Path,
+    flags: &[&str],
+    is_clang_cl: bool,
+) -> bool {
+    if !probe_cxx_flags(src_root, out_dir, flags, is_clang_cl) {
+        return false;
+    }
+    let probe_dir = out_dir.join("cheetah_pmull_probe");
+    if fs::create_dir_all(&probe_dir).is_err() {
+        return false;
+    }
+    let src_path = probe_dir.join("pmull_probe.cpp");
+    let obj_path = probe_dir.join("pmull_probe.o");
+    let _ = fs::remove_file(&obj_path);
+    let snippet = concat!(
+        "#include <arm_neon.h>
+",
+        "int cheetah_pmull_probe_fn() {
+",
+        "    return static_cast<int>(vgetq_lane_u64(vreinterpretq_u64_p128(vmull_p64(1u, 2u)), 0));
+",
+        "}
+",
+    );
+    if fs::write(&src_path, snippet).is_err() {
+        return false;
+    }
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .opt_level(3)
+        .inherit_rustflags(false)
+        .out_dir(&probe_dir)
+        .include(src_root.join("include"));
+    if is_clang_cl {
+        build.flag("/std:c++20");
+    } else {
+        build.flag("-std=c++20");
+    }
+    for &f in flags {
+        if is_clang_cl {
+            build.flag(format!("/clang:{f}"));
+        } else {
+            build.flag(f);
+        }
+    }
+    let compiler = build.get_compiler();
+    let mut cmd = compiler.to_command();
+    cmd.arg("-c").arg(&src_path);
+    if is_clang_cl {
+        cmd.arg(format!("/Fo{}", obj_path.display()));
+    } else {
+        cmd.arg("-o").arg(&obj_path);
+    }
+    match cmd.output() {
+        Ok(out) => out.status.success() && obj_path.is_file(),
+        Err(_) => false,
+    }
+}
+
+fn probe_wasm_cxx_snippet(
+    src_root: &Path,
+    out_dir: &Path,
+    probe_name: &str,
+    snippet: &str,
+    extra_flags: &[String],
+) -> bool {
+    let probe_dir = out_dir.join(format!("cheetah_{probe_name}"));
+    if fs::create_dir_all(&probe_dir).is_err() {
+        return false;
+    }
+    let src_path = probe_dir.join(format!("{probe_name}.cpp"));
+    let obj_path = probe_dir.join(format!("{probe_name}.o"));
+    let _ = fs::remove_file(&obj_path);
+    if fs::write(&src_path, snippet).is_err() {
+        return false;
+    }
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .opt_level(3)
+        .inherit_rustflags(false)
+        .out_dir(&probe_dir)
+        .include(src_root.join("include"))
+        .flag("-std=c++20")
+        .flag("-fno-exceptions")
+        .flag("-fno-rtti");
+    for f in extra_flags {
+        build.flag(f);
+    }
+    let compiler = build.get_compiler();
+    let mut cmd = compiler.to_command();
+    cmd.arg("-c").arg(&src_path).arg("-o").arg(&obj_path);
     match cmd.output() {
         Ok(out) => out.status.success() && obj_path.is_file(),
         Err(_) => false,
@@ -580,12 +715,16 @@ fn main() {
     let mut is_x86_pre_clang20 = false;
     let mut tune_flag: Option<&str> = None;
     let mut arm64_base_flags: Vec<&str> = Vec::new();
+    let mut arm64_pmull_flags: Vec<&str> = Vec::new();
     let mut arm64_sha3_flags: Vec<&str> = Vec::new();
     let mut arm64_has_mtune_generic = false;
     let mut arm64_has_sve_scalable = false;
+    let mut has_arm64_pmull = false;
     let mut has_arm64_sha3 = false;
     let mut has_arm64_sve2 = false;
     let mut arm32_has_neon = false;
+    let mut wasm_extra_flags: Vec<String> = Vec::new();
+    let mut has_wasm_simd128 = false;
 
     if target_arch == "x86_64" {
         isa_defines.push(("CHEETAH_HAS_X86_SIMD", "1"));
@@ -693,6 +832,47 @@ fn main() {
                 }
             }
             if src_root
+                .join("src/internal/portable/kernels_neon_pmull.cpp")
+                .is_file()
+            {
+                if is_apple_os {
+                    let apple_pair = [
+                        "-march=armv8-a+simd+nosve+nosha3+nolse+crypto",
+                        "-mcpu=generic+nosve+nosha3+nolse+crypto",
+                    ];
+                    let apple_mcpu = ["-mcpu=generic+nosve+nosha3+nolse+crypto"];
+                    if is_clang
+                        && probe_arm64_pmull_compile(&src_root, &out_dir, &apple_pair, is_clang_cl)
+                    {
+                        has_arm64_pmull = true;
+                        arm64_pmull_flags.extend_from_slice(&apple_pair);
+                    } else if probe_arm64_pmull_compile(
+                        &src_root,
+                        &out_dir,
+                        &apple_mcpu,
+                        is_clang_cl,
+                    ) {
+                        has_arm64_pmull = true;
+                        arm64_pmull_flags.extend_from_slice(&apple_mcpu);
+                    }
+                } else if probe_arm64_pmull_compile(
+                    &src_root,
+                    &out_dir,
+                    &["-march=armv8-a+simd+crypto+nosve+nosha3"],
+                    is_clang_cl,
+                ) {
+                    has_arm64_pmull = true;
+                    arm64_pmull_flags.push("-march=armv8-a+simd+crypto+nosve+nosha3");
+                    if arm64_has_mtune_generic {
+                        arm64_pmull_flags.push("-mtune=generic");
+                    }
+                }
+                if has_arm64_pmull {
+                    isa_defines.push(("CHEETAH_HAS_ARM64_PMULL", "1"));
+                    isa_defines.push(("CHEETAH_HAS_NEON_PMULL", "1"));
+                }
+            }
+            if src_root
                 .join("src/internal/portable/kernels_neon_sha3.cpp")
                 .is_file()
             {
@@ -765,6 +945,87 @@ fn main() {
     {
         isa_defines.push(("CHEETAH_HAS_NEON", "1"));
         arm32_has_neon = true;
+    } else if target_arch == "wasm32" || target_arch == "wasm64" {
+        println!("cargo:rerun-if-env-changed=CHEETAH_ENABLE_WASM_SIMD128");
+        println!("cargo:rerun-if-env-changed=WASI_SYSROOT");
+        println!("cargo:rerun-if-env-changed=WASI_SDK_PATH");
+        println!("cargo:rerun-if-env-changed=WASM_CLANG_RESOURCE_DIR");
+
+        if let Ok(res_dir) = env::var("WASM_CLANG_RESOURCE_DIR") {
+            if !res_dir.is_empty() && Path::new(&res_dir).exists() {
+                wasm_extra_flags.push(format!("-resource-dir={res_dir}"));
+            }
+        }
+        let std_snippet = "#include <cstdint>
+#include <cstring>
+int w_std_fn() { return 0; }
+";
+        if !probe_wasm_cxx_snippet(&src_root, &out_dir, "wasm_std_probe", std_snippet, &wasm_extra_flags) {
+            let mut cands: Vec<PathBuf> = Vec::new();
+            if let Ok(s) = env::var("WASI_SYSROOT") {
+                if !s.is_empty() {
+                    cands.push(PathBuf::from(s));
+                }
+            }
+            if let Ok(sdk) = env::var("WASI_SDK_PATH") {
+                if !sdk.is_empty() {
+                    cands.push(PathBuf::from(sdk).join("share/wasi-sysroot"));
+                }
+            }
+            cands.push(PathBuf::from("/opt/wasi-sdk/share/wasi-sysroot"));
+            cands.push(PathBuf::from("/usr/share/wasi-sysroot"));
+            for cand in cands {
+                if cand.is_dir() {
+                    let mut try_flags = wasm_extra_flags.clone();
+                    if target == "wasm32-unknown-unknown" {
+                        try_flags.push("--target=wasm32-wasi".to_string());
+                    }
+                    try_flags.push(format!("--sysroot={}", cand.display()));
+                    if probe_wasm_cxx_snippet(&src_root, &out_dir, "wasm_sysroot_probe", std_snippet, &try_flags) {
+                        wasm_extra_flags = try_flags;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+        let rust_has_simd128 = target_features.split(',').any(|f| f.trim() == "simd128");
+        let env_force_simd128 = env::var("CHEETAH_ENABLE_WASM_SIMD128")
+            .ok()
+            .map(|v| cc_env_bool_is_true(&v));
+        let want_simd128 = env_force_simd128.unwrap_or(rust_has_simd128);
+        if want_simd128
+            && src_root
+                .join("src/internal/portable/kernels_wasm_simd128.cpp")
+                .is_file()
+        {
+            let mut simd_probe_flags = wasm_extra_flags.clone();
+            simd_probe_flags.push("-msimd128".to_string());
+            simd_probe_flags.push("-mno-relaxed-simd".to_string());
+            let simd_snippet = concat!(
+                "#include <wasm_simd128.h>
+",
+                "int w_simd_fn() {
+",
+                "    v128_t z = wasm_i8x16_splat(1);
+",
+                "    return wasm_i8x16_extract_lane(z, 0);
+",
+                "}
+",
+            );
+            if probe_wasm_cxx_snippet(
+                &src_root,
+                &out_dir,
+                "wasm_simd128_probe",
+                simd_snippet,
+                &simd_probe_flags,
+            ) {
+                has_wasm_simd128 = true;
+                isa_defines.push(("CHEETAH_HAS_WASM_SIMD128", "1"));
+            }
+        }
     }
 
     let obj_root = out_dir.join("cheetah_obj");
@@ -815,6 +1076,14 @@ fn main() {
             for &f in &arm64_base_flags {
                 b.flag(f);
             }
+        } else if target_arch == "wasm32" || target_arch == "wasm64" {
+            for f in &wasm_extra_flags {
+                b.flag(f);
+            }
+            b.flag("-mno-simd128");
+            b.flag("-mno-relaxed-simd");
+            b.flag("-ffunction-sections");
+            b.flag("-fdata-sections");
         }
     };
 
@@ -969,6 +1238,16 @@ fn main() {
                 b.flag("-fno-exceptions");
             }
         });
+        if has_arm64_pmull {
+            compile_group("np_neon_pmull", "neon_pmull", GROUP_NP_NEON_PMULL, &|b| {
+                for &f in &arm64_pmull_flags {
+                    b.flag(f);
+                }
+                if !is_msvc_cl && !is_clang_cl {
+                    b.flag("-fno-exceptions");
+                }
+            });
+        }
         if has_arm64_sha3 {
             compile_group("ns_neon_sha3", "neon_sha3", GROUP_NS_NEON_SHA3, &|b| {
                 for &f in &arm64_sha3_flags {
@@ -1000,6 +1279,17 @@ fn main() {
                 b.flag("-fno-exceptions");
             }
         });
+    } else if (target_arch == "wasm32" || target_arch == "wasm64") && has_wasm_simd128 {
+        compile_group("w_wasm_simd128", "wasm_simd128", GROUP_W_WASM_SIMD128, &|b| {
+            for f in &wasm_extra_flags {
+                b.flag(f);
+            }
+            b.flag("-msimd128");
+            b.flag("-mno-relaxed-simd");
+            b.flag("-fno-exceptions");
+            b.flag("-ffunction-sections");
+            b.flag("-fdata-sections");
+        });
     }
 
     // Emit OUT_DIR/cheetah_objects.tsv for `python3 tests/audit_isa.py --object-map`.
@@ -1016,12 +1306,21 @@ fn main() {
     // Archive all compiled objects into one unified libcheetah.a so static link order never breaks.
     let mut archiver = cc::Build::new();
     archiver.cpp(true).inherit_rustflags(false).out_dir(&out_dir);
+    if target_arch == "wasm32" || target_arch == "wasm64" {
+        archiver.cpp_link_stdlib(None);
+    }
     for obj in &all_objects {
         archiver.object(obj);
     }
     archiver.compile("cheetah");
 
-    if target_os != "macos" && target_os != "ios" && target_os != "windows" && target_env != "msvc"
+    if target_arch != "wasm32"
+        && target_arch != "wasm64"
+        && target_os != "android"
+        && target_os != "macos"
+        && target_os != "ios"
+        && target_os != "windows"
+        && target_env != "msvc"
     {
         println!("cargo:rustc-link-lib=pthread");
     }

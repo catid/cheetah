@@ -133,8 +133,9 @@ enum {
    100% deterministic and bit-identical across all CPUs, ISAs, thread counts, and execution
    options. Note: at R == 1, all systematic MDS engines share RAID-5 XOR equivalence; for
    GF(2^16) and GF(2^32) planar layouts, packet-tail plane packing depends on shard_bytes % packet_bytes
-   so cooperating peers must agree on shard_bytes. For R >= 2, explicit engines (DIRECT, GF256_LCH,
-   PHILCH16, PHILCH32) use distinct generator matrices and are not wire-interchangeable. */
+   so cooperating peers must agree on shard_bytes. For R >= 3, and R == 2 with K >= 2 (only R == 1
+   and degenerate K == 1, R == 2 coincide), explicit engines (DIRECT, GF256_LCH, PHILCH16, PHILCH32)
+   use distinct generator matrices and are not wire-interchangeable. */
 #if defined(__cplusplus) || defined(__swift__)
 typedef enum CheetahEngine : uint32_t {
 #else

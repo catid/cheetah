@@ -20,8 +20,13 @@ GitHub runs `cmark-gfm` **before** MathJax. Plain `$...$` and `$$...$$` repeated
 1. **Inline math MUST use GitHub's backtick-protected syntax `` $`...`$ ``** (never plain `$...$`).
    - Plain `$...$` allows `cmark-gfm` to eat matching `_` subscripts (e.g., `$\mathbb{F}_{2^8}$ to $\mathbb{F}_{2^{16}}$` -> broken `<em>`), `*` superscripts (`i^*`), escaped braces `\{` / `\}`, and hyphen-prefixed math (`degree-$\le 3$`).
 2. **Never place a single italic `*` directly touching `` $` `` or `` `$ ``.**
-   - `*$`x`$*` and `1. *$`x`$ ...*` break into literal `$<code>x</code>$` on GitHub.
-   - Bold `**$`x`$**` is safe, and punctuation between `` `$ `` and `*` (e.g. `... $`x`$.*`) is safe. When starting an italicized theorem/list item with math, start `*` after the leading expression (e.g., `1. $`P(x)`$ *satisfies...*`).
+   - The adjacent single-asterisk patterns below break into literal `$<code>x</code>$` on GitHub:
+
+```text
+BAD: *$`x`$*   and   1. *$`x`$ ...*
+```
+
+   - Bold `` **$`x`$** `` is safe, and punctuation between `` `$ `` and `*` (e.g. `` ... $`x`$.* ``) is safe. When starting an italicized theorem/list item with math, start `*` after the leading expression (e.g., `` 1. $`P(x)`$ *satisfies...* ``).
 3. **Display math MUST use flush-left (column-0) fenced ` ```math ` blocks** (never raw `$$ ... $$`, and **never indent ` ```math ` inside a list item**!).
    - Inside `$$ ... $$`, `cmark-gfm` strips `\\` -> `\` (breaking `\begin{aligned}`, `\begin{pmatrix}`, `\begin{cases}`) and strips `\&` -> `&` (causing MathJax `Misplaced &` errors on `\mathbin{\&}`). Indented ` ```math ` inside list items fails to convert to `<math-renderer>` on GitHub and renders as a raw `<pre lang="math">` code block.
 4. **Never put raw `<` or `>` inside `` $`...`$ `` inline math — ALWAYS use `\lt` and `\gt`!**
@@ -56,7 +61,7 @@ Do **not** declare a documentation update complete until this command exits `0` 
 ## 3. Spec Fidelity, Performance Non-Regression & Release Gates
 
 ### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
-- **Core Invariants:** High-speed systematic erasure/error-correcting RS & subspace codecs over primitive `GF(2^8)` (`0x11D`) tower/LCH bases across 9 concrete ISAs (`+ AUTO`: 5 x86-64 SIMD + `ARMv9` SVE2 + `ARMv8.2-A` NEON+SHA3 + baseline `ARMv8.0-A` NEON + Scalar), `0` hot-path allocations, caller-owned workspaces.
+- **Core Invariants:** High-speed systematic erasure/error-correcting RS & subspace codecs over primitive `GF(2^8)` (`0x11D`) tower/LCH bases across 10 concrete ISAs (`+ AUTO`: 5 x86-64 SIMD + `ARMv9` SVE2 + `ARMv8.2-A` NEON+SHA3 + baseline `ARMv8.0-A` NEON + `WASM_SIMD128` + Scalar), `0` hot-path allocations, caller-owned workspaces.
 - **Banned Regressions:** Zero legacy `0x11B` polynomial drift, zero hot-loop `%zmm`/Q-register spills, zero non-`ARMv8.0-A` instructions (`pmull .1q`, SVE, `eor3`, FP16) in baseline NEON TUs, zero baseline TU SIMD leaks.
 - **Primary Floors:** `1T` & `MT` encode/decode/ECC throughput `>=` pinned `results/*.csv` `main` floors and `>=` ISA-L / Reed-Solomon competitor bars across all published `(K, M)` grid points; `audit_isa.py` `exit == 0`; worker stacks `<= 12,288 B`.
 

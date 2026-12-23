@@ -398,13 +398,40 @@ def main():
                 finally:
                     os.chmod(nolist_dir, 0o700)
 
-        # 12. Valid \uXXXX manifest escape acceptance & malformed JSON rejection
+        # 12. Valid \uXXXX manifest escape acceptance, embedded-NUL rejection, & bench samples --max-mem-mb cap
         u_stripe = os.path.join(td, "u_stripe")
         assert run([exe, "encode", "-k", "2", "-r", "1", empty_in, "-o", u_stripe]).returncode == 0
         mp = os.path.join(u_stripe, "cheetah_stripe.json")
-        mtxt = open(mp, "r", encoding="utf-8").read().replace('"auto"', '"\\u0061uto"')
+        orig_mtxt = open(mp, "r", encoding="utf-8").read()
+        mtxt = orig_mtxt.replace('"auto"', '"\\u0061uto"')
         open(mp, "w", encoding="utf-8").write(mtxt)
         assert run([exe, "verify", u_stripe]).returncode == 0
+
+        # Embedded NUL (\u0000) in engine / resolved_engine / cheetah_version MUST fail closed (rc == 1)!
+        nul_eng = orig_mtxt.replace('"engine": "auto"', '"engine": "direct\\u0000corrupt_suffix"')
+        assert nul_eng != orig_mtxt
+        open(mp, "w", encoding="utf-8").write(nul_eng)
+        r_nul_eng = run([exe, "verify", u_stripe])
+        assert r_nul_eng.returncode == 1 and "invalid engine in manifest" in (r_nul_eng.stderr + r_nul_eng.stdout)
+
+        nul_res = orig_mtxt.replace('"resolved_engine": "', '"resolved_engine": "direct\\u0000')
+        assert nul_res != orig_mtxt
+        open(mp, "w", encoding="utf-8").write(nul_res)
+        r_nul_res = run([exe, "verify", u_stripe])
+        assert r_nul_res.returncode == 1 and "invalid resolved_engine in manifest" in (r_nul_res.stderr + r_nul_res.stdout)
+
+        nul_ver = orig_mtxt.replace('"cheetah_version": "', '"cheetah_version": "3.0.0\\u0000')
+        assert nul_ver != orig_mtxt
+        open(mp, "w", encoding="utf-8").write(nul_ver)
+        r_nul_ver = run([exe, "verify", u_stripe])
+        assert r_nul_ver.returncode == 1 and "invalid cheetah_version in manifest" in (r_nul_ver.stderr + r_nul_ver.stdout)
+
+        # `cheetah bench` --max-mem-mb MUST account for `samples(iters)` (`100,000 * 8 B = 800 KB`):
+        # at k=8, r=4, s=32768 (384 KiB stripe), --iters 1 fits inside --max-mem-mb 1 while --iters 100000 exceeds it!
+        r_bench_ok = run([exe, "bench", "-k", "8", "-r", "4", "-s", "32768", "--warmup", "0", "--iters", "1", "--max-mem-mb", "1"])
+        assert r_bench_ok.returncode == 0, r_bench_ok.stderr
+        r_bench_mem = run([exe, "bench", "-k", "8", "-r", "4", "-s", "32768", "--warmup", "0", "--iters", "100000", "--max-mem-mb", "1"])
+        assert r_bench_mem.returncode == 1 and "exceeds --max-mem-mb cap" in (r_bench_mem.stderr + r_bench_mem.stdout)
 
     print("[PASS] cheetah_cli_test: all CLI functional, integrity, atomicity, and hostile-input checks passed!")
     return 0

@@ -1062,6 +1062,7 @@ public:
             d.raid6_q_coefs_8 = parity_mat_.data() + cfg_.K;
         } else if (cfg_.M >= 3u) {
             d.direct_parity_mat_8 = parity_mat_.data();
+            d.direct_canonical_cauchy = true;
         }
         return d;
     }
@@ -2013,6 +2014,7 @@ public:
         d.max_threads = std::max<uint32_t>(1u, cfg_.num_threads);
         d.hw_ccds = 1u;
         d.direct_parity_mat_16 = (cfg_.M >= 2u) ? parity_mat_.data() : nullptr;
+        d.direct_canonical_cauchy = (cfg_.M >= 2u);
         return d;
     }
 

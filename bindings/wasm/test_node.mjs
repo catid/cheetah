@@ -6,10 +6,12 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
 import {
+  CHEETAH_ALIGNMENT,
   CHEETAH_CORRECT_FLAGS,
   CHEETAH_ENGINE,
   CHEETAH_ISA,
   CHEETAH_RECOVER_FLAGS,
+  CHEETAH_RESULT,
   loadCheetahWasm,
 } from "./cheetah.mjs";
 
@@ -58,6 +60,170 @@ function assertBytesEqual(a, b, label) {
       throw new Error(`${label}: mismatch at byte ${i}: 0x${a[i].toString(16)} vs 0x${b[i].toString(16)}`);
     }
   }
+}
+
+
+function runHostileWasmContractSuite(mod) {
+  // 1. test_wasm_status_engine_isa_enum_parity
+  for (const [k, v] of Object.entries(CHEETAH_RESULT)) {
+    const s = mod.resultString(v);
+    assert.ok(typeof s === "string" && s.length > 0 && !s.includes("UNKNOWN"), `resultString(${k}=${v}) -> ${s}`);
+  }
+  for (const [k, v] of Object.entries(CHEETAH_ENGINE)) {
+    const s = mod.engineName(v);
+    assert.ok(typeof s === "string" && s.length > 0 && !s.includes("UNKNOWN"), `engineName(${k}=${v}) -> ${s}`);
+  }
+  for (const [k, v] of Object.entries(CHEETAH_ISA)) {
+    const s = mod.isaName(v);
+    assert.ok(typeof s === "string" && s.length > 0 && !s.includes("UNKNOWN"), `isaName(${k}=${v}) -> ${s}`);
+  }
+  assert.equal(CHEETAH_ISA.WASM_SIMD128, 10);
+
+  // 2. test_wasm_alloc_aligned_bounds (TA-C03: reject negative, float, NaN, >0x7FFFFF00, >=2^32 wrap)
+  assert.equal(mod.allocAligned(0), 0);
+  const p64 = mod.allocAligned(128);
+  assert.ok(p64 > 0 && p64 % CHEETAH_ALIGNMENT === 0);
+  mod.freeAligned(p64);
+  mod.freeAligned(0);
+  for (const badBytes of [-1, -64, 1.5, NaN, Infinity, 0x7fffff01, 0x100000000, 0x100010000]) {
+    assert.throws(() => mod.allocAligned(badBytes), RangeError, `allocAligned(${badBytes}) must throw RangeError`);
+  }
+  for (const badPtr of [-1, 1.5, NaN, 0x100000000]) {
+    assert.throws(() => mod.freeAligned(badPtr), RangeError, `freeAligned(${badPtr}) must throw RangeError`);
+  }
+
+  // 3. test_wasm_create_stripe_overflow_and_bounds (TA-C03: 65537 * 65536 >= 2^32 wraparound)
+  assert.throws(() => mod.createStripe(65537, 0, 65536), RangeError);
+  assert.throws(() => mod.createStripe(0, 4, 1024), RangeError);
+  assert.throws(() => mod.createStripe(4, -1, 1024), RangeError);
+  assert.throws(() => mod.createStripe(4, 2, 0), RangeError);
+  assert.throws(() => mod.createStripe(4, 2, 0x40000000), RangeError);
+  assert.throws(() => mod.createStripe(4, 2, 4294971392), RangeError); // 2^32 + 4096 must NEVER wrap to 4096
+  assert.throws(() => mod.createStripe(100.7, 2, 1024), RangeError);
+  assert.throws(() => mod.createStripe(4, 1.5, 1024), RangeError);
+  assert.throws(() => mod.createStripe(4, 2, 1024.5), RangeError);
+  for (const badMaxUpd of [0, -1, 1.5, NaN, "abc", null, Infinity]) {
+    assert.throws(
+      () => mod.createStripe(4, 2, 1024, { maxUpdates: badMaxUpd }),
+      RangeError,
+      `maxUpdates=${String(badMaxUpd)} must throw RangeError (never _metaPtr = 0)`
+    );
+  }
+
+  // 4. test_wasm_update_parity_oversized_undersized_and_bad_index (TA-C03)
+  const S = 256;
+  const sess = mod.createStripe(4, 2, S, { engine: CHEETAH_ENGINE.DIRECT, maxUpdates: 2 });
+  let paritySnap;
+  try {
+    const rng = xorshift32(0x12345678);
+    for (let i = 0; i < 4; i++) fillRandom(sess.shardView(i), rng);
+    sess.encode();
+    paritySnap = [sess.shardView(4).slice(), sess.shardView(5).slice()];
+
+    const validBuf = new Uint8Array(S).fill(0x3c);
+    const shortBuf = new Uint8Array(S - 1).fill(0x11);
+    const overShard = new Uint8Array(S + 1).fill(0x22);
+    const overPitch = new Uint8Array(sess.shardPitch * 4).fill(0x77);
+
+    // Oversized / undersized newData & oldData MUST throw RangeError and leave parities untouched!
+    assert.throws(
+      () => sess.updateParity([{ originalIndex: 0, oldData: null, newData: shortBuf }]),
+      RangeError
+    );
+    assert.throws(
+      () => sess.updateParity([{ originalIndex: 0, oldData: null, newData: overShard }]),
+      RangeError
+    );
+    assert.throws(
+      () => sess.updateParity([{ originalIndex: 0, oldData: null, newData: overPitch }]),
+      RangeError
+    );
+    assert.throws(
+      () => sess.updateParity([{ originalIndex: 0, oldData: shortBuf, newData: validBuf }]),
+      RangeError
+    );
+    assert.throws(
+      () => sess.updateParity([{ originalIndex: 0, oldData: overPitch, newData: validBuf }]),
+      RangeError
+    );
+    // Out-of-range / 2^32-wrapping originalIndex MUST throw RangeError!
+    for (const badIdx of [-1, 4, 99, 1.5, 0x100000000]) {
+      assert.throws(
+        () => sess.updateParity([{ originalIndex: badIdx, oldData: null, newData: validBuf }]),
+        RangeError,
+        `originalIndex=${badIdx} must throw RangeError`
+      );
+    }
+    // Exceeding maxUpdates MUST throw RangeError!
+    assert.throws(
+      () =>
+        sess.updateParity([
+          { originalIndex: 0, oldData: null, newData: validBuf },
+          { originalIndex: 1, oldData: null, newData: validBuf },
+          { originalIndex: 2, oldData: null, newData: validBuf },
+        ]),
+      RangeError
+    );
+    // Non-Uint8Array buffers MUST throw TypeError!
+    assert.throws(
+      () => sess.updateParity([{ originalIndex: 0, oldData: null, newData: [1, 2, 3] }]),
+      TypeError
+    );
+    // Verify parities remained 100% unmodified after all rejected calls!
+    assertBytesEqual(sess.shardView(4), paritySnap[0], "hostile updateParity atomic parity[0]");
+    assertBytesEqual(sess.shardView(5), paritySnap[1], "hostile updateParity atomic parity[1]");
+    assert.equal(sess.verify(), true);
+
+    // 5. test_wasm_locate_correct_failure_preserves_num_erasures (TA-C08: s = 3 > R = 2)
+    const mask = sess.erasedMaskView();
+    mask.fill(0);
+    mask[0] = 1;
+    mask[2] = 1;
+    mask[5] = 1;
+    const locFail = sess.locate(true);
+    assert.equal(locFail.ok, false);
+    assert.equal(locFail.status, CHEETAH_RESULT.NEED_MORE_DATA);
+    assert.equal(locFail.numErasures, 3, "locate() must preserve native numErasures on s > R");
+    const corFail = sess.correct(CHEETAH_CORRECT_FLAGS.ALL, true);
+    assert.equal(corFail.ok, false);
+    assert.equal(corFail.status, CHEETAH_RESULT.NEED_MORE_DATA);
+    assert.equal(corFail.numErasures, 3, "correct() must preserve native numErasures on s > R");
+
+    // Also verify UNCORRECTABLE preserves numErasures (s = 1, e = 1 -> 2*1 + 1 = 3 > R = 2)
+    mask.fill(0);
+    mask[1] = 1;
+    sess.shardView(0)[0] ^= 0xff;
+    const locUnc = sess.locate(true);
+    assert.equal(locUnc.ok, false);
+    assert.equal(locUnc.status, CHEETAH_RESULT.UNCORRECTABLE);
+    assert.equal(locUnc.numErasures, 1, "locate() must preserve native numErasures on UNCORRECTABLE");
+
+    // Invalid shardView indices (float, negative, >= N)
+    for (const badShard of [-1, 6, 1.25, NaN]) {
+      assert.throws(() => sess.shardView(badShard), RangeError);
+    }
+  } finally {
+    sess.destroy();
+  }
+
+  // 6. test_wasm_post_destroy_rejects_all_methods_and_views (TA-C09: idempotent destroy + zero UAF)
+  sess.destroy(); // Idempotent second destroy() MUST NOT throw or double-free!
+  const dummy = new Uint8Array(S);
+  assert.throws(() => sess.engine, /destroyed/);
+  assert.throws(() => sess.isa, /destroyed/);
+  assert.throws(() => sess.engineDetail, /destroyed/);
+  assert.throws(() => sess.granularity, /destroyed/);
+  assert.throws(() => sess.shardView(0), /destroyed/);
+  assert.throws(() => sess.erasedMaskView(), /destroyed/);
+  assert.throws(() => sess.encode(), /destroyed/);
+  assert.throws(() => sess.recover(), /destroyed/);
+  assert.throws(() => sess.verify(), /destroyed/);
+  assert.throws(() => sess.locate(), /destroyed/);
+  assert.throws(() => sess.correct(), /destroyed/);
+  assert.throws(
+    () => sess.updateParity([{ originalIndex: 0, oldData: null, newData: dummy }]),
+    /destroyed/
+  );
 }
 
 function verifyEngineParity(simdMod, scalarMod, cfg) {
@@ -288,6 +454,10 @@ async function main() {
     verifyEngineParity(simdMod, scalarMod, suite);
     console.log(`  [PASS] Bit-exact wire, recovery, updateParity & Shard-EC parity: ${suite.label}`);
   }
+
+  runHostileWasmContractSuite(simdMod);
+  runHostileWasmContractSuite(scalarMod);
+  console.log("  [PASS] Hostile WASM contract suite (allocAligned/createStripe overflow, updateParity OOB/short, s>R numErasures, post-destroy UAF, enum parity)");
 
   const benches = [
     { name: "DIRECT 10+4 (S=32 KiB, 4 erasures)", K: 10, R: 4, S: 32768, erased: 4, engine: CHEETAH_ENGINE.DIRECT, rounds: 180 },

@@ -349,8 +349,8 @@ inline CheetahEngine normalize_cli_engine(CheetahEngine eng, uint32_t k, uint32_
     return eng;
 }
 
-bool parse_engine_name(const char* raw, CheetahEngine& out) {
-    if (!raw) return false;
+bool parse_engine_name(std::string_view raw, CheetahEngine& out) {
+    if (raw.empty() || raw.find('\0') != std::string_view::npos) return false;
     const std::string s = to_lower_ascii(raw);
     if (s == "auto") { out = CHEETAH_ENGINE_AUTO; return true; }
     if (s == "direct") { out = CHEETAH_ENGINE_DIRECT; return true; }
@@ -359,6 +359,11 @@ bool parse_engine_name(const char* raw, CheetahEngine& out) {
     if (s == "philch32") { out = CHEETAH_ENGINE_PHILCH32; return true; }
     if (s == "tower_lch" || s == "tower-lch" || s == "philch") { out = kCliEngineTowerAlias; return true; }
     return false;
+}
+
+bool parse_engine_name(const char* raw, CheetahEngine& out) {
+    if (!raw) return false;
+    return parse_engine_name(std::string_view(raw), out);
 }
 
 const char* canonical_engine_cli_name(CheetahEngine e) noexcept {
@@ -1478,14 +1483,14 @@ bool load_and_validate_manifest(const fs::path& stripe_dir,
 
     while (true) {
         std::string key;
-        if (!cur.parse_string(key) || !cur.consume(':')) {
+        if (!cur.parse_string(key) || key.find('\0') != std::string::npos || !cur.consume(':')) {
             err = "malformed manifest JSON key/colon";
             return false;
         }
         if (key == "format") {
             if (seen_format) { err = "duplicate manifest key: format"; return false; }
             std::string val;
-            if (!cur.parse_string(val) || val != kManifestFormat) {
+            if (!cur.parse_string(val) || val.find('\0') != std::string::npos || val != kManifestFormat) {
                 err = "unsupported or invalid manifest format";
                 return false;
             }
@@ -1493,7 +1498,7 @@ bool load_and_validate_manifest(const fs::path& stripe_dir,
         } else if (key == "cheetah_version") {
             if (seen_ver) { err = "duplicate manifest key: cheetah_version"; return false; }
             std::string val;
-            if (!cur.parse_string(val) || val.empty()) {
+            if (!cur.parse_string(val) || val.empty() || val.find('\0') != std::string::npos) {
                 err = "invalid cheetah_version in manifest";
                 return false;
             }
@@ -1537,14 +1542,15 @@ bool load_and_validate_manifest(const fs::path& stripe_dir,
         } else if (key == "engine") {
             if (seen_eng) { err = "duplicate manifest key: engine"; return false; }
             std::string val;
-            if (!cur.parse_string(val) || !parse_engine_name(val.c_str(), m.engine)) {
+            if (!cur.parse_string(val) || !parse_engine_name(std::string_view(val), m.engine)) {
                 err = "invalid engine in manifest";
                 return false;
             }
             seen_eng = true;
         } else if (key == "resolved_engine") {
             if (seen_res) { err = "duplicate manifest key: resolved_engine"; return false; }
-            if (!cur.parse_string(m.resolved_engine)) {
+            if (!cur.parse_string(m.resolved_engine) ||
+                m.resolved_engine.find('\0') != std::string::npos) {
                 err = "invalid resolved_engine in manifest";
                 return false;
             }
@@ -1954,12 +1960,15 @@ int cmd_bench(int argc, char** argv) {
     }
 
     const uint64_t n_shards = static_cast<uint64_t>(k) + static_cast<uint64_t>(r);
-    uint64_t orig_bytes_u64 = 0u, rec_bytes_u64 = 0u, total_slab_u64 = 0u, plan_mem_bytes = 0u, base_mem_u64 = 0u;
+    uint64_t orig_bytes_u64 = 0u, rec_bytes_u64 = 0u, total_slab_u64 = 0u, plan_mem_bytes = 0u;
+    uint64_t samples_bytes_u64 = 0u, base_mem_u64 = 0u;
     if (!checked_mul_u64(k, shard_bytes, orig_bytes_u64) ||
         !checked_mul_u64(r, shard_bytes, rec_bytes_u64) ||
         !checked_mul_u64(n_shards, shard_bytes, total_slab_u64) ||
         !estimate_plan_mem_bytes(k, r, engine, plan_mem_bytes) ||
-        !checked_add_u64(total_slab_u64, plan_mem_bytes, base_mem_u64)) {
+        !checked_mul_u64(iters, sizeof(uint64_t), samples_bytes_u64) ||
+        !checked_add_u64(total_slab_u64, plan_mem_bytes, base_mem_u64) ||
+        !checked_add_u64(base_mem_u64, samples_bytes_u64, base_mem_u64)) {
         std::fprintf(stderr, "error: benchmark stripe size overflows\n");
         return 1;
     }

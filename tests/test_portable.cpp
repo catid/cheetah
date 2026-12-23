@@ -4532,6 +4532,112 @@ int main(int argc, char** argv) {
     test_cycle1_c3d_and_shear(isas);
     test_cycle2_xor_sub16_and_mt_egress(isas);
     test_arm64_multi_tier_and_direct_lch_fastpaths(isas);
+    {
+        // Astra Round-2 P2 regression: CHEETAH_ENGINE_DIRECT GF(2^16) (K=255, R=2, S=68) with +1 byte
+        // unaligned data & parity pointers across every available ISA (including plain CHEETAH_ISA_AVX512).
+        constexpr uint32_t kK = 255u;
+        constexpr uint32_t kR = 2u;
+        constexpr size_t kS = 68u;
+        constexpr size_t kPitch = 128u;
+        std::vector<uint8_t> data_arena(static_cast<size_t>(kK) * kPitch + 64u, 0u);
+        uintptr_t base_addr = (reinterpret_cast<uintptr_t>(data_arena.data()) + 63u) & ~uintptr_t{63u};
+        uint8_t* aligned_base = reinterpret_cast<uint8_t*>(base_addr);
+        std::vector<const void*> data_unaligned(kK);
+        std::vector<const void*> data_aligned(kK);
+        std::vector<uint8_t> aligned_copy(static_cast<size_t>(kK) * kPitch + 64u, 0u);
+        uint8_t* aligned_copy_base =
+            reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(aligned_copy.data()) + 63u) & ~uintptr_t{63u});
+        for (uint32_t i = 0u; i < kK; ++i) {
+            uint8_t* up = aligned_base + static_cast<size_t>(i) * kPitch + 1u;
+            uint8_t* ap = aligned_copy_base + static_cast<size_t>(i) * kPitch;
+            for (size_t b = 0u; b < kS; ++b) {
+                const uint8_t v = static_cast<uint8_t>((i * 131u + b * 17u + 0x5Au) & 0xFFu);
+                up[b] = v;
+                ap[b] = v;
+            }
+            data_unaligned[i] = up;
+            data_aligned[i] = ap;
+        }
+        std::vector<uint8_t> ref_par_buf(static_cast<size_t>(kR) * kPitch + 64u, 0u);
+        uint8_t* ref_par_base =
+            reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(ref_par_buf.data()) + 63u) & ~uintptr_t{63u});
+        void* ref_par[kR] = {ref_par_base, ref_par_base + kPitch};
+        CheetahOptions ref_opts = cheetah_options_default();
+        ref_opts.engine = CHEETAH_ENGINE_DIRECT;
+        ref_opts.cpu_isa = CHEETAH_ISA_SCALAR;
+        CheetahPlan* ref_plan = nullptr;
+        if (cheetah_plan_create(kK, kR, &ref_opts, &ref_plan) != CHEETAH_SUCCESS || !ref_plan) {
+            std::fprintf(stderr, "FAIL: ref_plan create failed in unaligned GF16 Direct test\n");
+            ++g_failures;
+        } else {
+            size_t ws_bytes = 0u;
+            (void)cheetah_plan_scratch_bytes(ref_plan, kS, CHEETAH_OP_ALL, 1u, &ws_bytes);
+            std::vector<uint8_t> ws(ws_bytes + 64u, 0u);
+            uint8_t* ws_aligned =
+                reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(ws.data()) + 63u) & ~uintptr_t{63u});
+            if (cheetah_plan_encode(ref_plan, kS, data_aligned.data(), ref_par,
+                                    ws_bytes ? ws_aligned : nullptr, ws_bytes) !=
+                CHEETAH_SUCCESS) {
+                std::fprintf(stderr, "FAIL: ref_plan encode failed in unaligned GF16 Direct test\n");
+                ++g_failures;
+            }
+            const CheetahCpuIsa kProbeIsas[] = {
+                CHEETAH_ISA_SCALAR,
+                CHEETAH_ISA_SSSE3,
+                CHEETAH_ISA_AVX2,
+                CHEETAH_ISA_AVX2_GFNI,
+                CHEETAH_ISA_AVX512,
+                CHEETAH_ISA_AVX512_GFNI,
+                CHEETAH_ISA_NEON,
+                CHEETAH_ISA_NEON_SHA3,
+                CHEETAH_ISA_SVE2,
+                CHEETAH_ISA_WASM_SIMD128,
+            };
+            for (CheetahCpuIsa probe_isa : kProbeIsas) {
+                CheetahOptions o = cheetah_options_default();
+                o.engine = CHEETAH_ENGINE_DIRECT;
+                o.cpu_isa = probe_isa;
+                CheetahPlan* pl = nullptr;
+                const CheetahResult prc = cheetah_plan_create(kK, kR, &o, &pl);
+                if (prc == CHEETAH_PLATFORM_UNSUPPORTED) continue;
+                if (prc != CHEETAH_SUCCESS || !pl) {
+                    std::fprintf(stderr, "FAIL: unaligned GF16 Direct plan create failed on ISA %d (rc=%d)\n",
+                                 static_cast<int>(probe_isa), static_cast<int>(prc));
+                    ++g_failures;
+                    continue;
+                }
+                size_t p_ws_bytes = 0u;
+                (void)cheetah_plan_scratch_bytes(pl, kS, CHEETAH_OP_ALL, 1u, &p_ws_bytes);
+                std::vector<uint8_t> p_ws(p_ws_bytes + 64u, 0u);
+                uint8_t* p_ws_aligned =
+                    reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(p_ws.data()) + 63u) & ~uintptr_t{63u});
+                std::vector<uint8_t> par_arena(static_cast<size_t>(kR) * kPitch + 64u, 0xCCu);
+                uint8_t* par_base =
+                    reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(par_arena.data()) + 63u) & ~uintptr_t{63u});
+                void* par_unaligned[kR] = {par_base + 1u, par_base + kPitch + 1u};
+                const void* cpar_unaligned[kR] = {par_unaligned[0], par_unaligned[1]};
+                if (cheetah_plan_encode(pl, kS, data_unaligned.data(), par_unaligned,
+                                        p_ws_bytes ? p_ws_aligned : nullptr, p_ws_bytes) !=
+                        CHEETAH_SUCCESS ||
+                    std::memcmp(par_unaligned[0], ref_par[0], kS) != 0 ||
+                    std::memcmp(par_unaligned[1], ref_par[1], kS) != 0) {
+                    std::fprintf(stderr, "FAIL: unaligned +1 GF16 Direct encode mismatch on ISA %d\n",
+                                 static_cast<int>(probe_isa));
+                    ++g_failures;
+                }
+                uint8_t valid = 0u;
+                if (cheetah_plan_verify(pl, kS, data_unaligned.data(), cpar_unaligned, &valid,
+                                        p_ws_bytes ? p_ws_aligned : nullptr, p_ws_bytes) != CHEETAH_SUCCESS ||
+                    valid != 1u) {
+                    std::fprintf(stderr, "FAIL: unaligned +1 GF16 Direct verify failed on ISA %d\n",
+                                 static_cast<int>(probe_isa));
+                    ++g_failures;
+                }
+                cheetah_plan_destroy(pl);
+            }
+            cheetah_plan_destroy(ref_plan);
+        }
+    }
 
 #if defined(CHEETAH_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
     {

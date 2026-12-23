@@ -7,7 +7,7 @@ shard-level error correction (`Shard-EC`), and auto-sorting/coalescing increment
 ## Features
 
 - **Direct zero-copy PEP 3118 buffers** (`bytes`, `bytearray`, `memoryview`, `mmap`, `AlignedBuffer`, `Scratch`, NumPy `ndarray`) at arbitrary 1-byte shard alignment and any shard size `S > 0` divisible by `plan.granularity` (`1` for `GF(2^8)`, `2` for `GF(2^16)`, `4` for `GF(2^32)`).
-- **Immutable, lock-free `Plan` + shared `ThreadPool`**: share a single `Plan` across concurrent Python threads with GIL-released SIMD execution (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `ARMv9 SVE2`, `ARMv8.2-A NEON+SHA3`, `ARMv8.0-A NEON`, `Scalar`) and share one `ThreadPool` across many geometries.
+- **Immutable, lock-free `Plan` + shared `ThreadPool`**: share a single `Plan` across concurrent Python threads with GIL-released SIMD execution (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `ARMv9 SVE2`, `ARMv8.2-A NEON+SHA3`, `ARMv8.0-A NEON`, `WebAssembly SIMD128`, `Scalar`) and share one `ThreadPool` across many geometries.
 - **Unified `(shards, erased)` recovery & error correction**: `plan.recover`, `plan.recover_into`, `plan.locate`, `plan.correct`, `plan.correct_into` (including opt-in `CorrectFlags.COLLABORATIVE_IRS`), and unified `plan.update_parity`.
 - **Self-contained sdist**: `setup.py` automatically stages `CMakeLists.txt`, `cmake/`, `include/`, and `src/` into `_csrc/` during sdist creation.
 

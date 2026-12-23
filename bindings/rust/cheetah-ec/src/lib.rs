@@ -166,7 +166,7 @@ impl fmt::Display for Engine {
     }
 }
 
-/// CPU SIMD/scalar execution backend (`CHEETAH_2.0`, 9 concrete ISAs + `Auto`).
+/// CPU SIMD/scalar execution backend (`CHEETAH_3.0`, 10 concrete ISAs + `Auto`).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub enum CpuIsa {
     #[default]
@@ -180,10 +180,11 @@ pub enum CpuIsa {
     Avx512,
     NeonSha3,
     Sve2,
+    WasmSimd128,
 }
 
 impl CpuIsa {
-    pub const ALL_CONCRETE: [CpuIsa; 9] = [
+    pub const ALL_CONCRETE: [CpuIsa; 10] = [
         CpuIsa::Scalar,
         CpuIsa::Ssse3,
         CpuIsa::Avx2,
@@ -193,6 +194,7 @@ impl CpuIsa {
         CpuIsa::Avx512,
         CpuIsa::NeonSha3,
         CpuIsa::Sve2,
+        CpuIsa::WasmSimd128,
     ];
 
     pub fn to_raw(self) -> sys::CheetahCpuIsa {
@@ -207,6 +209,7 @@ impl CpuIsa {
             Self::Avx512 => sys::CHEETAH_ISA_AVX512,
             Self::NeonSha3 => sys::CHEETAH_ISA_NEON_SHA3,
             Self::Sve2 => sys::CHEETAH_ISA_SVE2,
+            Self::WasmSimd128 => sys::CHEETAH_ISA_WASM_SIMD128,
         }
     }
 
@@ -221,6 +224,7 @@ impl CpuIsa {
             sys::CHEETAH_ISA_AVX512 => Self::Avx512,
             sys::CHEETAH_ISA_NEON_SHA3 => Self::NeonSha3,
             sys::CHEETAH_ISA_SVE2 => Self::Sve2,
+            sys::CHEETAH_ISA_WASM_SIMD128 => Self::WasmSimd128,
             _ => Self::Auto,
         }
     }
@@ -2210,6 +2214,7 @@ mod tests {
         assert_eq!(Engine::PhiLch32.name(), "PHILCH32");
         assert_eq!(CpuIsa::NeonSha3.name(), "NEON_SHA3");
         assert_eq!(CpuIsa::Sve2.name(), "SVE2");
+        assert_eq!(CpuIsa::WasmSimd128.name(), "WASM_SIMD128");
 
         // W4-P0-14: Verify every CHEETAH_OP_*, CHEETAH_RECOVER_*, CHEETAH_CORRECT_*,
         // CHEETAH_FLAG_*, CHEETAH_NT_*, and CHEETAH_REPORT_* constant matches include/cheetah.h.
@@ -2922,5 +2927,35 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 11, "expected all 11 golden wire vectors");
+    }
+
+    #[test]
+    fn test_isa_and_status_enum_parity() {
+        let all_isas = [
+            (CpuIsa::Auto, 0u32, "AUTO"),
+            (CpuIsa::Scalar, 1u32, "SCALAR"),
+            (CpuIsa::Ssse3, 2u32, "SSSE3"),
+            (CpuIsa::Avx2, 3u32, "AVX2"),
+            (CpuIsa::Avx2Gfni, 4u32, "AVX2_GFNI"),
+            (CpuIsa::Neon, 5u32, "NEON"),
+            (CpuIsa::Avx512Gfni, 6u32, "AVX512_GFNI"),
+            (CpuIsa::Avx512, 7u32, "AVX512"),
+            (CpuIsa::NeonSha3, 8u32, "NEON_SHA3"),
+            (CpuIsa::Sve2, 9u32, "SVE2"),
+            (CpuIsa::WasmSimd128, 10u32, "WASM_SIMD128"),
+        ];
+        assert_eq!(CpuIsa::ALL_CONCRETE.len(), 10);
+        for (isa, raw, expected_name) in all_isas {
+            assert_eq!(isa.to_raw(), raw);
+            assert_eq!(CpuIsa::from_raw(raw), isa);
+            assert_eq!(isa.name(), expected_name);
+        }
+        // Requesting WASM_SIMD128 on non-WASM hosts must return PlatformUnsupported (never InvalidArgument).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let err = Plan::with_options(4, 2, &Options::new().with_cpu_isa(CpuIsa::WasmSimd128))
+                .expect_err("WasmSimd128 must reject on native non-WASM host");
+            assert_eq!(err, Error::PlatformUnsupported);
+        }
     }
 }

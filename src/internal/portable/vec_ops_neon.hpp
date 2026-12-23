@@ -4167,7 +4167,11 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
                                                        uint8_t* __restrict out_logs) noexcept {
         if (n_par == 0u || n_par > 256u || (n_par & (n_par - 1u)) != 0u) return;
         if (n_par < 4u) {
-            int32_t f[4];
+            int32_t f_buf[4];
+            int32_t* f = f_buf;
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+r"(f));
+#endif
             for (uint32_t i = 0u; i < n_par; ++i) f[i] = (erased_parent[i] != 0u) ? 1 : 0;
             for (uint32_t len = 1u; len < n_par; len <<= 1u) {
                 for (uint32_t i = 0u; i < n_par; i += (len << 1u)) {
@@ -4197,19 +4201,24 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
             }
             return;
         }
-        alignas(16) int32_t f[256];
+        alignas(16) int32_t f_buf[256];
+        int32_t* f = f_buf;
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(f));
+#endif
         static constexpr uint32_t kMaskOdd[4] = {0u, 0xFFFFFFFFu, 0u, 0xFFFFFFFFu};
         static constexpr uint32_t kMaskHi2[4] = {0u, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu};
         const uint32x4_t mask_odd = vld1q_u32(kMaskOdd);
         const uint32x4_t mask_hi2 = vld1q_u32(kMaskHi2);
         for (uint32_t i = 0u; i < n_par; i += 4u) {
-            const int32_t tmp[4] = {
-                (erased_parent[i + 0u] != 0u) ? 1 : 0,
-                (erased_parent[i + 1u] != 0u) ? 1 : 0,
-                (erased_parent[i + 2u] != 0u) ? 1 : 0,
-                (erased_parent[i + 3u] != 0u) ? 1 : 0
-            };
-            vst1q_s32(f + i, neon_fwht4_i32(vld1q_s32(tmp), mask_odd, mask_hi2));
+            uint8x8_t b8 = vdup_n_u8(0u);
+            b8 = vld1_lane_u8(erased_parent + i + 0u, b8, 0);
+            b8 = vld1_lane_u8(erased_parent + i + 1u, b8, 1);
+            b8 = vld1_lane_u8(erased_parent + i + 2u, b8, 2);
+            b8 = vld1_lane_u8(erased_parent + i + 3u, b8, 3);
+            const uint8x8_t nz8 = vshr_n_u8(vcgt_u8(b8, vdup_n_u8(0u)), 7);
+            const int32x4_t tv = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(nz8))));
+            vst1q_s32(f + i, neon_fwht4_i32(tv, mask_odd, mask_hi2));
         }
         for (uint32_t len = 4u; len < n_par; len <<= 1u) {
             const uint32_t step = len << 1u;

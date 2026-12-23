@@ -4,7 +4,7 @@
 
 This document indexes the **mathematical and algorithmic theory** behind **Cheetah-RS** from first principles. Every algebraic object, identity, theorem, and decoding algorithm is derived step by step, independent of CPU instruction sets or cache-blocking heuristics.
 
-> **Companion engineering guide:** For 9-ISA SIMD realization (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `ARMv9 SVE2`, `ARMv8.2 NEON+SHA3`, `ARMv8.0 NEON`, `Scalar`), planar wire formats, cache-hierarchy tiling, non-temporal store policies, Shard-EC workspace overlays, pure-$`(K, R)`$ canonical wire dispatch, and the complete Code-to-Math source map, see **[code_details.md](code_details.md)**.
+> **Companion engineering guide:** For 10-ISA SIMD realization (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `ARMv9 SVE2`, `ARMv8.2 NEON+SHA3`, `ARMv8.0 NEON`, `WASM_SIMD128`, `Scalar`), planar wire formats, cache-hierarchy tiling, non-temporal store policies, Shard-EC workspace overlays, pure-$`(K, R)`$ canonical wire dispatch, and the complete Code-to-Math source map, see **[code_details.md](code_details.md)**.
 
 > **Machine-checked Lean 4 formalization:** Core algebraic theorems across Parts I–VII — **38 proved theorems** and **12 complete core definitions** with zero solution `sorry`s and no `native_decide` (Lean + Mathlib `v4.35.0-rc2`, multi-kernel verified via Lean, `nanoda`, and `con-ron` under standard axioms `propext`, `Quot.sound`, `Classical.choice`) — live in **[proofs/tower_lch_shard_ec/](proofs/tower_lch_shard_ec/README.md)** ([manifest](proofs/tower_lch_shard_ec/formalization.yaml)). *Scope boundary:* the formalization proves the algebraic theorems (including Schechter–Cauchy repair, LCH deferred shear & Alg 5, Pascal `0x11D`/`0x11B` shift & 7-point Toom-2.5, transposed $`U^\top`$ Cauchy, coupled-projection group-loss rank reduction, narrow-prefix Hankel, multi-lane fallback, Subfield-GCD root splitting, and closed-form $`\mathbb{F}_{2^4}`$ multi-erasure trace-repair & redundant-bit dimension bounds) plus symbolic $`\mathbb{F}_{2^8}`$ non-vacuity witnesses; it does not certify C++ SIMD kernels, Stage-3 dual accumulation, concrete per-mask `0x11D` $`b_s`$ group-witness matrices (Ch. 5b §2), or hardcoded `0x11D` byte tables.
 
@@ -12,7 +12,7 @@ This document indexes the **mathematical and algorithmic theory** behind **Cheet
 
 ## Chapter Guide
 
-Every chapter below is kept compact (`< 22 KiB`) for fast GitHub MathJax rendering and cross-linked to the global notation table and 9-ISA source map:
+Every chapter below is kept compact (`< 22 KiB`) for fast GitHub MathJax rendering and cross-linked to the global notation table and 10-ISA source map:
 
 | Chapter | Sections | Core Theory & Headline Results | Read Time |
 | :--- | :---: | :--- | :---: |
@@ -35,7 +35,7 @@ Every chapter below is kept compact (`< 22 KiB`) for fast GitHub MathJax renderi
 2. **Erasure Coding & Additive FFTs (`encode` / `decode`):** **[Ch. 1](docs/math/01-reed-solomon-and-towers.md)** → **[Ch. 2](docs/math/02-additive-fft-lch-basis.md)** → **[Ch. 3](docs/math/03-lch-layouts-and-quotient.md)** (with full proofs in **[1b](docs/math/01b-cauchy-and-tower-proofs.md)** and **[3b](docs/math/03b-lch-decoding-proofs.md)**).
 3. **Scaling to 65K & 16.7M Shards (`PhiLCH16` / `PhiLCH32`):** **[Ch. 1 (§2)](docs/math/01-reed-solomon-and-towers.md#2-binary-finite-fields--artinschreier-towers)** → **[Ch. 4](docs/math/04-tower-lch-philch16.md)** → **[Ch. 5](docs/math/05-tower-lch-philch32.md)** (and **[5b](docs/math/05b-philch32-transposed-cauchy-proof.md)**).
 4. **Silent Bit-Rot Self-Healing (`verify` / `locate` / `correct`):** **[Ch. 6](docs/math/06-shard-ec-syndromes.md)** → **[Ch. 7](docs/math/07-shard-ec-solvers-and-repair.md)** → **[Ch. 7b](docs/math/07b-shard-ec-solvers-and-roots-proofs.md)**.
-5. **9-ISA SIMD Realization & Formal Verification:** Pair any chapter with **[code_details.md](code_details.md)** and **[Ch. 8](docs/math/08-references.md)**.
+5. **10-ISA SIMD Realization & Formal Verification:** Pair any chapter with **[code_details.md](code_details.md)** and **[Ch. 8](docs/math/08-references.md)**.
 
 ---
 

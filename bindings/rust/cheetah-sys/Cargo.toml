@@ -7,6 +7,14 @@ repository.workspace = true
 description = "Low-level C11 FFI bindings for Cheetah-RS (27-symbol CHEETAH_2.0 ABI)"
 links = "cheetah"
 build = "build.rs"
+include = [
+    "Cargo.toml",
+    "build.rs",
+    "build_env_guard.rs",
+    "src/**",
+    "tests/**",
+    "_csrc/**",
+]
 
 [features]
 default = []

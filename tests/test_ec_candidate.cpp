@@ -5662,9 +5662,10 @@ int main(int argc, char** argv) {
         {
             const uint32_t K12 = 12u, R8 = 8u, N20 = K12 + R8;
             const size_t S12 = 256u;
-            CheetahOptions o12 = cheetah_options_default(); o12.cpu_isa = isa;
+            CheetahOptions o12 = cheetah_options_default(); o12.cpu_isa = isa; o12.engine = CHEETAH_ENGINE_DIRECT;
             CheetahPlan* p12 = nullptr;
             CHECK(cheetah_plan_create(K12, R8, &o12, &p12) == CHEETAH_SUCCESS);
+            CHECK(cheetah_plan_engine(p12) == CHEETAH_ENGINE_DIRECT);
             size_t enc_b = 0u, cor_b = 0u;
             CHECK(cheetah_plan_scratch_bytes(p12, S12, CHEETAH_OP_ENCODE, 0u, &enc_b) == CHEETAH_SUCCESS);
             CHECK(cheetah_plan_scratch_bytes(p12, S12, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &cor_b) == CHEETAH_SUCCESS);
@@ -5710,9 +5711,10 @@ int main(int argc, char** argv) {
         {
             const uint32_t K12 = 12u, R6 = 6u, N18 = K12 + R6;
             const size_t S12 = 128u;
-            CheetahOptions o12 = cheetah_options_default(); o12.cpu_isa = isa;
+            CheetahOptions o12 = cheetah_options_default(); o12.cpu_isa = isa; o12.engine = CHEETAH_ENGINE_DIRECT;
             CheetahPlan* p12 = nullptr;
             CHECK(cheetah_plan_create(K12, R6, &o12, &p12) == CHEETAH_SUCCESS);
+            CHECK(cheetah_plan_engine(p12) == CHEETAH_ENGINE_DIRECT);
             size_t enc_b = 0u, cor_b = 0u;
             CHECK(cheetah_plan_scratch_bytes(p12, S12, CHEETAH_OP_ENCODE, 0u, &enc_b) == CHEETAH_SUCCESS);
             CHECK(cheetah_plan_scratch_bytes(p12, S12, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &cor_b) == CHEETAH_SUCCESS);
@@ -5785,9 +5787,10 @@ int main(int argc, char** argv) {
         {
             const uint32_t K8 = 8u, R6 = 6u, N14 = K8 + R6;
             const size_t S8 = 128u;
-            CheetahOptions o8 = cheetah_options_default(); o8.cpu_isa = isa;
+            CheetahOptions o8 = cheetah_options_default(); o8.cpu_isa = isa; o8.engine = CHEETAH_ENGINE_DIRECT;
             CheetahPlan* p8 = nullptr;
             CHECK(cheetah_plan_create(K8, R6, &o8, &p8) == CHEETAH_SUCCESS);
+            CHECK(cheetah_plan_engine(p8) == CHEETAH_ENGINE_DIRECT);
             size_t enc_b = 0u, cor_b = 0u;
             CHECK(cheetah_plan_scratch_bytes(p8, S8, CHEETAH_OP_ENCODE, 0u, &enc_b) == CHEETAH_SUCCESS);
             CHECK(cheetah_plan_scratch_bytes(p8, S8, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &cor_b) == CHEETAH_SUCCESS);
@@ -5842,9 +5845,10 @@ int main(int argc, char** argv) {
         {
             const uint32_t K160 = 160u, R64 = 64u, N224 = K160 + R64;
             const size_t S4K = 4096u;
-            CheetahOptions o160 = cheetah_options_default(); o160.cpu_isa = isa;
+            CheetahOptions o160 = cheetah_options_default(); o160.cpu_isa = isa; o160.engine = CHEETAH_ENGINE_DIRECT;
             CheetahPlan* p160 = nullptr;
             CHECK(cheetah_plan_create(K160, R64, &o160, &p160) == CHEETAH_SUCCESS);
+            CHECK(cheetah_plan_engine(p160) == CHEETAH_ENGINE_DIRECT);
             size_t enc_b = 0u, cor_b = 0u;
             CHECK(cheetah_plan_scratch_bytes(p160, S4K, CHEETAH_OP_ENCODE, 0u, &enc_b) == CHEETAH_SUCCESS);
             CHECK(cheetah_plan_scratch_bytes(p160, S4K, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &cor_b) == CHEETAH_SUCCESS);
@@ -5936,7 +5940,351 @@ int main(int argc, char** argv) {
             }
             cheetah_plan_destroy(p160);
         }
-        std::printf("  [PASS] C-19 Tier-1.0 Cauchy Prefix Q_I (innocent-shard decoy, 66 equal-error pairs, 220 rank-2 triples, 364 8+6 hiding, 160+64 medium-error)\n");
+        // (5) `test_q1_cauchy_direct_gf16_260_16`: Explicit `DirectGF16` (`N = 276 > 256`,
+        //     `CHEETAH_ENGINE_DIRECT`) Tier-1.0 `Q_I` verification (`s_D = 1` erasure + `5` data
+        //     corruptions + `2` parity corruptions = `e = 7 <= e_bdd = 7`, `2e + s = 15 <= 16 = R`):
+        auto test_q1_cauchy_direct_gf16_260_16 = [&]() {
+            const uint32_t K260 = 260u, R16 = 16u, N276 = K260 + R16;
+            const size_t S512 = 512u;
+            CheetahOptions o260 = cheetah_options_default();
+            o260.cpu_isa = isa;
+            o260.engine = CHEETAH_ENGINE_DIRECT;
+            CheetahPlan* p260 = nullptr;
+            CHECK(cheetah_plan_create(K260, R16, &o260, &p260) == CHEETAH_SUCCESS);
+            CHECK(cheetah_plan_engine(p260) == CHEETAH_ENGINE_DIRECT);
+            size_t enc_b = 0u, cor_b = 0u;
+            CHECK(cheetah_plan_scratch_bytes(p260, S512, CHEETAH_OP_ENCODE, 0u, &enc_b) == CHEETAH_SUCCESS);
+            CHECK(cheetah_plan_scratch_bytes(p260, S512, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &cor_b) == CHEETAH_SUCCESS);
+            cheetah::AlignedBuffer ws(std::max<size_t>(64u, std::max(enc_b, cor_b)));
+            cheetah::AlignedBuffer gold(static_cast<size_t>(N276) * S512);
+            cheetah::AlignedBuffer work(static_cast<size_t>(N276) * S512);
+            for (size_t b = 0u; b < static_cast<size_t>(K260) * S512; ++b) {
+                gold.data()[b] = static_cast<uint8_t>(((b * 149u + 37u) ^ (b >> 7u)) & 0xFFu);
+            }
+            std::vector<const void*> d_ro(K260);
+            std::vector<void*> p_rw(R16);
+            for (uint32_t j = 0u; j < K260; ++j) d_ro[j] = gold.data() + static_cast<size_t>(j) * S512;
+            for (uint32_t r = 0u; r < R16; ++r) p_rw[r] = gold.data() + static_cast<size_t>(K260 + r) * S512;
+            CHECK(cheetah_plan_encode(p260, S512, d_ro.data(), p_rw.data(), ws.data(), enc_b) == CHEETAH_SUCCESS);
+
+            std::memcpy(work.data(), gold.data(), static_cast<size_t>(N276) * S512);
+            std::vector<uint8_t> erased(N276, 0u);
+            erased[13u] = 1u;
+            std::memset(work.data() + 13u * S512, 0xCC, S512);
+            const uint32_t err_slots[7] = {4u, 57u, 119u, 188u, 251u, K260 + 11u, K260 + 14u};
+            for (uint32_t idx = 0u; idx < 7u; ++idx) {
+                const uint32_t sl = err_slots[idx];
+                for (size_t b = 0u; b < S512; ++b) {
+                    work.data()[static_cast<size_t>(sl) * S512 + b] ^=
+                        static_cast<uint8_t>(1u + (((b * (31u + 17u * idx) + idx * 53u) ^ (b >> 4u)) % 255u));
+                }
+            }
+            std::vector<void*> srw(N276);
+            for (uint32_t i = 0u; i < N276; ++i) srw[i] = work.data() + static_cast<size_t>(i) * S512;
+            uint32_t locs[16]{};
+            CheetahErrorReport rep{locs, 16u, 0u, 0u, 0u};
+            CHECK(cheetah_plan_locate(p260, S512, srw.data(), erased.data(), &rep, ws.data(), cor_b) == CHEETAH_SUCCESS);
+            CHECK(rep.num_errors == 7u && rep.num_erasures == 1u);
+            for (uint32_t i = 0u; i < 7u; ++i) CHECK(locs[i] == err_slots[i]);
+            CHECK(cheetah_plan_correct(p260, S512, srw.data(), erased.data(), CHEETAH_CORRECT_ALL, &rep, ws.data(), cor_b) == CHEETAH_SUCCESS);
+            CHECK(rep.num_errors == 7u && rep.num_erasures == 1u);
+            CHECK(std::memcmp(work.data() + 13u * S512, gold.data() + 13u * S512, S512) == 0);
+            CHECK(std::memcmp(work.data(), gold.data(), static_cast<size_t>(N276) * S512) == 0);
+            cheetah_plan_destroy(p260);
+        };
+        test_q1_cauchy_direct_gf16_260_16();
+
+        // (6) `test_q1_cauchy_mode2_transactional_dirty_par_rollback` (`TA-C01` + `TA-C04` Atomic Regression):
+        //     Exercises BOTH Mode-2 multi-tile (`K = 20, R = 200`, `s_P = 184` erased parity rows -> `16`
+        //     surviving parity rows `0..15`, `e_bdd = 8`, `b_tile_cap = 335,488 B`, `S = 339,584 B` = 2 tiles)
+        //     AND Mode-1 multi-subtile (`K = 20, R = 16`, `S = 512 B` = 2 x 256 B subtiles) rollback:
+        //       * Tile 0 carries `5` data errors `{0, 1, 2, 3, 4}` (`5 > kNw3MaxH = 4`, so `ALGO-06` and `NW-3`
+        //         decline, and `Q_I` certifies `tprime_slots = {0..4}`, `r_solve = {0..4}`, `clean_pref_rows = {0..5}`).
+        //       * Tile 1 introduces `2` additional data errors `{5, 6}` (`e_total = 7 <= e_bdd = 8`, strictly inside
+        //         `2e + s <= R`!) scaled by their exact Schur-complement ratio modulo `G[{0..4}, {0..4}]` so the
+        //         only unsolved `clean_pref_row` (`row 5`) vanishes while outside-prefix rows `6, 7, 8, 9` are nonzero.
+        //       * Without transactional `verify_q1_cauchy_tile`, `record_dirty_par` stuffs `max_dirty_p = 3` innocent
+        //         parity rows `{6, 7, 8}` into `q1_cand.dirty_par` before rejecting on row `9`, causing
+        //         `finalize_q1_cauchy_support` to exhaust `e_max = 8` and fail with false `CHEETAH_UNCORRECTABLE`!
+        auto test_q1_cauchy_mode2_transactional_dirty_par_rollback = [&]() {
+            const uint32_t K20 = 20u;
+            // Compute exact Schur-complement scalars sigma_5, sigma_6 of cols 5, 6 on row 5 modulo G[0..4, 0..4]:
+            uint8_t aug[5][7]{};
+            for (uint32_t r = 0u; r < 5u; ++r) {
+                for (uint32_t c = 0u; c < 5u; ++c) aug[r][c] = cauchy_g8(K20, r, c);
+                aug[r][5] = cauchy_g8(K20, r, 5u);
+                aug[r][6] = cauchy_g8(K20, r, 6u);
+            }
+            for (uint32_t p = 0u; p < 5u; ++p) {
+                uint32_t piv = p;
+                while (piv < 5u && aug[piv][p] == 0u) ++piv;
+                CHECK(piv < 5u);
+                if (piv != p) {
+                    for (uint32_t c = 0u; c < 7u; ++c) std::swap(aug[p][c], aug[piv][c]);
+                }
+                const uint8_t inv_p = gf8_inv_11d(aug[p][p]);
+                for (uint32_t c = p; c < 7u; ++c) aug[p][c] = gf8_mul_11d(aug[p][c], inv_p);
+                for (uint32_t r = 0u; r < 5u; ++r) {
+                    if (r == p || aug[r][p] == 0u) continue;
+                    const uint8_t fac = aug[r][p];
+                    for (uint32_t c = p; c < 7u; ++c) {
+                        aug[r][c] ^= gf8_mul_11d(fac, aug[p][c]);
+                    }
+                }
+            }
+            uint8_t sigma5 = cauchy_g8(K20, 5u, 5u);
+            uint8_t sigma6 = cauchy_g8(K20, 5u, 6u);
+            for (uint32_t c = 0u; c < 5u; ++c) {
+                sigma5 ^= gf8_mul_11d(cauchy_g8(K20, 5u, c), aug[c][5]);
+                sigma6 ^= gf8_mul_11d(cauchy_g8(K20, 5u, c), aug[c][6]);
+            }
+            CHECK(sigma5 != 0u && sigma6 != 0u);
+            const uint8_t cancel_ratio_6_per_5 = gf8_mul_11d(sigma5, gf8_inv_11d(sigma6));
+            CHECK(cancel_ratio_6_per_5 != 0u);
+
+            // (6a) Mode-2 multi-tile (`20+200`, `184` erased parity shards -> `16` surviving, `S = 339,584 B`):
+            {
+                const uint32_t R200 = 200u, N220 = K20 + R200;
+                const size_t b_tile_cap = ((size_t{64u} * 1024u * 1024u / R200) / 64u) * 64u; // 335,488 B
+                const size_t S_m2 = b_tile_cap + 4096u;                                        // 339,584 B (2 Mode-2 tiles)
+                CheetahOptions o20 = cheetah_options_default();
+                o20.cpu_isa = isa;
+                o20.engine = CHEETAH_ENGINE_DIRECT;
+                CheetahPlan* p20 = nullptr;
+                CHECK(cheetah_plan_create(K20, R200, &o20, &p20) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_engine(p20) == CHEETAH_ENGINE_DIRECT);
+                size_t enc_b = 0u, cor_b = 0u;
+                CHECK(cheetah_plan_scratch_bytes(p20, S_m2, CHEETAH_OP_ENCODE, 0u, &enc_b) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_scratch_bytes(p20, S_m2, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &cor_b) == CHEETAH_SUCCESS);
+                cheetah::AlignedBuffer ws(std::max<size_t>(64u, std::max(enc_b, cor_b)));
+                cheetah::AlignedBuffer gold(static_cast<size_t>(N220) * S_m2);
+                cheetah::AlignedBuffer work(static_cast<size_t>(N220) * S_m2);
+                for (size_t b = 0u; b < static_cast<size_t>(K20) * S_m2; ++b) {
+                    gold.data()[b] = static_cast<uint8_t>(((b * 131u + 23u) ^ (b >> 8u)) & 0xFFu);
+                }
+                std::vector<const void*> d_ro(K20);
+                std::vector<void*> p_rw(R200);
+                for (uint32_t j = 0u; j < K20; ++j) d_ro[j] = gold.data() + static_cast<size_t>(j) * S_m2;
+                for (uint32_t r = 0u; r < R200; ++r) p_rw[r] = gold.data() + static_cast<size_t>(K20 + r) * S_m2;
+                CHECK(cheetah_plan_encode(p20, S_m2, d_ro.data(), p_rw.data(), ws.data(), enc_b) == CHEETAH_SUCCESS);
+
+                std::memcpy(work.data(), gold.data(), static_cast<size_t>(N220) * S_m2);
+                std::vector<uint8_t> erased(N220, 0u);
+                for (uint32_t r = 16u; r < R200; ++r) {
+                    erased[K20 + r] = 1u;
+                    std::memset(work.data() + static_cast<size_t>(K20 + r) * S_m2, 0xEE, S_m2);
+                }
+                // Tile 0 & Tile 1: 5 independent data errors on {0, 1, 2, 3, 4}
+                for (uint32_t j = 0u; j < 5u; ++j) {
+                    for (size_t b = 0u; b < S_m2; ++b) {
+                        uint8_t ev = static_cast<uint8_t>((1u << j) ^ (((b * (17u + 11u * j) + j) % 7u) << 5u));
+                        if (ev == 0u) ev = static_cast<uint8_t>(1u << j);
+                        work.data()[static_cast<size_t>(j) * S_m2 + b] ^= ev;
+                    }
+                }
+                // Tile 1 ONLY (`[b_tile_cap, S_m2)`): add Schur-cancelled data errors on {5, 6}!
+                for (size_t b = b_tile_cap; b < S_m2; ++b) {
+                    const uint8_t e5 = static_cast<uint8_t>(1u + ((b * 47u + 13u) % 255u));
+                    const uint8_t e6 = gf8_mul_11d(cancel_ratio_6_per_5, e5);
+                    work.data()[5u * S_m2 + b] ^= e5;
+                    work.data()[6u * S_m2 + b] ^= e6;
+                }
+
+                std::vector<void*> srw(N220);
+                for (uint32_t i = 0u; i < N220; ++i) srw[i] = work.data() + static_cast<size_t>(i) * S_m2;
+                std::vector<uint32_t> locs(R200, 0u);
+                CheetahErrorReport rep{locs.data(), R200, 0u, 0u, 0u};
+                CHECK(cheetah_plan_locate(p20, S_m2, srw.data(), erased.data(), &rep, ws.data(), cor_b) == CHEETAH_SUCCESS);
+                CHECK(rep.num_errors == 7u && rep.num_erasures == 184u);
+                for (uint32_t j = 0u; j < 7u; ++j) CHECK(locs[j] == j);
+                CHECK(cheetah_plan_correct(p20, S_m2, srw.data(), erased.data(), CHEETAH_CORRECT_ALL, &rep, ws.data(), cor_b) == CHEETAH_SUCCESS);
+                CHECK(rep.num_errors == 7u && rep.num_erasures == 184u);
+                CHECK(std::memcmp(work.data(), gold.data(), static_cast<size_t>(N220) * S_m2) == 0);
+                cheetah_plan_destroy(p20);
+            }
+
+            // (6b) Mode-1 multi-subtile within-tile rollback (`20+16`, `S = 512 B` = 2 x 256 B subtiles):
+            {
+                const uint32_t R16 = 16u, N36 = K20 + R16;
+                const size_t S512 = 512u;
+                CheetahOptions o20 = cheetah_options_default();
+                o20.cpu_isa = isa;
+                o20.engine = CHEETAH_ENGINE_DIRECT;
+                CheetahPlan* p20 = nullptr;
+                CHECK(cheetah_plan_create(K20, R16, &o20, &p20) == CHEETAH_SUCCESS);
+                size_t enc_b = 0u, cor_b = 0u;
+                CHECK(cheetah_plan_scratch_bytes(p20, S512, CHEETAH_OP_ENCODE, 0u, &enc_b) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_scratch_bytes(p20, S512, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &cor_b) == CHEETAH_SUCCESS);
+                cheetah::AlignedBuffer ws(std::max<size_t>(64u, std::max(enc_b, cor_b)));
+                cheetah::AlignedBuffer gold(static_cast<size_t>(N36) * S512);
+                cheetah::AlignedBuffer work(static_cast<size_t>(N36) * S512);
+                for (size_t b = 0u; b < static_cast<size_t>(K20) * S512; ++b) {
+                    gold.data()[b] = static_cast<uint8_t>((b * 89u + 7u) & 0xFFu);
+                }
+                const void* d_ro[20];
+                void* p_rw[16];
+                for (uint32_t j = 0u; j < K20; ++j) d_ro[j] = gold.data() + static_cast<size_t>(j) * S512;
+                for (uint32_t r = 0u; r < R16; ++r) p_rw[r] = gold.data() + static_cast<size_t>(K20 + r) * S512;
+                CHECK(cheetah_plan_encode(p20, S512, d_ro, p_rw, ws.data(), enc_b) == CHEETAH_SUCCESS);
+
+                std::memcpy(work.data(), gold.data(), static_cast<size_t>(N36) * S512);
+                for (uint32_t j = 0u; j < 5u; ++j) {
+                    for (size_t b = 0u; b < S512; ++b) {
+                        uint8_t ev = static_cast<uint8_t>((1u << j) ^ (((b * (23u + 7u * j) + j) % 7u) << 5u));
+                        if (ev == 0u) ev = static_cast<uint8_t>(1u << j);
+                        work.data()[static_cast<size_t>(j) * S512 + b] ^= ev;
+                    }
+                }
+                // Subtile 1 `[256, 512)` adds Schur-cancelled data errors on {5, 6}!
+                for (size_t b = 256u; b < S512; ++b) {
+                    const uint8_t e5 = static_cast<uint8_t>(1u + ((b * 59u + 5u) % 255u));
+                    const uint8_t e6 = gf8_mul_11d(cancel_ratio_6_per_5, e5);
+                    work.data()[5u * S512 + b] ^= e5;
+                    work.data()[6u * S512 + b] ^= e6;
+                }
+                void* srw[36];
+                for (uint32_t i = 0u; i < N36; ++i) srw[i] = work.data() + static_cast<size_t>(i) * S512;
+                uint32_t locs[16]{};
+                CheetahErrorReport rep{locs, 16u, 0u, 0u, 0u};
+                CHECK(cheetah_plan_locate(p20, S512, srw, nullptr, &rep, ws.data(), cor_b) == CHEETAH_SUCCESS);
+                CHECK(rep.num_errors == 7u && rep.num_erasures == 0u);
+                for (uint32_t j = 0u; j < 7u; ++j) CHECK(locs[j] == j);
+                CHECK(cheetah_plan_correct(p20, S512, srw, nullptr, CHEETAH_CORRECT_ALL, &rep, ws.data(), cor_b) == CHEETAH_SUCCESS);
+                CHECK(std::memcmp(work.data(), gold.data(), static_cast<size_t>(N36) * S512) == 0);
+                cheetah_plan_destroy(p20);
+            }
+        };
+        test_q1_cauchy_mode2_transactional_dirty_par_rollback();
+
+        // (7) `test_max_shard_bytes_locate_correct_scratch_boundary` (`TA-C07` Regression):
+        //     Verify `CHEETAH_MAX_SHARD_BYTES` (`SIZE_MAX / 4`) and top-packet rounding window
+        //     succeed for `CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT` across GF8, GF16, and GF32,
+        //     while `> CHEETAH_MAX_SHARD_BYTES` fails closed with `CHEETAH_INVALID_SIZE`!
+        auto test_max_shard_bytes_locate_correct_scratch_boundary = [&]() {
+            const size_t kMaxS = std::numeric_limits<size_t>::max() / 4u;
+            // GF8 (`sym_bytes == 1`, Direct & LCH): exact `SIZE_MAX / 4` and `[SIZE_MAX/4 - 63 .. SIZE_MAX/4]`
+            for (CheetahEngine eng : {CHEETAH_ENGINE_DIRECT, CHEETAH_ENGINE_GF256_LCH}) {
+                CheetahOptions o = cheetah_options_default();
+                o.cpu_isa = isa;
+                o.engine = eng;
+                CheetahPlan* pl = nullptr;
+                CHECK(cheetah_plan_create(10u, 4u, &o, &pl) == CHEETAH_SUCCESS);
+                for (size_t delta : {size_t{0u}, size_t{1u}, size_t{62u}, size_t{63u}}) {
+                    size_t ws_b = 0u;
+                    CHECK(cheetah_plan_scratch_bytes(pl, kMaxS - delta,
+                                                     CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT,
+                                                     0u, &ws_b) == CHEETAH_SUCCESS);
+                    CHECK(ws_b > 0u);
+                }
+                size_t bad_b = 123u;
+                CHECK(cheetah_plan_scratch_bytes(pl, kMaxS + 1u,
+                                                 CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT,
+                                                 0u, &bad_b) == CHEETAH_INVALID_SIZE);
+                cheetah_plan_destroy(pl);
+            }
+            // GF16 (`sym_bytes == 2`): largest even `<= SIZE_MAX / 4` (`(SIZE_MAX / 4) & ~1`)
+            {
+                CheetahOptions o = cheetah_options_default();
+                o.cpu_isa = isa;
+                o.engine = CHEETAH_ENGINE_PHILCH16;
+                CheetahPlan* pl = nullptr;
+                CHECK(cheetah_plan_create(260u, 8u, &o, &pl) == CHEETAH_SUCCESS);
+                size_t ws_b = 0u;
+                CHECK(cheetah_plan_scratch_bytes(pl, kMaxS & ~size_t{1u},
+                                                 CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT,
+                                                 0u, &ws_b) == CHEETAH_SUCCESS);
+                CHECK(ws_b > 0u);
+                CHECK(cheetah_plan_scratch_bytes(pl, (kMaxS & ~size_t{1u}) + 2u,
+                                                 CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT,
+                                                 0u, &ws_b) == CHEETAH_INVALID_SIZE);
+                cheetah_plan_destroy(pl);
+            }
+            // GF32 (`sym_bytes == 4`): largest multiple of 4 `<= SIZE_MAX / 4` (`(SIZE_MAX / 4) & ~3`)
+            {
+                CheetahOptions o = cheetah_options_default();
+                o.cpu_isa = isa;
+                o.engine = CHEETAH_ENGINE_PHILCH32;
+                CheetahPlan* pl = nullptr;
+                CHECK(cheetah_plan_create(66000u, 4u, &o, &pl) == CHEETAH_SUCCESS);
+                size_t ws_b = 0u;
+                CHECK(cheetah_plan_scratch_bytes(pl, kMaxS & ~size_t{3u},
+                                                 CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT,
+                                                 0u, &ws_b) == CHEETAH_SUCCESS);
+                CHECK(ws_b > 0u);
+                CHECK(cheetah_plan_scratch_bytes(pl, (kMaxS & ~size_t{3u}) + 4u,
+                                                 CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT,
+                                                 0u, &ws_b) == CHEETAH_INVALID_SIZE);
+                cheetah_plan_destroy(pl);
+            }
+        };
+        test_max_shard_bytes_locate_correct_scratch_boundary();
+
+        // (8) `test_collab_irs_gf16_strided_poly_mul_raw_flt_arena_isolation` (`CHEETAH-R2-001` Regression):
+        //     On `PhiLCH16` (`K = 4,096, R = 60,000`, `S = 128 B` = 64 GF16 lanes) with `s = 54,000` erased
+        //     parity shards (`R + s = 114,000 > 65,536`, triggering strided `poly_mul_lch` inside
+        //     `ingest_global_collab_column`) and `e = 3,001 > (R - s)/2 = 3,000` multi-lane corrupted data
+        //     shards under `CHEETAH_CORRECT_COLLABORATIVE_IRS`, verify `tmp_arena` stays strictly below
+        //     `ov2_used_lo` without overwriting `raw_flt.piv[]` and locates/heals all 3,001 errors!
+        if (isa == cheetah_detected_isa()) {
+            auto test_collab_irs_gf16_strided_poly_mul_raw_flt_arena_isolation = [&]() {
+                const uint32_t K_w = 4096u, R_w = 60000u, N_w = K_w + R_w;
+                const size_t S_w = 128u;
+                CheetahOptions ow = cheetah_options_default();
+                ow.cpu_isa = isa;
+                CheetahPlan* pw = nullptr;
+                CHECK(cheetah_plan_create(K_w, R_w, &ow, &pw) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_engine(pw) == CHEETAH_ENGINE_PHILCH16);
+                size_t enc_b = 0u, cor_b = 0u;
+                CHECK(cheetah_plan_scratch_bytes(pw, S_w, CHEETAH_OP_ENCODE, 0u, &enc_b) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_scratch_bytes(pw, S_w, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT, 0u, &cor_b) == CHEETAH_SUCCESS);
+                cheetah::AlignedBuffer ws(std::max<size_t>(64u, std::max(enc_b, cor_b)));
+                cheetah::AlignedBuffer gold(static_cast<size_t>(N_w) * S_w);
+                cheetah::AlignedBuffer work(static_cast<size_t>(N_w) * S_w);
+                for (size_t b = 0u; b < static_cast<size_t>(K_w) * S_w; ++b) {
+                    gold.data()[b] = static_cast<uint8_t>(((b * 131u + 19u) ^ (b >> 8u)) & 0xFFu);
+                }
+                std::vector<const void*> d_ro(K_w);
+                std::vector<void*> p_rw(R_w);
+                for (uint32_t j = 0u; j < K_w; ++j) d_ro[j] = gold.data() + static_cast<size_t>(j) * S_w;
+                for (uint32_t r = 0u; r < R_w; ++r) p_rw[r] = gold.data() + static_cast<size_t>(K_w + r) * S_w;
+                CHECK(cheetah_plan_encode(pw, S_w, d_ro.data(), p_rw.data(), ws.data(), enc_b) == CHEETAH_SUCCESS);
+
+                std::memcpy(work.data(), gold.data(), static_cast<size_t>(N_w) * S_w);
+                std::vector<uint8_t> erased(N_w, 0u);
+                // Erase 54,000 parity shards (`K_w + 6,000 .. K_w + 59,999`) -> `s = 54,000`, `R - s = 6,000`!
+                for (uint32_t r = 6000u; r < R_w; ++r) {
+                    erased[K_w + r] = 1u;
+                    std::memset(work.data() + static_cast<size_t>(K_w + r) * S_w, 0xDD, S_w);
+                }
+                // Corrupt 3,001 surviving data shards (`0..3000`, `3,001 > (R - s)/2 = 3,000`) with independent
+                // pseudo-random nonzero 16-bit error patterns across all 64 lanes!
+                uint64_t rng = 0xC011AB1654000ULL;
+                for (uint32_t j = 0u; j < 3001u; ++j) {
+                    uint8_t* sh = work.data() + static_cast<size_t>(j) * S_w;
+                    for (size_t b = 0u; b < S_w; ++b) {
+                        rng ^= rng << 13u;
+                        rng ^= rng >> 7u;
+                        rng ^= rng << 17u;
+                        const uint8_t delta = static_cast<uint8_t>(1u + (rng % 255u));
+                        sh[b] ^= delta;
+                    }
+                }
+                std::vector<void*> srw(N_w);
+                for (uint32_t i = 0u; i < N_w; ++i) srw[i] = work.data() + static_cast<size_t>(i) * S_w;
+                std::vector<uint32_t> locs(3100u, 0u);
+                CheetahErrorReport rep{locs.data(), 3100u, 0u, 0u, 0u};
+                CHECK(cheetah_plan_correct(pw, S_w, srw.data(), erased.data(),
+                                           CHEETAH_CORRECT_DATA_ONLY | CHEETAH_CORRECT_COLLABORATIVE_IRS,
+                                           &rep, ws.data(), cor_b) == CHEETAH_SUCCESS);
+                CHECK(rep.num_errors == 3001u && rep.num_erasures == 54000u);
+                for (uint32_t j = 0u; j < 3001u; ++j) CHECK(locs[j] == j);
+                CHECK(std::memcmp(work.data(), gold.data(), static_cast<size_t>(K_w) * S_w) == 0);
+                cheetah_plan_destroy(pw);
+            };
+            test_collab_irs_gf16_strided_poly_mul_raw_flt_arena_isolation();
+        }
+
+        std::printf("  [PASS] C-19 Tier-1.0 Cauchy Prefix Q_I, SIZE_MAX/4 boundary & Collab-IRS R+s>65536 arena isolation\n");
     }
 
     std::printf("ALL TRACK-5 EC CANDIDATE TESTS PASSED (%llu checks, isa=%u)\n",

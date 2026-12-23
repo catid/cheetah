@@ -521,6 +521,7 @@ class CheetahBuildExt(build_ext):
             # Propagate POSIX cross-compilation target processor if cross-building without toolchain file.
             if target_arches and target_arches[0] != host_arch and not os.environ.get("CMAKE_TOOLCHAIN_FILE"):
                 cmake_proc = "aarch64" if target_arches[0] == "arm64" else target_arches[0]
+                cmake_args.append(f"-DCMAKE_SYSTEM_NAME={platform.system()}")
                 cmake_args.append(f"-DCMAKE_SYSTEM_PROCESSOR={cmake_proc}")
 
         if shutil.which("ninja") and os.name != "nt":

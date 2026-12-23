@@ -46,6 +46,7 @@ pub const CHEETAH_ISA_AVX512_GFNI: CheetahCpuIsa = 6;
 pub const CHEETAH_ISA_AVX512: CheetahCpuIsa = 7;
 pub const CHEETAH_ISA_NEON_SHA3: CheetahCpuIsa = 8;
 pub const CHEETAH_ISA_SVE2: CheetahCpuIsa = 9;
+pub const CHEETAH_ISA_WASM_SIMD128: CheetahCpuIsa = 10;
 
 pub type CheetahNtPolicy = u32;
 pub const CHEETAH_NT_AUTO: CheetahNtPolicy = 0;

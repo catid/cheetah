@@ -4,7 +4,7 @@ Supports exact MDS erasure coding, shard-level errors-and-erasures correction
 (``2*e + s <= R``, plus opt-in collaborative IRS scrubbing up to ``e <= R - s - 1``),
 and auto-sorting/coalescing incremental parity updates up to ``16,777,216`` shards
 with a 100% deterministic wire format across x86 AVX-512+GFNI, AVX2+GFNI, AVX-512,
-AVX2, SSSE3, ARMv9 SVE2, ARMv8.2-A NEON+SHA3, ARMv8.0-A NEON, and Scalar backends.
+AVX2, SSSE3, ARMv9 SVE2, ARMv8.2-A NEON+SHA3, ARMv8.0-A NEON, WebAssembly SIMD128, and Scalar backends.
 """
 
 from __future__ import annotations
@@ -83,6 +83,7 @@ class CpuIsa(IntEnum):
     AVX512 = int(_c.CHEETAH_ISA_AVX512)
     NEON_SHA3 = int(_c.CHEETAH_ISA_NEON_SHA3)
     SVE2 = int(_c.CHEETAH_ISA_SVE2)
+    WASM_SIMD128 = int(_c.CHEETAH_ISA_WASM_SIMD128)
 
 
 class NtPolicy(IntEnum):
@@ -189,6 +190,9 @@ _ISA_STR_MAP = {
     "neon_sha3": CpuIsa.NEON_SHA3,
     "neon-sha3": CpuIsa.NEON_SHA3,
     "sve2": CpuIsa.SVE2,
+    "wasm_simd128": CpuIsa.WASM_SIMD128,
+    "wasm-simd128": CpuIsa.WASM_SIMD128,
+    "simd128": CpuIsa.WASM_SIMD128,
 }
 
 _NON_SEQ_UPDATE_TYPES = (bytes, bytearray, str, memoryview)
@@ -364,14 +368,15 @@ class Scratch:
         max_updates: Optional[int] = None,
     ) -> "Scratch":
         mask_int = _strict_int(op_mask, "op_mask")
+        has_update = bool(mask_int & int(OpMask.UPDATE))
         mu = (
             plan.k
-            if (max_updates is None and (mask_int & int(OpMask.UPDATE)))
+            if (max_updates is None and has_update)
             else (0 if max_updates is None else _strict_int(max_updates, "max_updates"))
         )
         req = plan.scratch_bytes(shard_bytes, op_mask=mask_int, max_updates=mu)
         sc = cls(req)
-        sc._raw.reserve_meta(plan.n, plan.r, mu)
+        sc._raw.reserve_meta(plan.n, plan.r, mu if has_update else 0)
         return sc
 
     def ensure(self, required_bytes: int) -> AlignedBuffer:
@@ -689,7 +694,9 @@ class Plan:
         self._plan.update_parity(updates, parity_shards, _unwrap_ws(workspace))
 
     def __repr__(self) -> str:
-        if getattr(self, "_plan", None) is None or self.closed:
+        if getattr(self, "_plan", None) is None:
+            return "Plan(<uninitialized>)"
+        if self.closed:
             return f"Plan(k={self.k}, r={self.r}, closed=True)"
         return (
             f"Plan(k={self.k}, r={self.r}, engine={self.engine.name}, "
