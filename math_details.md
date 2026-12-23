@@ -28,13 +28,14 @@ Every chapter below is kept compact (`< 22 KiB`) for fast GitHub MathJax renderi
 | **[07 — Shard-EC Solvers & Repair](docs/math/07-shard-ec-solvers-and-repair.md)** | §6.1–§6.4 | Zero-silent-miscorrection (Thm. 6.1), $`p=0`$-only upfront projection, shifted Forney key equation, Tiers 0–2 (Möbius, Narrow-Prefix Hankel, SIMD Prefix-BM `64/256/1024`, Prefix-HGCD `4096+`, Half-GCD), root-finder dispatch, Zero-Tail Degree Theorem (Thm. 6.2) & strip-major Path B. | ~8 min |
 | **[07b — Solvers & Root-Finder Proofs](docs/math/07b-shard-ec-solvers-and-roots-proofs.md)** | §6.2–§6.4 Proofs | Full proofs of Prop. 6.2 (erase-annihilated stacked Hankel), Frobenius Newton-reciprocal doubling, closed-form char-2 cubic/quartic solvers, Subspace-GCD & Subfield-GCD ($`\mathrm{Frob}_{16}`$), basis-escape Cantor–Zassenhaus, and Theorem 6.2. | ~8 min |
 | **[08 — References & Lean Formalization](docs/math/08-references.md)** | §7–§8 | Complete bibliography with DOIs/arXiv links (`#ref-as1927` through `#ref-wb1986`) and full 38-theorem Lean 4 formalization table. | ~4 min |
+| **[09 — Sub-Block Witness Scrubbing & Singleton Bounds](docs/math/09-subblock-witness-scrub.md)** | §9 | `4 KiB` `AES128-MMO` sub-block witness tags (`0.39%` NVMe `4096+16 B`), beyond-$`\lfloor R/2 \rfloor`$ unique recovery up to $`e_{\mathrm{data}} + e_{\mathrm{tag}} \le R`$, tag-only `0 B` data-rewrite theorem, Singleton $`R+1`$ converse, `0%`-tag Cross-LBA fallback, and `6` Zero-Mathlib Lean 4 theorems. | ~5 min |
 
 ### Suggested Reading Paths
 
 1. **5-Minute Architectural Intuition:** Start with **[math.md](math.md)** for visual diagrams and plain-language summaries before diving into proofs.
 2. **Erasure Coding & Additive FFTs (`encode` / `decode`):** **[Ch. 1](docs/math/01-reed-solomon-and-towers.md)** → **[Ch. 2](docs/math/02-additive-fft-lch-basis.md)** → **[Ch. 3](docs/math/03-lch-layouts-and-quotient.md)** (with full proofs in **[1b](docs/math/01b-cauchy-and-tower-proofs.md)** and **[3b](docs/math/03b-lch-decoding-proofs.md)**).
 3. **Scaling to 65K & 16.7M Shards (`PhiLCH16` / `PhiLCH32`):** **[Ch. 1 (§2)](docs/math/01-reed-solomon-and-towers.md#2-binary-finite-fields--artinschreier-towers)** → **[Ch. 4](docs/math/04-tower-lch-philch16.md)** → **[Ch. 5](docs/math/05-tower-lch-philch32.md)** (and **[5b](docs/math/05b-philch32-transposed-cauchy-proof.md)**).
-4. **Silent Bit-Rot Self-Healing (`verify` / `locate` / `correct`):** **[Ch. 6](docs/math/06-shard-ec-syndromes.md)** → **[Ch. 7](docs/math/07-shard-ec-solvers-and-repair.md)** → **[Ch. 7b](docs/math/07b-shard-ec-solvers-and-roots-proofs.md)**.
+4. **Silent Bit-Rot Self-Healing (`verify` / `locate` / `correct` / `scrub`):** **[Ch. 6](docs/math/06-shard-ec-syndromes.md)** → **[Ch. 7](docs/math/07-shard-ec-solvers-and-repair.md)** → **[Ch. 7b](docs/math/07b-shard-ec-solvers-and-roots-proofs.md)** → **[Ch. 9](docs/math/09-subblock-witness-scrub.md)**.
 5. **10-ISA SIMD Realization & Formal Verification:** Pair any chapter with **[code_details.md](code_details.md)** and **[Ch. 8](docs/math/08-references.md)**.
 
 ---

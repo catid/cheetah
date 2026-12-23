@@ -20,6 +20,8 @@ inline constexpr uint32_t kCapArm64Aes     = 1u << 10u;
 inline constexpr uint32_t kCapArm64DotProd = 1u << 11u;
 inline constexpr uint32_t kCapArm64I8mm    = 1u << 12u;
 inline constexpr uint32_t kCapWasmSimd128  = 1u << 13u;
+inline constexpr uint32_t kCapX86Aesni     = 1u << 14u;
+inline constexpr uint32_t kCapX86Vaes      = 1u << 15u;
 
 struct Arm64HwcapFeatures {
     bool has_asimd = false;
@@ -48,5 +50,7 @@ bool arm64_has_dotprod() noexcept;
 bool arm64_has_i8mm() noexcept;
 bool arm64_has_sha3() noexcept;
 bool arm64_has_sve2() noexcept;
+bool x86_has_aesni() noexcept;
+bool x86_has_vaes() noexcept;
 
 }  // namespace cheetah_internal

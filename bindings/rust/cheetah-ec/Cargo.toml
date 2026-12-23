@@ -24,4 +24,4 @@ default = []
 system-cheetah = ["purrfec-cheetah-sys/system-cheetah"]
 
 [dependencies]
-purrfec-cheetah-sys = { path = "../cheetah-sys", version = "3.0.0" }
+purrfec-cheetah-sys = { path = "../cheetah-sys", version = "3.1.0" }

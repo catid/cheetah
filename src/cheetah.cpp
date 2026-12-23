@@ -34,6 +34,7 @@
 #include "core/parity_update.hpp"
 #include "core/shard_layout.hpp"
 #include "shard_ec/shard_ec.hpp"
+#include "scrub/scrub_kernels.hpp"
 
 namespace cheetah_core {
 
@@ -3234,3 +3235,48 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_update_parity(const CheetahPlan* plan,
 }
 
 }  // extern "C"
+
+namespace cheetah_internal::scrub {
+
+bool scrub_inspect_plan(const CheetahPlan* plan, PlanScrubView& out) noexcept {
+    if (!plan) return false;
+    out.K = plan->original_count;
+    out.R = plan->recovery_count;
+    out.N = plan->total_count;
+    out.num_threads = plan->num_threads;
+    out.granularity = plan->granularity;
+    out.verify_supported = plan->verify_supported;
+    out.resolved_engine = plan->resolved_engine;
+    out.resolved_isa = plan->resolved_isa;
+    out.codec = plan->codec.get();
+    return true;
+}
+
+bool scrub_plan_overlaps(const CheetahPlan* plan, cheetah_core::overlap::ByteSpan span) noexcept {
+    return plan ? plan->overlaps_state_fast(span) : false;
+}
+
+ScrubPoolLease::ScrubPoolLease(const CheetahPlan* plan) noexcept {
+    if (!plan) return;
+    auto* bank = const_cast<CheetahThreadPool*>(plan->pool_bank());
+    if (!bank || bank->nominal_threads <= 1u || bank->num_slots == 0u ||
+        !bank->slots[0].pool || bank->slots[0].pool->is_forked_child()) {
+        return;
+    }
+    for (uint32_t i = 0u; i < bank->num_slots; ++i) {
+        PoolLeaseNode& slot = bank->slots[i];
+        if (slot.pool && !slot.in_use.exchange(true, std::memory_order_acquire)) {
+            leased_slot = &slot;
+            ptr = slot.pool.get();
+            return;
+        }
+    }
+}
+
+ScrubPoolLease::~ScrubPoolLease() noexcept {
+    if (leased_slot) {
+        static_cast<PoolLeaseNode*>(leased_slot)->in_use.store(false, std::memory_order_release);
+    }
+}
+
+}  // namespace cheetah_internal::scrub

@@ -248,7 +248,7 @@ CheetahCpuIsa resolve_isa_from_caps(CheetahCpuIsa requested, uint32_t caps) noex
 
 namespace {
 
-uint32_t probe_host_isa_caps() noexcept {
+uint32_t probe_cached_host_caps() noexcept {
     uint32_t caps = kCapScalar;
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -292,6 +292,8 @@ uint32_t probe_host_isa_caps() noexcept {
     feat.has_ssse3   = ((ecx >> 9u)  & 1u) != 0u;
     feat.has_fma     = ((ecx >> 12u) & 1u) != 0u;
     feat.has_popcnt  = ((ecx >> 23u) & 1u) != 0u;
+    const bool has_x86_aesni = ((ecx >> 25u) & 1u) != 0u;
+    bool has_x86_vaes = false;
     feat.has_osxsave = ((ecx >> 27u) & 1u) != 0u;
     feat.has_avx     = ((ecx >> 28u) & 1u) != 0u;
     feat.has_f16c    = ((ecx >> 29u) & 1u) != 0u;
@@ -316,6 +318,7 @@ uint32_t probe_host_isa_caps() noexcept {
             feat.has_avx512bw = ((ebx >> 30u) & 1u) != 0u;
             feat.has_avx512vl = ((ebx >> 31u) & 1u) != 0u;
             feat.has_gfni     = ((ecx >> 8u)  & 1u) != 0u;
+            has_x86_vaes      = ((ecx >> 9u)  & 1u) != 0u;
         }
     }
 
@@ -339,6 +342,18 @@ uint32_t probe_host_isa_caps() noexcept {
                                  /*compiled_x86_simd=*/true,
                                  kCompiledAvx512Portable,
                                  kCompiledAvx512Gfni);
+    (void)has_x86_aesni;
+    (void)has_x86_vaes;
+#  if defined(CHEETAH_HAS_X86_AESNI)
+    if (has_x86_aesni) {
+        caps |= kCapX86Aesni;
+    }
+#  endif
+#  if defined(CHEETAH_HAS_X86_VAES)
+    if (has_x86_aesni && has_x86_vaes && ((caps & (kCapAvx512 | kCapAvx512Gfni)) != 0u)) {
+        caps |= kCapX86Vaes;
+    }
+#  endif
 # endif  // CHEETAH_HAS_X86_SIMD
 
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -456,7 +471,7 @@ uint32_t cached_host_caps() noexcept {
     if (c != 0u) {
         return c;
     }
-    c = probe_host_isa_caps();
+    c = probe_cached_host_caps();
     g_caps_cache.store(c, std::memory_order_release);
     return c;
 }
@@ -495,6 +510,14 @@ uint32_t arm64_capabilities() noexcept {
 
 bool arm64_has_pmull() noexcept {
     return (arm64_capabilities() & kCapArm64Pmull) != 0u;
+}
+
+bool x86_has_aesni() noexcept {
+    return (cached_host_caps() & kCapX86Aesni) != 0u;
+}
+
+bool x86_has_vaes() noexcept {
+    return (cached_host_caps() & kCapX86Vaes) != 0u;
 }
 
 bool arm64_has_aes() noexcept {

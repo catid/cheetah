@@ -285,7 +285,7 @@ std::vector<CheetahCpuIsa> discover_host_isas() {
 // ============================================================================
 void test_abi_and_diagnostics() {
     static_assert(CHEETAH_VERSION_MAJOR == 3u);
-    static_assert(CHEETAH_VERSION_MINOR == 0u);
+    static_assert(CHEETAH_VERSION_MINOR == 1u);
     static_assert(CHEETAH_VERSION_PATCH == 0u);
     static_assert(CHEETAH_API_VERSION == 2u);
     static_assert(CHEETAH_HAS_SHARD_EC == 1u);

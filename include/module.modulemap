@@ -1,4 +1,5 @@
 module CCheetah {
     header "cheetah.h"
+    header "cheetah/scrub.h"
     export *
 }

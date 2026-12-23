@@ -36,8 +36,8 @@ def _flip_byte(buf: bytes, offset: int, mask: int = 0xA5) -> bytes:
 
 
 def test_metadata_and_diagnostics():
-    assert cheetah.VERSION_INFO == (3, 0, 0)
-    assert cheetah.__version__ == "3.0.0"
+    assert cheetah.VERSION_INFO == (3, 1, 0)
+    assert cheetah.__version__ == "3.1.0"
     assert cheetah.API_VERSION == 2
     assert cheetah.HAS_SHARD_EC is True
     assert cheetah.ALIGNMENT == 64
@@ -2035,7 +2035,7 @@ def test_tuple_subclass_updates_slots_missing_attr_and_sdist_under_dist(tmp_path
     (fake_repo / "CMakeLists.txt").write_text("project(cheetah)\n", encoding="utf-8")
     (fake_repo / "include" / "cheetah.h").write_text("/* stub */\n", encoding="utf-8")
     (fake_repo / "tests" / "wire_vectors.json").write_text("{}", encoding="utf-8")
-    nested_sdist = fake_repo / "dist" / "cheetah_rs-3.0.0"
+    nested_sdist = fake_repo / "dist" / "cheetah_rs-3.1.0"
     nested_sdist.mkdir(parents=True)
     (nested_sdist / "pyproject.toml").write_text("[project]\nname='cheetah-rs'\n", encoding="utf-8")
     with pytest.raises(pytest.fail.Exception, match="unpacked sdist is missing packaged wire vectors"):

@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "cheetah.h"
+#include "cheetah/scrub.h"
 
 // Fixed-width CHEETAH_2.0 ABI layout checks.
 static_assert(sizeof(CheetahResult) == 4u, "CheetahResult must be 4 bytes");
@@ -1030,6 +1031,63 @@ void fuzz_valid_lifecycle(FuzzedDataProvider& fdp) noexcept {
             FUZZ_CHECK(cheetah_plan_update_parity(wpg.ptr, wS, w_upds.data(), wU, par_m.data(),
                                                   w_uws > 0u ? w_uws_buf.ptr : nullptr, w_uws) ==
                        CHEETAH_SUCCESS);
+        }
+    }
+
+    // 5b. CHEETAH_2.1 sub-block witness & beyond-floor(R/2) scrub lifecycle
+    if (R > 0u && S >= 64u && (S % 64u) == 0u && fdp.remaining_bytes() > 0u &&
+        fdp.ConsumeIntegralInRange<uint8_t>(0u, 7u) == 3u) {
+        const size_t blk_bytes = ((S % 256u) == 0u) ? 256u : 64u;
+        const size_t nblk = S / blk_bytes;
+        const uint64_t lba0 = fdp.ConsumeIntegral<uint64_t>() & 0x0000FFFFFFFFFFFFULL;
+        const uint32_t sflags = fdp.ConsumeBool() ? CHEETAH_SCRUB_DEFAULT : CHEETAH_SCRUB_VERIFY_ONLY;
+        const bool use_tags = fdp.ConsumeBool();
+        size_t sws_bytes = 0u;
+        FUZZ_CHECK(cheetah_plan_scrub_scratch_bytes(plan, S, use_tags ? blk_bytes : 0u, sflags, &sws_bytes) ==
+                   CHEETAH_SUCCESS);
+        AlignedBuf sws_buf(sws_bytes);
+        std::vector<AlignedBuf> sb(N);
+        std::vector<void*> sm(N);
+        std::vector<const void*> sc(N);
+        std::vector<const void*> sorig(K);
+        std::vector<void*> spar(R);
+        for (uint32_t i = 0u; i < N; ++i) {
+            sb[i] = AlignedBuf(S);
+            if (i < K) {
+                fill_pattern(sb[i].ptr, S, seed ^ (static_cast<uint64_t>(i) * 0x9E37ULL));
+                sorig[i] = sb[i].ptr;
+            } else {
+                spar[i - K] = sb[i].ptr;
+            }
+            sm[i] = sb[i].ptr;
+            sc[i] = sb[i].ptr;
+        }
+        AlignedBuf enc_ws(all_ws);
+        FUZZ_CHECK(cheetah_plan_encode(plan, S, sorig.data(), spar.data(),
+                                       all_ws > 0u ? enc_ws.ptr : nullptr, all_ws) == CHEETAH_SUCCESS);
+        FUZZ_CHECK(cheetah_plan_scrub_scratch_bytes(plan, S, blk_bytes, sflags, &sws_bytes) ==
+                   CHEETAH_SUCCESS);
+        sws_buf = AlignedBuf(sws_bytes);
+        std::vector<CheetahWitness128> tag_slab(use_tags ? (static_cast<size_t>(N) * nblk) : 1u);
+        if (use_tags) {
+            FUZZ_CHECK(cheetah_plan_witness_generate(plan, lba0, S, blk_bytes, sc.data(),
+                                                     tag_slab.data(), nullptr, 0u) == CHEETAH_SUCCESS);
+        }
+        const uint32_t max_e = use_tags ? R : (R / 2u);
+        const uint32_t e_inj = (max_e > 0u) ? fdp.ConsumeIntegralInRange<uint32_t>(0u, std::min<uint32_t>(max_e, 4u)) : 0u;
+        for (uint32_t e = 0u; e < e_inj; ++e) {
+            sb[e].ptr[(e * blk_bytes) % S] ^= static_cast<uint8_t>(0xA5u + e);
+        }
+        CheetahScrubReport srep{};
+        const CheetahResult src = cheetah_plan_scrub_extents(
+            plan, lba0, S, blk_bytes, sm.data(), use_tags ? tag_slab.data() : nullptr,
+            sflags, &srep, sws_bytes > 0u ? sws_buf.ptr : nullptr, sws_bytes);
+        if (!use_tags && src == CHEETAH_UNSUPPORTED) {
+            // Engine without locate support cleanly rejects 0%-tag fallback.
+        } else if (sflags == CHEETAH_SCRUB_VERIFY_ONLY) {
+            FUZZ_CHECK(src == CHEETAH_SUCCESS || src == CHEETAH_UNCORRECTABLE);
+        } else if (use_tags || e_inj <= (R / 2u)) {
+            FUZZ_CHECK(src == CHEETAH_SUCCESS || src == CHEETAH_UNCORRECTABLE);
         }
     }
 

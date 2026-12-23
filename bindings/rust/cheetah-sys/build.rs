@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 const GROUP_B0: &[&str] = &[
     "src/cheetah_cpu.cpp",
     "src/cheetah.cpp",
+    "src/cheetah_scrub.cpp",
     "src/internal/core/topology.cpp",
     "src/internal/regime2b/regime2b_tower_lch32.cpp",
     "src/internal/portable/portable_codecs.cpp",

@@ -461,6 +461,39 @@ See [examples/basic_c_api.cpp](../examples/basic_c_api.cpp), [examples/cpp_examp
 
 ---
 
+## Sub-Block Witness Scrubbing & Beyond-`floor(R/2)` Bit-Rot Healing (`include/cheetah/scrub.h`)
+
+Whole-shard `cheetah_plan_correct` heals up to `floor(R / 2)` unknown corrupted shards with `0` metadata bytes. When scrubbing SSD/NVMe storage extents partitioned into `4 KiB` sub-blocks (`CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES = 4096`), `#include <cheetah/scrub.h>` (`CHEETAH_2.1` ABI extension) adds three zero-allocation functions:
+
+- `cheetah_plan_scrub_scratch_bytes(plan, shard_bytes, block_bytes, scrub_flags, &ws_bytes)` — queries the `64`-byte-aligned scratch buffer size (`block_bytes = 0` selects `4096 B`).
+- `cheetah_plan_witness_generate(plan, stripe_id, shard_bytes, block_bytes, shards, out_tags, NULL, 0)` — computes domain-separated `16 B` (`CheetahWitness128`) `AES128-MMO` tags across all `N = K + R` shards using `AVX-512+VAES`, `AES-NI`, `ARMv8-AES`, or portable scalar (`100%` bit-identical across all ISAs; `16 B / 4096 B = 0.3906%`, matching native NVMe `4096+16 B` metadata sectors).
+- `cheetah_plan_scrub_extents(plan, stripe_id, shard_bytes, block_bytes, shards_inout, tags_inout, scrub_flags, &report, ws, ws_bytes)` — scrubs and heals corrupted sub-blocks in place:
+  - **Mode A (`tags_inout != NULL`):** Heals up to **`e_data + e_tag <= R` (`2x floor(R/2)`)** silently corrupted drives per `4 KiB` LBA (`4` in `10+4`, `6` in `10+6`, `8` in `32+8`, `16` in `64+16`), short-circuits tag-only bit-rot with **`0 B` shard data rewrite**, and refuses `>= R + 1` mismatches (`CHEETAH_UNCORRECTABLE`) with `0` false writes.
+  - **Mode B (`tags_inout == NULL`, `0.000%` tag overhead):** Runs Pass-1 per-LBA localization (`<= floor(R/2)`) and Pass-2 Cross-LBA Suspect-to-Erasure Promotion (`<= R` scattered drives across the stripe, parity-verified across all `R` rows).
+  - Pass `CHEETAH_SCRUB_VERIFY_ONLY` for read-only auditing (`0 B` mutated) or `CHEETAH_SCRUB_DATA_ONLY` to skip parity shard/tag rewrites.
+
+```c
+#include <cheetah.h>
+#include <cheetah/scrub.h>
+
+/* After encoding N = K + R shards (each shard_bytes = M * 4096 B): */
+size_t scrub_ws_bytes = 0;
+cheetah_plan_scrub_scratch_bytes(plan, shard_bytes, 4096, CHEETAH_SCRUB_DEFAULT, &scrub_ws_bytes);
+void* scrub_ws = cheetah_alloc_aligned(scrub_ws_bytes);
+
+/* Generate N * M 16-byte witness tags (0 B workspace needed): */
+cheetah_plan_witness_generate(plan, stripe_id, shard_bytes, 4096,
+                              (const void* const*)shards, tags, NULL, 0);
+
+/* Later during background scrub: heals up to e_data + e_tag <= R drives per 4 KiB LBA! */
+CheetahScrubReport rep;
+CheetahResult rc = cheetah_plan_scrub_extents(plan, stripe_id, shard_bytes, 4096,
+                                              shards, tags, CHEETAH_SCRUB_DEFAULT,
+                                              &rep, scrub_ws, scrub_ws_bytes);
+```
+
+---
+
 ## Command-Line Tool & Linux Releases
 
 Cheetah ships a standalone reference and research command-line utility (`cheetah`, built by default with `-DCHEETAH_BUILD_CLI=ON` and installed to `bin/cheetah`). Prebuilt portable Linux binaries (statically linked against `libgcc`/`libstdc++`, compiled at baseline ISA with runtime SIMD dispatch, requiring only `glibc >= 2.35`) are published for both **`linux-x86_64`** and **`linux-arm64`** on [GitHub Releases](https://github.com/catid/cheetah/releases):
@@ -499,7 +532,7 @@ cheetah decode stripe_dir -o recovered.bin           # erasure decode + FNV-1a64
 ## Verification & Fuzzing
 
 - **Cross-ISA Wire Compatibility:** Bit-identical parity verified across C11/C++20, Python, Rust, Go, WebAssembly ESM, the `cheetah` CLI, and all **10 concrete ISA backends** (`AVX-512+GFNI`, `AVX2+GFNI`, `AVX-512`, `AVX2`, `SSSE3`, `ARMv9 SVE2`, `ARMv8.2 NEON+SHA3`, `ARMv8.0 NEON`, `WASM_SIMD128`, `Scalar`).
-- **Fixed-Width Public Types & ISA Isolation:** Public enums use explicit 32-bit widths (`sizeof(CheetahOptions) == 32 B` on LP64 / `28 B` on ILP32, `-fshort-enums` safe), and non-baseline SIMD instructions are strictly isolated inside runtime-dispatched leaf translation units (`27` `CHEETAH_2.0` C ABI exports).
+- **Fixed-Width Public Types & ISA Isolation:** Public enums use explicit 32-bit widths (`sizeof(CheetahOptions) == 32 B` on LP64 / `28 B` on ILP32, `-fshort-enums` safe), and non-baseline SIMD instructions are strictly isolated inside runtime-dispatched leaf translation units (`30` versioned C ABI exports: `27` `CHEETAH_2.0` + `3` `CHEETAH_2.1`).
 - **Opt-In Fuzzing (`CHEETAH_BUILD_FUZZERS=ON`):** Three OSS-Fuzz-ready Clang `libFuzzer` targets (`fuzz_cheetah_c_api`, `fuzz_cheetah_codec`, `fuzz_shard_ec`; see [fuzz/README.md](../fuzz/README.md)) verified under ASan, UBSan, LSan, and TSan with zero crashes, races, leaks, or undefined behavior.
 - **Security Policy:** See [SECURITY.md](../SECURITY.md).
 

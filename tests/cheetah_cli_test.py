@@ -46,7 +46,7 @@ def main():
 
     # 1. --version, --help, info (--json)
     r = run([exe, "--version"])
-    assert r.returncode == 0 and r.stdout.startswith("cheetah 3.0.0 "), r.stdout + r.stderr
+    assert r.returncode == 0 and r.stdout.startswith("cheetah 3.1.0 "), r.stdout + r.stderr
 
     r = run([exe, "--help"])
     assert r.returncode == 0 and "selftest" in r.stdout
@@ -54,7 +54,7 @@ def main():
     r = run([exe, "info", "--json"])
     assert r.returncode == 0, r.stderr
     info = json.loads(r.stdout)
-    assert info["version"] == "3.0.0" and info["api_version"] == 2 and info["has_shard_ec"] is True
+    assert info["version"] == "3.1.0" and info["api_version"] == 2 and info["has_shard_ec"] is True
     assert "SCALAR" in info["supported_isas"]
 
     r = run([exe, "info", "-k", "10", "-r", "4", "-s", "4096", "--json"])
@@ -420,7 +420,7 @@ def main():
         r_nul_res = run([exe, "verify", u_stripe])
         assert r_nul_res.returncode == 1 and "invalid resolved_engine in manifest" in (r_nul_res.stderr + r_nul_res.stdout)
 
-        nul_ver = orig_mtxt.replace('"cheetah_version": "', '"cheetah_version": "3.0.0\\u0000')
+        nul_ver = orig_mtxt.replace('"cheetah_version": "', '"cheetah_version": "3.1.0\\u0000')
         assert nul_ver != orig_mtxt
         open(mp, "w", encoding="utf-8").write(nul_ver)
         r_nul_ver = run([exe, "verify", u_stripe])

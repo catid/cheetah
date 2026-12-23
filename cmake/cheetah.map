@@ -30,3 +30,10 @@ CHEETAH_2.0 {
   local:
     *;
 };
+
+CHEETAH_2.1 {
+  global:
+    cheetah_plan_scrub_scratch_bytes;
+    cheetah_plan_witness_generate;
+    cheetah_plan_scrub_extents;
+} CHEETAH_2.0;

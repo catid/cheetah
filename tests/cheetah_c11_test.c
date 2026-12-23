@@ -1,6 +1,7 @@
 /* Pure C11 API compilation, -fshort-enums ABI, and contract test for CHEETAH_2.0. */
 
 #include "cheetah.h"
+#include "cheetah/scrub.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -9,7 +10,7 @@
 #include <string.h>
 
 _Static_assert(CHEETAH_VERSION_MAJOR == 3u, "CHEETAH_VERSION_MAJOR must be 3");
-_Static_assert(CHEETAH_VERSION_MINOR == 0u, "CHEETAH_VERSION_MINOR must be 0");
+_Static_assert(CHEETAH_VERSION_MINOR == 1u, "CHEETAH_VERSION_MINOR must be 1");
 _Static_assert(CHEETAH_VERSION_PATCH == 0u, "CHEETAH_VERSION_PATCH must be 0");
 _Static_assert(CHEETAH_API_VERSION == 2u, "CHEETAH_API_VERSION must be 2");
 _Static_assert(CHEETAH_HAS_SHARD_EC == 1u, "CHEETAH_HAS_SHARD_EC must be 1");
@@ -593,6 +594,17 @@ int main(void) {
             cheetah_free_aligned(up_ref[r]);
         }
         cheetah_plan_destroy(uplan);
+    }
+
+    /* CHEETAH_2.1 sub-block witness & scrub pure-C11 contract smoke check */
+    {
+        CheetahOptions sopts = cheetah_options_default();
+        CheetahPlan* splan = NULL;
+        size_t sws_bytes = 0u;
+        C11_CHECK(cheetah_plan_create(4u, 2u, &sopts, &splan) == CHEETAH_SUCCESS && splan != NULL);
+        C11_CHECK(cheetah_plan_scrub_scratch_bytes(splan, 4096u, 0u, CHEETAH_SCRUB_DEFAULT, &sws_bytes) == CHEETAH_SUCCESS);
+        C11_CHECK(sws_bytes > 0u && (sws_bytes % 64u) == 0u);
+        cheetah_plan_destroy(splan);
     }
 
     printf("cheetah_c11_api_test: PASS (ISA=%s, v%u.%u.%u, ABI=%u)\n",

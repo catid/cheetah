@@ -5,7 +5,7 @@
 use core::ffi::{c_char, c_void};
 
 pub const CHEETAH_VERSION_MAJOR: u32 = 3;
-pub const CHEETAH_VERSION_MINOR: u32 = 0;
+pub const CHEETAH_VERSION_MINOR: u32 = 1;
 pub const CHEETAH_VERSION_PATCH: u32 = 0;
 pub const CHEETAH_API_VERSION: u32 = 2;
 pub const CHEETAH_HAS_SHARD_EC: u32 = 1;

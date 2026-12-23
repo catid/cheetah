@@ -1,4 +1,4 @@
-# PurrFEC Cheetah Python Bindings (`purrfec-cheetah` 3.0.0)
+# PurrFEC Cheetah Python Bindings (`purrfec-cheetah` 3.1.0)
 
 Self-contained Python C11 PEP 3118 bindings (`cheetah_rs`) for **Cheetah** (`CHEETAH_2.0`) MDS Reed-Solomon erasure coding, shard-level error correction (`Shard-EC`), and `O(R * S)` incremental parity updates with zero runtime third-party dependencies.
 
