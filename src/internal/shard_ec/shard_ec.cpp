@@ -14361,6 +14361,598 @@ void finalize_nw3_support(const ShardECModel& model,
     sup.r_solve = r_solve;
 }
 
+// ============================================================================
+// Multi-Tier Bounded-Distance Error-Location & Verification Waterfall
+// ============================================================================
+//
+//   Live Tile Syndromes `S[0..R-1]` (`ws.syn_buf`)
+//         |
+//         +---> [Tier 0.5: ALGO-06] (`s == 0, e == 1`)
+//         |       2-row Cauchy/RAID-6 ratio -> full-R residual verify -> commit
+//         |
+//         +---> [Tier 0.75: NW-3] (`u_B <= 4, s_D <= 8`, `m_fast = h + 1 + s_D <= 16`)
+//         |       Streaming RCEF + Stacked Hankel + closed-form degree 1..4 roots
+//         |       -> scratch `ed_sub` (`ws.ov3b_slabs`) + remaining-row residual gate
+//         |
+//         +---> [Tier 1.0: Cauchy Prefix `Q_I = [C_{I,D} | Y_I]`] (`5 <= u_B <= 16`)
+//         |       64B/128B dirty-packet slice inside isolated `PolyArena`:
+//         |         1) Pull surviving parity rows `r in I` (`u_r = (K + r)/K`, `v_d = K ^ d`)
+//         |            until the FIRST left dependency `w * Q_I = 0` (`|I| <= s_D + u_max + 1`).
+//         |         2) `w * C_{I,D} = 0` annihilates declared data erasures `D`; remaining
+//         |            roots of `f(z) = sum_{r in I} w_r / (x_r ^ z)` yield candidate `T'`.
+//         |         3) NON-NEGOTIABLE SAFETY GATE (Theorem 6.1 MDS Uniqueness):
+//         |            `Q_I` NEVER authorizes commit on its own (guards equal-error `Y_0 == 0`
+//         |            cancellation, rank-2 3-shard XOR triples, `8+6` rank-deficient hiding,
+//         |            and `Data 0 + Parity 1` innocent-clean-shard accusation!). Reconstruct
+//         |            `D U T'` strictly in `ws.ov3b_slabs` scratch, verify ALL `R - s_P - m_D`
+//         |            unconsumed surviving parity rows (`scale4_gf8`/`gf16`), require every
+//         |            `j in T'` to have nonzero reconstructed error, and enforce
+//         |            `2 * (|T'| + |P_dirty|) + |D| + |P_erased| <= R`.
+//         |            Any discrepancy aborts with 0 caller mutations -> Tier 1.5/2.0!
+//         |
+//         +---> [Tier 1.5 / Tier 2.0: Adaptive Prefix-BM -> Full Stacked Hankel / Collab IRS]
+//                 Multi-column dual-weight projections + monotonic 2-phase verify-then-commit
+// ============================================================================
+
+constexpr uint32_t kQ1MaxU = 16u;
+constexpr uint32_t kQ1MaxErasuresD = 16u;
+constexpr uint32_t kQ1MaxData = kQ1MaxErasuresD + kQ1MaxU;  // 32 (`m_inv` <= 2,048 B in GF8/GF16)
+constexpr uint32_t kQ1MaxPref = kQ1MaxData + 1u;            // 33
+
+struct Q1CauchyCandidate {
+    bool     valid = false;
+    uint32_t m = 0u;
+    uint32_t tprime_cnt = 0u;
+    uint32_t m_D = 0u;
+    uint32_t clean_pref_cnt = 0u;
+    uint32_t dirty_par_cnt = 0u;
+    uint32_t tprime_udata_mask = 0u;
+    uint32_t tprime_nz_mask = 0u;
+    uint32_t B_rows[kQ1MaxPref]{};
+    uint32_t clean_pref_rows[kQ1MaxPref]{};
+    uint32_t tprime_slots[kQ1MaxU]{};
+    uint32_t u_data[kQ1MaxData]{};
+    uint32_t r_solve[kQ1MaxData]{};
+    uint32_t dirty_par[kQ1MaxU]{};
+};
+
+inline bool q1_cauchy_eligible(const ShardECModel& model,
+                               uint32_t s_D,
+                               uint32_t s_P,
+                               uint32_t e_bdd) noexcept {
+    if (!model.is_direct || model.f.sym_bytes > 2u) return false;
+    if (model.desc.is_raid5 || model.desc.is_raid6 ||
+        model.desc.direct_parity_mat_8 != nullptr ||
+        model.desc.direct_parity_mat_16 != nullptr) {
+        return false;
+    }
+    if (e_bdd == 0u || s_D > kQ1MaxErasuresD) return false;
+    return (model.R > s_P) && (model.R - s_P >= s_D + 2u);
+}
+
+CHEETAH_NOINLINE bool identify_q1_cauchy_candidate(const ShardECModel& model,
+                                                   const ShardECKernelTable& kt,
+                                                   ShardECWorkView& ws,
+                                                   const uint8_t* syn_buf,
+                                                   size_t row_stride,
+                                                   size_t row_rel_off,
+                                                   size_t slen,
+                                                   const uint32_t* erased_d,
+                                                   uint32_t s_D,
+                                                   const uint32_t* erased_p,
+                                                   uint32_t s_P,
+                                                   uint32_t e_bdd,
+                                                   Q1CauchyCandidate& out) noexcept {
+    out = Q1CauchyCandidate{};
+    if (!q1_cauchy_eligible(model, s_D, s_P, e_bdd)) return false;
+
+    const FieldOps& f = model.f;
+    const uint32_t K = model.K;
+    const uint32_t R = model.R;
+    const uint32_t u_max = std::min<uint32_t>(kQ1MaxU, e_bdd);
+    const uint32_t r_cap = s_D + u_max;
+    const uint32_t surv_total = R - s_P;
+    const uint32_t m_cap = std::min<uint32_t>(surv_total, r_cap + 1u);
+    if (m_cap == 0u || m_cap > kQ1MaxPref) return false;
+
+    uint32_t surv_rows[kQ1MaxPref]{};
+    {
+        uint32_t sc = 0u;
+        uint32_t ep_i = 0u;
+        for (uint32_t r = 0u; r < R && sc < m_cap; ++r) {
+            while (ep_i < s_P && erased_p[ep_i] < r) ++ep_i;
+            if (ep_i < s_P && erased_p[ep_i] == r) continue;
+            surv_rows[sc++] = r;
+        }
+        if (sc == 0u) return false;
+    }
+
+    // Locate the first dirty 64 B packet across surviving parity rows so partial-tile corruptions
+    // (e.g. clean `[0, 60 KiB)` + dirty `[60 KiB, 64 KiB)`) never inspect an all-zero head slice.
+    const size_t pkt = ws.part.pkt_bytes;
+    size_t disc_off = slen;
+    for (size_t off_p = 0u; off_p < slen; off_p += pkt) {
+        const size_t take = std::min<size_t>(pkt, slen - off_p);
+        uint32_t ep_i = 0u;
+        bool pkt_dirty = false;
+        for (uint32_t r = 0u; r < R; ++r) {
+            while (ep_i < s_P && erased_p[ep_i] < r) ++ep_i;
+            if (ep_i < s_P && erased_p[ep_i] == r) continue;
+            const uint8_t* syn_r =
+                syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + off_p;
+            if (kt.or_reduce(syn_r, take) != 0u) {
+                pkt_dirty = true;
+                break;
+            }
+        }
+        if (pkt_dirty) {
+            disc_off = off_p;
+            break;
+        }
+    }
+
+    // Pure parity-erasure case (`s_D == 0, e == 0, s_P > 0`): all surviving parity rows are 0.
+    if (disc_off >= slen) {
+        if (s_D != 0u) return false;
+        out.m = 1u;
+        out.B_rows[0] = surv_rows[0];
+        out.clean_pref_cnt = 1u;
+        out.clean_pref_rows[0] = surv_rows[0];
+        out.valid = true;
+        return true;
+    }
+
+    const size_t want_slice = (f.sym_bytes == 2u) ? size_t{128u} : size_t{64u};
+    const size_t slice_bytes = std::min<size_t>(slen - disc_off, want_slice);
+    const uint32_t n_lanes = static_cast<uint32_t>(slice_bytes / f.sym_bytes);
+    if (n_lanes < 16u) return false;
+
+    const size_t ov_bytes =
+        (ws.total_bytes > ws.persist_end) ? (ws.total_bytes - ws.persist_end) : size_t{0u};
+    if (ws.ov2_syn_buf == nullptr || ov_bytes == 0u) return false;
+
+    PolyArena arena{};
+    arena.init(f, ws.ov2_syn_buf, ov_bytes);
+    const uint32_t W = s_D + n_lanes;
+    const PolySpan basis_sp = arena.alloc_zero(static_cast<size_t>(r_cap) * W);
+    const PolySpan comb_sp  = arena.alloc_zero(static_cast<size_t>(r_cap) * m_cap);
+    const PolySpan cur_sp   = arena.alloc_zero(W);
+    const PolySpan curw_sp  = arena.alloc_zero(m_cap);
+    if (arena.oom) return false;
+
+    uint32_t piv_col[kQ1MaxData]{};
+    uint32_t rank = 0u;
+    bool found_dep = false;
+    uint32_t m_dep = 0u;
+
+    for (uint32_t a = 0u; a < m_cap; ++a) {
+        const uint32_t r = surv_rows[a];
+        out.B_rows[a] = r;
+        const uint32_t xr = K + r;
+        const uint32_t u_r_inv = (r == 0u) ? 1u : f.div(K, xr);
+
+        for (uint32_t i = 0u; i < s_D; ++i) {
+            arena.set(cur_sp, i, f.inv(xr ^ erased_d[i]));
+        }
+        const uint8_t* syn_r =
+            syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + disc_off;
+        for (uint32_t l = 0u; l < n_lanes; ++l) {
+            const uint32_t raw = extract_wire_lane(model.desc, syn_r, slice_bytes, l);
+            arena.set(cur_sp, s_D + l, (raw == 0u) ? 0u : f.mul(raw, u_r_inv));
+        }
+        for (uint32_t i = 0u; i < a; ++i) arena.set(curw_sp, i, 0u);
+        arena.set(curw_sp, a, 1u);
+
+        for (uint32_t b = 0u; b < rank; ++b) {
+            const uint32_t pc = piv_col[b];
+            const uint32_t fac = arena.get(cur_sp, pc);
+            if (fac == 0u) continue;
+            const size_t b_base = static_cast<size_t>(b) * W;
+            for (uint32_t c = pc; c < W; ++c) {
+                const uint32_t bv = arena.get(basis_sp, b_base + c);
+                if (bv != 0u) arena.xor_at(cur_sp, c, f.mul(fac, bv));
+            }
+            const size_t c_base = static_cast<size_t>(b) * m_cap;
+            for (uint32_t i = 0u; i <= a; ++i) {
+                const uint32_t cv = arena.get(comb_sp, c_base + i);
+                if (cv != 0u) arena.xor_at(curw_sp, i, f.mul(fac, cv));
+            }
+        }
+
+        uint32_t pcol = W;
+        for (uint32_t c = 0u; c < W; ++c) {
+            if (arena.get(cur_sp, c) != 0u) {
+                pcol = c;
+                break;
+            }
+        }
+
+        if (pcol == W) {
+            found_dep = true;
+            m_dep = a + 1u;
+            break;
+        }
+        if (rank >= r_cap) {
+            return false;  // rank > s_D + u_max => actual error count exceeds u_max!
+        }
+
+        const uint32_t inv_piv = f.inv(arena.get(cur_sp, pcol));
+        const size_t dst_b = static_cast<size_t>(rank) * W;
+        for (uint32_t c = pcol; c < W; ++c) {
+            const uint32_t v = arena.get(cur_sp, c);
+            arena.set(basis_sp, dst_b + c, (v == 0u) ? 0u : f.mul(v, inv_piv));
+        }
+        const size_t dst_c = static_cast<size_t>(rank) * m_cap;
+        for (uint32_t i = 0u; i <= a; ++i) {
+            const uint32_t v = arena.get(curw_sp, i);
+            arena.set(comb_sp, dst_c + i, (v == 0u) ? 0u : f.mul(v, inv_piv));
+        }
+        piv_col[rank] = pcol;
+        ++rank;
+    }
+
+    if (!found_dep || m_dep == 0u) return false;
+    out.m = m_dep;
+
+    uint32_t nz_w_val[kQ1MaxPref]{};
+    uint32_t nz_x_pole[kQ1MaxPref]{};
+    uint32_t clean_cnt = 0u;
+    for (uint32_t i = 0u; i < m_dep; ++i) {
+        const uint32_t wi = arena.get(curw_sp, i);
+        if (wi != 0u) {
+            out.clean_pref_rows[clean_cnt] = out.B_rows[i];
+            nz_w_val[clean_cnt] = wi;
+            nz_x_pole[clean_cnt] = K + out.B_rows[i];
+            ++clean_cnt;
+        }
+    }
+    if (clean_cnt == 0u) return false;
+    out.clean_pref_cnt = clean_cnt;
+
+    // Evaluate rational Cauchy annihilator `f(j) = sum_{r in I_clean} w_r / (x_r ^ j)` over
+    // surviving data coordinates `j in [0, K) minus D`.
+    uint32_t tp_cnt = 0u;
+    uint32_t ed_i = 0u;
+    for (uint32_t j = 0u; j < K; ++j) {
+        while (ed_i < s_D && erased_d[ed_i] < j) ++ed_i;
+        if (ed_i < s_D && erased_d[ed_i] == j) continue;
+        uint32_t fj = 0u;
+        for (uint32_t i = 0u; i < clean_cnt; ++i) {
+            fj ^= f.mul(nz_w_val[i], f.inv(nz_x_pole[i] ^ j));
+        }
+        if (fj == 0u) {
+            if (tp_cnt >= u_max) return false;
+            out.tprime_slots[tp_cnt++] = j;
+        }
+    }
+    out.tprime_cnt = tp_cnt;
+
+    const uint32_t m_D = s_D + tp_cnt;
+    if (m_D > kQ1MaxData || m_D > ws.m_a_max || clean_cnt <= m_D) {
+        return false;
+    }
+    if (2u * tp_cnt + s_D + s_P > R) {
+        return false;
+    }
+
+    // Merge sorted `erased_d` and sorted `tprime_slots` into `u_data` while recording `tprime_udata_mask`.
+    {
+        uint32_t ia = 0u, ib = 0u, ic = 0u;
+        uint32_t mask = 0u;
+        while (ia < s_D || ib < tp_cnt) {
+            if (ib >= tp_cnt || (ia < s_D && erased_d[ia] < out.tprime_slots[ib])) {
+                out.u_data[ic++] = erased_d[ia++];
+            } else {
+                mask |= (uint32_t{1u} << ic);
+                out.u_data[ic++] = out.tprime_slots[ib++];
+            }
+        }
+        out.m_D = ic;
+        out.tprime_udata_mask = mask;
+    }
+
+    for (uint32_t i = 0u; i < m_D; ++i) {
+        out.r_solve[i] = out.clean_pref_rows[i];
+    }
+
+    if (m_D > 0u) {
+        const size_t need_tbl = static_cast<size_t>(m_D) * m_D * f.sym_bytes;
+        if (ws.support_tables == nullptr || ws.support_tables_bytes < need_tbl) {
+            return false;
+        }
+        if (m_D == 1u) {
+            const uint32_t g00 = model.g_entry(out.r_solve[0], out.u_data[0]);
+            if (g00 == 0u) return false;
+            f.store_sym(ws.support_tables, 0u, f.inv(g00));
+        } else {
+            const PolySpan mat_sp = arena.alloc_zero(static_cast<size_t>(m_D) * m_D);
+            if (arena.oom) return false;
+            uint8_t* mat_m = arena.ptr_of(mat_sp.off);
+            for (uint32_t a = 0u; a < m_D; ++a) {
+                for (uint32_t b = 0u; b < m_D; ++b) {
+                    f.store_sym(mat_m, static_cast<size_t>(a) * m_D + b,
+                                model.g_entry(out.r_solve[a], out.u_data[b]));
+                }
+            }
+            if (!gauss_jordan_invert(f, mat_m, ws.support_tables, m_D)) return false;
+        }
+    }
+
+    out.valid = true;
+    return true;
+}
+
+// Scratch-isolated full-shard residual verifier for `Q1CauchyCandidate`:
+//   - Reconstructs candidate `ed_sub` strictly inside `ws.ov3b_slabs` (0 caller mutations!).
+//   - Verifies ALL `R - s_P - m_D` unconsumed surviving parity rows using 4-row batched
+//     `scale4_gf8` / `scale4_gf16`:
+//       * Any mismatch on a `w_r != 0` row (`clean_pref_rows[m_D .. clean_pref_cnt)`) is an
+//         immediate contradiction (`return false`).
+//       * Any mismatch on a `w_r == 0` prefix row or an outside-prefix row `[B_last + 1, R)`
+//         is deduplicated into `cand.dirty_par`, strictly enforcing Theorem 6.1 BDD uniqueness:
+//         `2 * (|T'| + |dirty_par|) + s_D + s_P <= R`.
+//   - Tracks `cand.tprime_nz_mask` across subtiles and requires every `j in T'` to have strictly
+//     nonzero reconstructed error on the discovery tile (`is_discovery_tile == true`).
+CHEETAH_NOINLINE bool verify_q1_cauchy_tile(const ShardECModel& model,
+                                            const ShardECKernelTable& kt,
+                                            const ShardECWorkView& ws,
+                                            Q1CauchyCandidate& cand,
+                                            const uint8_t* syn_buf,
+                                            size_t row_stride,
+                                            size_t row_rel_off,
+                                            size_t slen,
+                                            uint32_t s_D,
+                                            const uint32_t* erased_p,
+                                            uint32_t s_P,
+                                            uint32_t e_bdd,
+                                            bool is_discovery_tile) noexcept {
+    if (!cand.valid) return false;
+    const uint32_t R = model.R;
+    const uint32_t m_D = cand.m_D;
+    const uint32_t max_dirty_p =
+        (e_bdd >= cand.tprime_cnt)
+            ? std::min<uint32_t>(kQ1MaxU - cand.tprime_cnt, e_bdd - cand.tprime_cnt)
+            : 0u;
+    if (cand.dirty_par_cnt > max_dirty_p) return false;
+    if (2u * (cand.tprime_cnt + cand.dirty_par_cnt) + s_D + s_P > R) return false;
+
+    auto is_erased_p = [&](uint32_t r) noexcept -> bool {
+        return std::binary_search(erased_p, erased_p + s_P, r);
+    };
+    auto is_r_solve = [&](uint32_t r) noexcept -> bool {
+        return std::binary_search(cand.r_solve, cand.r_solve + m_D, r);
+    };
+    auto is_clean_pref = [&](uint32_t r) noexcept -> bool {
+        return std::binary_search(cand.clean_pref_rows,
+                                  cand.clean_pref_rows + cand.clean_pref_cnt, r);
+    };
+    auto record_dirty_par = [&](uint32_t r) noexcept -> bool {
+        if (is_clean_pref(r)) return false;  // Contradiction on a `w_r != 0` prefix check row!
+        for (uint32_t i = 0u; i < cand.dirty_par_cnt; ++i) {
+            if (cand.dirty_par[i] == r) return true;
+        }
+        if (cand.dirty_par_cnt >= max_dirty_p) return false;
+        if (2u * (cand.tprime_cnt + cand.dirty_par_cnt + 1u) + s_D + s_P > R) return false;
+        cand.dirty_par[cand.dirty_par_cnt++] = r;
+        return true;
+    };
+
+    // Collect all unconsumed surviving check rows (`R - s_P - m_D` rows).
+    uint32_t check_rows[256];
+    uint32_t n_check = 0u;
+    if (R <= 256u) {
+        for (uint32_t r = 0u; r < R; ++r) {
+            if (is_erased_p(r) || is_r_solve(r)) continue;
+            check_rows[n_check++] = r;
+        }
+    }
+
+    const size_t pkt = ws.part.pkt_bytes;
+    constexpr size_t kQ1SubCap = 256u;
+    const size_t sub_cap = std::min<size_t>(ws.r_tile_a, kQ1SubCap);
+    uint8_t* const ed_sub = ws.ov3b_slabs;
+    alignas(64) uint8_t worker_rows[4][kQ1SubCap];
+
+    auto scale4_batch = [&](uint8_t* const dsts[4],
+                            const uint32_t cs[4],
+                            uint32_t n_dst,
+                            const uint8_t* src,
+                            size_t len,
+                            bool xor_acc) noexcept {
+        if (model.f.bits == 8u && kt.scale4_gf8 != nullptr) {
+            const uint8_t cs8[4] = {
+                static_cast<uint8_t>(cs[0]), static_cast<uint8_t>(cs[1]),
+                static_cast<uint8_t>(cs[2]), static_cast<uint8_t>(cs[3]),
+            };
+            kt.scale4_gf8(dsts, cs8, n_dst, src, len, xor_acc);
+        } else if (model.f.bits == 16u && kt.scale4_gf16 != nullptr) {
+            const uint16_t cs16[4] = {
+                static_cast<uint16_t>(cs[0]), static_cast<uint16_t>(cs[1]),
+                static_cast<uint16_t>(cs[2]), static_cast<uint16_t>(cs[3]),
+            };
+            kt.scale4_gf16(dsts, cs16, n_dst, src, len,
+                           model.desc.tower_alpha, model.desc.planar_altmap, xor_acc);
+        } else {
+            for (uint32_t k = 0u; k < n_dst; ++k) {
+                dispatch_scale_row(model, kt, dsts[k], src, len, cs[k], xor_acc);
+            }
+        }
+    };
+
+    size_t rel = 0u;
+    while (rel < slen) {
+        const size_t sub_len = next_sub_tile_len(pkt, slen - rel, sub_cap, false);
+
+        // 1. Reconstruct candidate `ed_sub[0..m_D)` strictly in `ws.ov3b_slabs` scratch (4-row batched).
+        if (m_D == 1u) {
+            const uint32_t c00 = model.f.load_sym(ws.support_tables, 0u);
+            const uint8_t* src =
+                syn_buf + static_cast<size_t>(cand.r_solve[0]) * row_stride + row_rel_off + rel;
+            dispatch_scale_row(model, kt, ed_sub, src, sub_len, c00, false);
+        } else if (m_D > 1u) {
+            for (uint32_t b0 = 0u; b0 < m_D; b0 += 4u) {
+                const uint32_t b_take = std::min<uint32_t>(4u, m_D - b0);
+                uint8_t* dsts[4] = {nullptr, nullptr, nullptr, nullptr};
+                for (uint32_t k = 0u; k < b_take; ++k) {
+                    dsts[k] = ed_sub + static_cast<size_t>(b0 + k) * sub_len;
+                }
+                bool first = true;
+                for (uint32_t a = 0u; a < m_D; ++a) {
+                    uint32_t cs[4] = {0u, 0u, 0u, 0u};
+                    uint32_t any_c = 0u;
+                    for (uint32_t k = 0u; k < b_take; ++k) {
+                        cs[k] = model.f.load_sym(ws.support_tables,
+                                                 static_cast<size_t>(b0 + k) * m_D + a);
+                        any_c |= cs[k];
+                    }
+                    if (any_c == 0u) continue;
+                    const uint8_t* src = syn_buf +
+                                         static_cast<size_t>(cand.r_solve[a]) * row_stride +
+                                         row_rel_off + rel;
+                    scale4_batch(dsts, cs, b_take, src, sub_len, !first);
+                    first = false;
+                }
+                if (first) {
+                    for (uint32_t k = 0u; k < b_take; ++k) std::memset(dsts[k], 0, sub_len);
+                }
+            }
+        }
+
+        // Track strictly nonzero reconstructed error on every `T'` slot.
+        uint32_t need_nz = cand.tprime_udata_mask & ~cand.tprime_nz_mask;
+        while (need_nz != 0u) {
+            const uint32_t b = static_cast<uint32_t>(std::countr_zero(need_nz));
+            need_nz &= (need_nz - 1u);
+            if (kt.or_reduce(ed_sub + static_cast<size_t>(b) * sub_len, sub_len) != 0u) {
+                cand.tprime_nz_mask |= (uint32_t{1u} << b);
+            }
+        }
+
+        // 2. Verify all unconsumed surviving parity rows.
+        auto check_one_row = [&](uint32_t r) noexcept -> bool {
+            const uint8_t* syn_r =
+                syn_buf + static_cast<size_t>(r) * row_stride + row_rel_off + rel;
+            bool mismatch = false;
+            if (m_D == 0u) {
+                mismatch = (kt.or_reduce(syn_r, sub_len) != 0u);
+            } else if (m_D == 1u) {
+                mismatch = !dispatch_scale_xor_cmp(
+                    model, kt, ed_sub, syn_r, sub_len, model.g_entry(r, cand.u_data[0]));
+            } else if (m_D == 2u) {
+                mismatch = !dispatch_scale2_xor_cmp(
+                    model, kt, ed_sub, ed_sub + sub_len, syn_r, sub_len,
+                    model.g_entry(r, cand.u_data[0]), model.g_entry(r, cand.u_data[1]));
+            } else {
+                bool first = true;
+                for (uint32_t b = 0u; b < m_D; ++b) {
+                    const uint32_t g_rb = model.g_entry(r, cand.u_data[b]);
+                    if (g_rb == 0u) continue;
+                    dispatch_scale_row(model, kt, worker_rows[0],
+                                       ed_sub + static_cast<size_t>(b) * sub_len,
+                                       sub_len, g_rb, !first);
+                    first = false;
+                }
+                if (first) std::memset(worker_rows[0], 0, sub_len);
+                mismatch = (kt.xor_cmp_or_reduce(worker_rows[0], syn_r, sub_len) != 0u);
+            }
+            return !mismatch || record_dirty_par(r);
+        };
+
+        if (R <= 256u && m_D >= 3u) {
+            uint8_t* const w_ptrs[4] = {
+                worker_rows[0], worker_rows[1], worker_rows[2], worker_rows[3]
+            };
+            uint32_t ci = 0u;
+            for (; ci + 4u <= n_check; ci += 4u) {
+                const uint32_t r0 = check_rows[ci + 0u];
+                const uint32_t r1 = check_rows[ci + 1u];
+                const uint32_t r2 = check_rows[ci + 2u];
+                const uint32_t r3 = check_rows[ci + 3u];
+                bool first = true;
+                for (uint32_t b = 0u; b < m_D; ++b) {
+                    const uint32_t ub = cand.u_data[b];
+                    const uint32_t cs[4] = {
+                        model.g_entry(r0, ub), model.g_entry(r1, ub),
+                        model.g_entry(r2, ub), model.g_entry(r3, ub),
+                    };
+                    if ((cs[0] | cs[1] | cs[2] | cs[3]) == 0u) continue;
+                    scale4_batch(w_ptrs, cs, 4u,
+                                 ed_sub + static_cast<size_t>(b) * sub_len, sub_len, !first);
+                    first = false;
+                }
+                if (first) std::memset(worker_rows, 0, sizeof(worker_rows));
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t rk = check_rows[ci + k];
+                    const uint8_t* syn_rk =
+                        syn_buf + static_cast<size_t>(rk) * row_stride + row_rel_off + rel;
+                    if (kt.xor_cmp_or_reduce(worker_rows[k], syn_rk, sub_len) != 0u) {
+                        if (!record_dirty_par(rk)) return false;
+                    }
+                }
+            }
+            for (; ci < n_check; ++ci) {
+                if (!check_one_row(check_rows[ci])) return false;
+            }
+        } else if (R <= 256u) {
+            for (uint32_t ci = 0u; ci < n_check; ++ci) {
+                if (!check_one_row(check_rows[ci])) return false;
+            }
+        } else {
+            for (uint32_t r = 0u; r < R; ++r) {
+                if (is_erased_p(r) || is_r_solve(r)) continue;
+                if (!check_one_row(r)) return false;
+            }
+        }
+
+        rel += sub_len;
+    }
+
+    if (is_discovery_tile && (cand.tprime_nz_mask != cand.tprime_udata_mask)) {
+        return false;
+    }
+    return true;
+}
+
+void finalize_q1_cauchy_support(const ShardECModel& model,
+                                ShardECWorkView& ws,
+                                const Q1CauchyCandidate& cand,
+                                const uint32_t* erased_p,
+                                uint32_t s_P,
+                                uint32_t* cand_err,
+                                uint32_t& out_e_cnt,
+                                SupportState& sup) noexcept {
+    out_e_cnt = 0u;
+    for (uint32_t i = 0u; i < cand.tprime_cnt; ++i) {
+        cand_err[out_e_cnt++] = cand.tprime_slots[i];
+    }
+    for (uint32_t i = 0u; i < cand.dirty_par_cnt; ++i) {
+        cand_err[out_e_cnt++] = model.K + cand.dirty_par[i];
+    }
+    sort_u32_iterative(cand_err, out_e_cnt);
+
+    uint32_t* u_data = ws.support_slot2;
+    for (uint32_t i = 0u; i < cand.m_D; ++i) u_data[i] = cand.u_data[i];
+    uint32_t* u_par = ws.support_slot2 + cand.m_D;
+    uint32_t m_P = 0u;
+    for (uint32_t i = 0u; i < s_P; ++i) u_par[m_P++] = erased_p[i];
+    for (uint32_t i = 0u; i < cand.dirty_par_cnt; ++i) u_par[m_P++] = cand.dirty_par[i];
+    sort_u32_iterative(u_par, m_P);
+
+    uint32_t* r_solve = ws.support_slot3;
+    for (uint32_t i = 0u; i < cand.m_D; ++i) r_solve[i] = cand.r_solve[i];
+
+    // `ws.support_tables` already holds `m_inv` from `identify_q1_cauchy_candidate`.
+    sup = SupportState{};
+    sup.valid = true;
+    sup.commit_tables_ready = true;
+    sup.use_path_bc = false;
+    sup.m_D = cand.m_D;
+    sup.m_P = m_P;
+    sup.u_data = u_data;
+    sup.u_par = u_par;
+    sup.r_solve = r_solve;
+}
+
 inline void write_report_success(CheetahErrorReport* rep,
                                  const uint32_t* err_sorted,
                                  uint32_t num_errors,
@@ -15255,10 +15847,12 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
     const void* const* par_c = static_cast<const void* const*>(recovery_data);
     static constexpr size_t kM2Nw3Off = (sizeof(SupportState) + size_t{63u}) & ~size_t{63u};
     static constexpr size_t kM2A06Off = (kM2Nw3Off + sizeof(Nw3Candidate) + size_t{63u}) & ~size_t{63u};
-    static_assert(kM2A06Off + sizeof(Algo06Candidate) <= size_t{2048u},
-                  "Mode-2 state_blob fits SupportState + Nw3Candidate + Algo06Candidate");
+    static constexpr size_t kM2Q1Off  = (kM2A06Off + sizeof(Algo06Candidate) + size_t{63u}) & ~size_t{63u};
+    static_assert(kM2Q1Off + sizeof(Q1CauchyCandidate) <= size_t{2048u},
+                  "Mode-2 state_blob fits SupportState + Nw3Candidate + Algo06Candidate + Q1CauchyCandidate");
     SupportState& sup = *::new (static_cast<void*>(ws.state_blob)) SupportState{};
     Nw3Candidate& nw3_cand = *::new (static_cast<void*>(ws.state_blob + kM2Nw3Off)) Nw3Candidate{};
+    Q1CauchyCandidate& q1_cand = *::new (static_cast<void*>(ws.state_blob + kM2Q1Off)) Q1CauchyCandidate{};
     {
         const size_t syn_stride = part.b_tile;
         bool any_dirty = false;
@@ -15452,6 +16046,7 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
             *::new (static_cast<void*>(ws.state_blob + kM2A06Off)) Algo06Candidate{};
         const uint32_t e_bdd = (R > s) ? ((R - s) >> 1u) : 0u;
         bool nw3_active = nw3_eligible(model, s_D, s_P, e_bdd);
+        bool q1_active = q1_cauchy_eligible(model, s_D, s_P, e_bdd);
 
         // Pass 1: Certify EVERY tile privately in bounded R * B_tile scratch & union global support!
         size_t t_idx = 0u;
@@ -15507,6 +16102,7 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
                     algo06_cand = Algo06Candidate{};
                     algo06_active = false;
                     nw3_active = false;
+                    q1_active = false;
                 }
             }
 
@@ -15516,6 +16112,7 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
                                                erased_d, s_D, erased_p, s_P, e_bdd, nw3_cand) &&
                         verify_nw3_tile(model, kt, ws, nw3_cand, ws.syn_buf, syn_stride, 0u, slen,
                                         erased_p, s_P, e_bdd, pool)) {
+                        q1_active = false;
                         off += slen;
                         ++t_idx;
                         continue;
@@ -15536,6 +16133,36 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
                     tables_dirty = true;
                     nw3_cand = Nw3Candidate{};
                     nw3_active = false;
+                    q1_active = false;
+                }
+            }
+
+            if (q1_active) {
+                if (!q1_cand.valid) {
+                    if (identify_q1_cauchy_candidate(model, kt, ws, ws.syn_buf, syn_stride, 0u, slen,
+                                                     erased_d, s_D, erased_p, s_P, e_bdd, q1_cand) &&
+                        verify_q1_cauchy_tile(model, kt, ws, q1_cand, ws.syn_buf, syn_stride, 0u, slen,
+                                              s_D, erased_p, s_P, e_bdd, /*is_discovery_tile=*/true)) {
+                        off += slen;
+                        ++t_idx;
+                        continue;
+                    }
+                    q1_cand = Q1CauchyCandidate{};
+                    q1_active = false;
+                } else {
+                    if (verify_q1_cauchy_tile(model, kt, ws, q1_cand, ws.syn_buf, syn_stride, 0u, slen,
+                                              s_D, erased_p, s_P, e_bdd, /*is_discovery_tile=*/false)) {
+                        off += slen;
+                        ++t_idx;
+                        continue;
+                    }
+                    // Earlier dirty tiles ALREADY certified nonzero support + zero residuals under `q1_cand`;
+                    // seed `cand_err` with that certified support and hand off to general Mode-2!
+                    finalize_q1_cauchy_support(model, ws, q1_cand, erased_p, s_P, cand_err, e_cnt, sup);
+                    support_initialized = true;
+                    tables_dirty = true;
+                    q1_cand = Q1CauchyCandidate{};
+                    q1_active = false;
                 }
             }
 
@@ -15752,6 +16379,9 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
         if (nw3_active && nw3_cand.valid) {
             finalize_nw3_support(model, ws, nw3_cand, erased_p, s_P, cand_err, e_cnt, sup);
             tables_dirty = false;
+        } else if (q1_active && q1_cand.valid) {
+            finalize_q1_cauchy_support(model, ws, q1_cand, erased_p, s_P, cand_err, e_cnt, sup);
+            tables_dirty = false;
         }
 
         if (any_dirty && ctx.collaborative_irs && e_cnt > ((R - s) >> 1u)) {
@@ -15961,6 +16591,7 @@ struct Mode1Pass1Outcome {
     bool            any_nz = false;
     bool            algo06_alive = false;
     bool            nw3_alive = false;
+    bool            q1_alive = false;
 };
 
 static inline CheetahResult run_mode1_pass1_scan(
@@ -15973,6 +16604,7 @@ static inline CheetahResult run_mode1_pass1_scan(
     const void* const* par_c,
     const PlanCorrectPreparedCtx& ctx,
     Nw3Candidate& nw3_m1_cand,
+    Q1CauchyCandidate& q1_m1_cand,
     PinnedThreadPool* pool,
     Mode1Pass1Outcome& out_p1) {
     const ShardECWireDescriptor& desc = model.desc;
@@ -15991,11 +16623,13 @@ static inline CheetahResult run_mode1_pass1_scan(
         (e_max > 0u && !ctx.collaborative_irs && !(model.is_direct && desc.is_raid6));
     const bool try_algo06_m1 = (s == 0u && R >= 3u && !(model.is_direct && desc.is_raid6));
     const bool try_nw3_m1 = nw3_eligible(model, s_D, s_P, e_bdd);
+    const bool try_q1_m1 = q1_cauchy_eligible(model, s_D, s_P, e_bdd);
     bool algo06_m1_alive = try_algo06_m1;
     bool nw3_m1_alive = try_nw3_m1;
+    bool q1_m1_alive = try_q1_m1;
     Algo06Candidate& algo06_m1_cand = out_p1.algo06_cand;
     algo06_m1_cand = Algo06Candidate{};
-    bool proj_active = need_pass1_proj && !try_algo06_m1 && !try_nw3_m1;
+    bool proj_active = need_pass1_proj && !try_algo06_m1 && !try_nw3_m1 && !try_q1_m1;
     if (proj_active) {
         std::memset(ws.proj_cols, 0, static_cast<size_t>(R) * model.f.sym_bytes);
     }
@@ -16034,6 +16668,7 @@ static inline CheetahResult run_mode1_pass1_scan(
                         algo06_m1_alive = false;
                         algo06_m1_cand = Algo06Candidate{};
                         nw3_m1_alive = false;
+                        q1_m1_alive = false;
                         backfill_mode1_projections(model, kt, ws, s_phys, syn_stride, t_idx, need_pass1_proj, proj_active, pool);
                         handled_fast = true;
                     }
@@ -16044,11 +16679,12 @@ static inline CheetahResult run_mode1_pass1_scan(
                                                    erased_d, s_D, erased_p, s_P, e_bdd, nw3_m1_cand) &&
                             verify_nw3_tile(model, kt, ws, nw3_m1_cand, ws.syn_buf, syn_stride,
                                             off, slen, erased_p, s_P, e_bdd, pool)) {
+                            q1_m1_alive = false;
                             handled_fast = true;
                         } else {
                             nw3_m1_alive = false;
                             nw3_m1_cand = Nw3Candidate{};
-                            if (need_pass1_proj) {
+                            if (!q1_m1_alive && need_pass1_proj) {
                                 std::memset(ws.proj_cols, 0,
                                             static_cast<size_t>(R) * model.f.sym_bytes);
                                 proj_active = true;
@@ -16064,6 +16700,40 @@ static inline CheetahResult run_mode1_pass1_scan(
                         // Later dirty tile disagreed with prior NW-3 support: backfill general path!
                         nw3_m1_alive = false;
                         nw3_m1_cand = Nw3Candidate{};
+                        q1_m1_alive = false;
+                        backfill_mode1_projections(model, kt, ws, s_phys, syn_stride, t_idx, need_pass1_proj, proj_active, pool);
+                        handled_fast = true;
+                    }
+                }
+                if (!handled_fast && q1_m1_alive) {
+                    if (!q1_m1_cand.valid) {
+                        if (identify_q1_cauchy_candidate(model, kt, ws, ws.syn_buf, syn_stride,
+                                                         off, slen, erased_d, s_D, erased_p, s_P,
+                                                         e_bdd, q1_m1_cand) &&
+                            verify_q1_cauchy_tile(model, kt, ws, q1_m1_cand, ws.syn_buf, syn_stride,
+                                                  off, slen, s_D, erased_p, s_P, e_bdd,
+                                                  /*is_discovery_tile=*/true)) {
+                            handled_fast = true;
+                        } else {
+                            q1_m1_alive = false;
+                            q1_m1_cand = Q1CauchyCandidate{};
+                            if (need_pass1_proj) {
+                                std::memset(ws.proj_cols, 0,
+                                            static_cast<size_t>(R) * model.f.sym_bytes);
+                                proj_active = true;
+                                project_syn_slice_accumulate(model, kt, ws.syn_buf, syn_stride,
+                                                             off, off, slen, 1u, ws.proj_cols, pool);
+                                handled_fast = true;
+                            }
+                        }
+                    } else if (verify_q1_cauchy_tile(model, kt, ws, q1_m1_cand, ws.syn_buf,
+                                                     syn_stride, off, slen, s_D, erased_p, s_P,
+                                                     e_bdd, /*is_discovery_tile=*/false)) {
+                        handled_fast = true;
+                    } else {
+                        // Later dirty tile disagreed with prior Q1 Cauchy support: backfill general path!
+                        q1_m1_alive = false;
+                        q1_m1_cand = Q1CauchyCandidate{};
                         backfill_mode1_projections(model, kt, ws, s_phys, syn_stride, t_idx, need_pass1_proj, proj_active, pool);
                         handled_fast = true;
                     }
@@ -16083,13 +16753,17 @@ static inline CheetahResult run_mode1_pass1_scan(
     out_p1.any_nz = any_nz;
     out_p1.algo06_alive = algo06_m1_alive;
     out_p1.nw3_alive = nw3_m1_alive;
+    out_p1.q1_alive = q1_m1_alive;
     return CHEETAH_SUCCESS;
 }
 
 static constexpr size_t kMode1Nw3Off = (sizeof(SupportState) + size_t{63u}) & ~size_t{63u};
 static constexpr size_t kMode1P1Off  = (kMode1Nw3Off + sizeof(Nw3Candidate) + size_t{63u}) & ~size_t{63u};
+static constexpr size_t kMode1Q1Off  = (kMode1P1Off + sizeof(Mode1Pass1Outcome) + size_t{63u}) & ~size_t{63u};
 static_assert(kMode1P1Off + sizeof(Mode1Pass1Outcome) <= size_t{2048u},
               "SupportState + Nw3Candidate + Mode1Pass1Outcome fit in state_blob[0..2048)");
+static_assert(kMode1Q1Off + sizeof(Q1CauchyCandidate) <= size_t{2048u},
+              "Mode-1 state_blob[0..4096) fits SupportState + Nw3Candidate + Mode1Pass1Outcome + Q1CauchyCandidate");
 
 static CHEETAH_NOINLINE CheetahResult run_mode1_phase1_into_blob(
     const IErasureCodec* codec,
@@ -16102,11 +16776,13 @@ static CHEETAH_NOINLINE CheetahResult run_mode1_phase1_into_blob(
         *::new (static_cast<void*>(ws.state_blob + kMode1Nw3Off)) Nw3Candidate{};
     Mode1Pass1Outcome& p1 =
         *::new (static_cast<void*>(ws.state_blob + kMode1P1Off)) Mode1Pass1Outcome{};
+    Q1CauchyCandidate& q1_m1_cand =
+        *::new (static_cast<void*>(ws.state_blob + kMode1Q1Off)) Q1CauchyCandidate{};
     return run_mode1_pass1_scan(
         codec, *ws.model_storage, kt, ws, ctx.buffer_bytes,
         static_cast<const void* const*>(ctx.original_data),
         static_cast<const void* const*>(ctx.recovery_data),
-        ctx, nw3_m1_cand, pool, p1);
+        ctx, nw3_m1_cand, q1_m1_cand, pool, p1);
 }
 
 static CHEETAH_NOINLINE CheetahResult finish_mode1_phase2_from_blob(
@@ -16139,12 +16815,14 @@ static CHEETAH_NOINLINE CheetahResult finish_mode1_phase2_from_blob(
     SupportState& sup = *reinterpret_cast<SupportState*>(ws.state_blob);
     Nw3Candidate& nw3_m1_cand = *reinterpret_cast<Nw3Candidate*>(ws.state_blob + kMode1Nw3Off);
     const Mode1Pass1Outcome& p1 = *reinterpret_cast<const Mode1Pass1Outcome*>(ws.state_blob + kMode1P1Off);
+    Q1CauchyCandidate& q1_m1_cand = *reinterpret_cast<Q1CauchyCandidate*>(ws.state_blob + kMode1Q1Off);
     const size_t syn_stride = s_phys;
     const bool need_proj = (e_max > 0u && !(model.is_direct && desc.is_raid6));
     const bool any_nz = p1.any_nz;
     const size_t dirty_tile_count = p1.dirty_tile_count;
     const bool algo06_m1_alive = p1.algo06_alive;
     const bool nw3_m1_alive = p1.nw3_alive;
+    const bool q1_m1_alive = p1.q1_alive;
     const Algo06Candidate& algo06_m1_cand = p1.algo06_cand;
 
     // Clean Happy Path (1 single pass, 0 DRAM re-reads!)
@@ -16314,6 +16992,48 @@ static CHEETAH_NOINLINE CheetahResult finish_mode1_phase2_from_blob(
         uint32_t  e_cnt = 0u;
         sup = SupportState{};
         finalize_nw3_support(model, ws, nw3_m1_cand, erased_p, s_P, cand_err, e_cnt, sup);
+        if (locate_only) {
+            write_report_success(out_report, cand_err, e_cnt, s);
+            return CHEETAH_SUCCESS;
+        }
+        bool borrowed_unused = false;
+        if (!validate_writable_commit_disjoint(
+                K, R, buffer_bytes, original_data, recovery_data,
+                recovered_original, recovered_recovery, correct_all,
+                sup.u_data, sup.m_D, sup.u_par, sup.m_P,
+                meta, ws.ov2_arena, ws.ov2_arena_bytes, borrowed_unused)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        if (dirty_tile_count == part.num_exec_tiles) {
+            commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, 0u, 0u, s_phys,
+                                 buffer_bytes, original_data, recovery_data,
+                                 recovered_original, recovered_recovery, correct_all, pool);
+        } else {
+            size_t t_idx = 0u;
+            for (size_t off = 0u; off < s_phys;) {
+                const size_t slen = next_partition_slice(part, s_phys, off);
+                if (!is_dirty_bit(ws.dirty_tile_bits, t_idx)) {
+                    zero_erased_slice(recovered_original, recovered_recovery,
+                                      erased_d, s_D, erased_p, s_P, correct_all, false, off, slen, buffer_bytes);
+                } else {
+                    commit_tile_dispatch(codec, model, kt, ws, sup, ws.syn_buf, syn_stride, off, off, slen,
+                                         buffer_bytes, original_data, recovery_data,
+                                         recovered_original, recovered_recovery, correct_all, pool);
+                }
+                off += slen;
+                ++t_idx;
+            }
+        }
+        write_report_success(out_report, cand_err, e_cnt, s);
+        return CHEETAH_SUCCESS;
+    }
+
+    // --- Mode 1 Fastpath 4b: Tier-1.0 Cauchy Prefix `Q_I = [C_{I,D} | Y_I]` (`5 <= u_B <= 16`) Commit ---
+    if (q1_m1_alive && q1_m1_cand.valid) {
+        uint32_t* cand_err = ws.support_slot1;
+        uint32_t  e_cnt = 0u;
+        sup = SupportState{};
+        finalize_q1_cauchy_support(model, ws, q1_m1_cand, erased_p, s_P, cand_err, e_cnt, sup);
         if (locate_only) {
             write_report_success(out_report, cand_err, e_cnt, s);
             return CHEETAH_SUCCESS;

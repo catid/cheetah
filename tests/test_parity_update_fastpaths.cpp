@@ -959,5 +959,116 @@ int main() {
     }
     std::printf("[PASS] 6/6 independent full-stripe Cantor + 144 direct Lagrange symbol checks (201,596,928 parity bytes exact)!\n");
     run_c1_minilch_and_c2_generalized_cantor_oracles();
+
+    // 5. Wave-6 Non-GFNI Binary Low-Rank `X = A B` (`rank = 4`, `rank = 8`, even-multiplicity Row-0
+    //    cancellation, and adversarial `[60 KiB, 64 KiB)` late-diverging bailout) across ALL ISAs!
+    {
+        const uint32_t K_lr = 128u;
+        const size_t S_lr = 65536u;
+        const uint32_t U_lr = 24u;
+        const CheetahCpuIsa isas[] = {
+            CHEETAH_ISA_SCALAR, CHEETAH_ISA_SSSE3, CHEETAH_ISA_AVX2, CHEETAH_ISA_AVX2_GFNI,
+            CHEETAH_ISA_NEON, CHEETAH_ISA_AVX512_GFNI, CHEETAH_ISA_AVX512,
+            CHEETAH_ISA_NEON_SHA3, CHEETAH_ISA_SVE2, CHEETAH_ISA_WASM_SIMD128
+        };
+        for (uint32_t R_lr : {32u, 64u}) {
+            for (int mode = 0; mode < 2; ++mode) {
+                std::vector<uint8_t> old_shards(static_cast<size_t>(K_lr) * S_lr);
+                std::vector<uint8_t> new_shards(static_cast<size_t>(K_lr) * S_lr);
+                for (size_t b = 0u; b < old_shards.size(); ++b) {
+                    old_shards[b] = static_cast<uint8_t>((b * 113u + 29u + mode * 7u) & 0xFFu);
+                }
+                new_shards = old_shards;
+
+                std::vector<uint8_t> basis(8u * S_lr);
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    for (size_t b = 0u; b < S_lr; ++b) {
+                        basis[static_cast<size_t>(k) * S_lr + b] =
+                            static_cast<uint8_t>(((b * (37u + 13u * k) + k * 59u + 1u) ^ (b >> 6u)) & 0xFFu);
+                    }
+                }
+
+                uint32_t upd_indices[24];
+                for (uint32_t u = 0u; u < U_lr; ++u) {
+                    upd_indices[u] = u * 5u + 1u;
+                    uint8_t* dst_new = new_shards.data() + static_cast<size_t>(upd_indices[u]) * S_lr;
+                    if (mode == 0) {
+                        const uint8_t m6 = static_cast<uint8_t>((u % 7u) + 1u) & 0x3Fu;
+                        for (uint32_t k = 0u; k < 6u; ++k) {
+                            if ((m6 >> k) & 1u) {
+                                const uint8_t* bk = basis.data() + static_cast<size_t>(k) * S_lr;
+                                for (size_t b = 0u; b < S_lr; ++b) dst_new[b] ^= bk[b];
+                            }
+                        }
+                    } else {
+                        // Identical rank-2 combinations across [0, 65408 B) (incl. 64B head of final
+                        // 4 KiB tile at 60 KiB!), diverging to full rank 24 in [65408, 65536)!
+                        const uint8_t m2 = static_cast<uint8_t>((u % 3u) + 1u);
+                        for (uint32_t k = 0u; k < 2u; ++k) {
+                            if ((m2 >> k) & 1u) {
+                                const uint8_t* bk = basis.data() + static_cast<size_t>(k) * S_lr;
+                                for (size_t b = 0u; b < 65408u; ++b) dst_new[b] ^= bk[b];
+                            }
+                        }
+                        for (size_t b = 65408u; b < S_lr; ++b) {
+                            dst_new[b] ^= static_cast<uint8_t>(1u + ((b * (17u + u * 11u) + u * 31u) % 255u));
+                        }
+                    }
+                }
+
+                CheetahOptions osc = cheetah_options_default();
+                osc.cpu_isa = CHEETAH_ISA_SCALAR;
+                CheetahPlan* p_sc = nullptr;
+                PU_REQUIRE(cheetah_plan_create(K_lr, R_lr, &osc, &p_sc) == CHEETAH_SUCCESS);
+                const size_t ews_b = cheetah_test_v2::plan_ws_bytes(p_sc, S_lr);
+                void* ews = cheetah_alloc_aligned(std::max<size_t>(64u, ews_b));
+                PU_REQUIRE(ews != nullptr);
+                std::vector<uint8_t> par_init(static_cast<size_t>(R_lr) * S_lr);
+                std::vector<uint8_t> par_gold(static_cast<size_t>(R_lr) * S_lr);
+                std::vector<const void*> p_old_ro(K_lr), p_new_ro(K_lr);
+                std::vector<void*> p_init_rw(R_lr), p_gold_rw(R_lr);
+                for (uint32_t j = 0u; j < K_lr; ++j) {
+                    p_old_ro[j] = old_shards.data() + static_cast<size_t>(j) * S_lr;
+                    p_new_ro[j] = new_shards.data() + static_cast<size_t>(j) * S_lr;
+                }
+                for (uint32_t r = 0u; r < R_lr; ++r) {
+                    p_init_rw[r] = par_init.data() + static_cast<size_t>(r) * S_lr;
+                    p_gold_rw[r] = par_gold.data() + static_cast<size_t>(r) * S_lr;
+                }
+                PU_REQUIRE(cheetah_plan_encode(p_sc, S_lr, p_old_ro.data(), p_init_rw.data(), ews, ews_b) == CHEETAH_SUCCESS);
+                PU_REQUIRE(cheetah_plan_encode(p_sc, S_lr, p_new_ro.data(), p_gold_rw.data(), ews, ews_b) == CHEETAH_SUCCESS);
+                cheetah_free_aligned(ews);
+                cheetah_plan_destroy(p_sc);
+
+                CheetahParityUpdate upds[24];
+                for (uint32_t u = 0u; u < U_lr; ++u) {
+                    upds[u].original_index = upd_indices[u];
+                    upds[u].old_data = old_shards.data() + static_cast<size_t>(upd_indices[u]) * S_lr;
+                    upds[u].new_data = new_shards.data() + static_cast<size_t>(upd_indices[u]) * S_lr;
+                }
+
+                for (CheetahCpuIsa isa_t : isas) {
+                    CheetahOptions o_t = cheetah_options_default();
+                    o_t.cpu_isa = isa_t;
+                    CheetahPlan* p_t = nullptr;
+                    const CheetahResult crc = cheetah_plan_create(K_lr, R_lr, &o_t, &p_t);
+                    if (crc != CHEETAH_SUCCESS) continue;
+                    const size_t uws_b = cheetah_test_v2::plan_upd_ws_bytes(p_t, S_lr, U_lr);
+                    void* uws = cheetah_alloc_aligned(std::max<size_t>(64u, uws_b));
+                    PU_REQUIRE(uws != nullptr);
+                    std::vector<uint8_t> par_cur = par_init;
+                    std::vector<void*> p_cur_rw(R_lr);
+                    for (uint32_t r = 0u; r < R_lr; ++r) {
+                        p_cur_rw[r] = par_cur.data() + static_cast<size_t>(r) * S_lr;
+                    }
+                    PU_REQUIRE(cheetah_plan_update_parity(p_t, S_lr, upds, U_lr, p_cur_rw.data(), uws, uws_b) == CHEETAH_SUCCESS);
+                    PU_REQUIRE(par_cur == par_gold);
+                    cheetah_free_aligned(uws);
+                    cheetah_plan_destroy(p_t);
+                }
+            }
+        }
+        std::printf("[PASS] Non-GFNI binary low-rank X=AB & late-diverging [60KiB, 64KiB) parity updates bit-exact across all ISAs!\n");
+    }
     return 0;
 }

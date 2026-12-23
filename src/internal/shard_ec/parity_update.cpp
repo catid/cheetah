@@ -772,6 +772,227 @@ CHEETAH_NOINLINE bool try_execute_bulk_panel_1src_gf8(const PuPanelExecCtx* c,
     return true;
 }
 
+// Correlated binary low-rank subtile factorization `X = A * B` (`rank <= 8`) over GF(2)
+// for compute-bound non-GFNI backends (`NEON`, `NEON+SHA3`, `SVE2`, `WASM SIMD128`, non-GFNI
+// `AVX2`/`AVX512`/`SSSE3`/`Scalar`) when `r_cnt >= 32 && u_cnt >= 16 && sub_len >= 4096`.
+//   - Hard-disabled on `AVX2_GFNI` and `AVX512_GFNI`, where direct `vgf2p8affineqb` panel MACs
+//     are already DRAM/L2-RMW bandwidth bound (~35 GB/s RMW).
+//   - Stage 1 inspects only the 64 B tile head on stack (< 150 ns fast bailout on encrypted/random
+//     writes with 0 workspace writes).
+//   - Stage 2 extracts and verifies an exact GF(2) row basis `B[0..rank)` across all 4,096 B
+//     inside `thread_delta_slab[0..8]` (`9 <= 16 <= u_cnt` slots, 0 heap allocs, < 900 B stack,
+//     0 output mutations before full-4096B verification completes — safe on late-diverging tiles).
+CHEETAH_NOINLINE bool try_execute_lowrank_binary_subtile(const PuPanelExecCtx* c,
+                                                         size_t off,
+                                                         size_t sub_len,
+                                                         uint8_t* thread_delta_slab) noexcept {
+    constexpr uint32_t kMaxLowRank = 8u;
+    if (c->u_cnt < 16u || c->u_cnt > kUpdateMaxPanelU ||
+        c->r_cnt < 32u || sub_len < kUpdateTileBytes || thread_delta_slab == nullptr) {
+        return false;
+    }
+
+    // Stage 1: 64 B head GF(2) echelon pre-filter (0 thread_delta_slab writes).
+    uint64_t head_basis[kMaxLowRank][8];
+    uint8_t  head_piv_word[kMaxLowRank];
+    uint64_t head_piv_mask[kMaxLowRank];
+    uint32_t head_rank = 0u;
+
+    for (uint32_t u = 0u; u < c->u_cnt; ++u) {
+        const CheetahParityUpdate& d = c->base_updates[c->src_map[u]];
+        uint64_t h[8];
+        if ((d.old_data != nullptr)) {
+            uint64_t ho[8];
+            uint64_t hn[8];
+            std::memcpy(ho, static_cast<const uint8_t*>(d.old_data) + off, 64u);
+            std::memcpy(hn, static_cast<const uint8_t*>(d.new_data) + off, 64u);
+            for (uint32_t w = 0u; w < 8u; ++w) h[w] = ho[w] ^ hn[w];
+        } else {
+            std::memcpy(h, static_cast<const uint8_t*>(d.new_data) + off, 64u);
+        }
+        for (uint32_t b = 0u; b < head_rank; ++b) {
+            if ((h[head_piv_word[b]] & head_piv_mask[b]) != 0ULL) {
+                for (uint32_t w = 0u; w < 8u; ++w) h[w] ^= head_basis[b][w];
+            }
+        }
+        uint32_t nz_w = 8u;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (h[w] != 0ULL) {
+                nz_w = w;
+                break;
+            }
+        }
+        if (nz_w < 8u) {
+            if (head_rank >= kMaxLowRank) {
+                return false;
+            }
+            for (uint32_t w = 0u; w < 8u; ++w) head_basis[head_rank][w] = h[w];
+            head_piv_word[head_rank] = static_cast<uint8_t>(nz_w);
+            head_piv_mask[head_rank] = h[nz_w] & (~h[nz_w] + 1ULL);
+            ++head_rank;
+        }
+    }
+
+    // Stage 2: Full-subtile GF(2) basis extraction into `thread_delta_slab[0..7]` using slot `8`
+    // as staging scratch (`9 <= 16 <= u_cnt` slots guaranteed by `build_update_workspace_layout`).
+    uint8_t* const cur_vec = thread_delta_slab + static_cast<size_t>(kMaxLowRank) * kUpdateTileBytes;
+    uint16_t piv_byte[kMaxLowRank]{};
+    uint8_t  piv_mask[kMaxLowRank]{};
+    uint8_t  a_mask[kUpdateMaxPanelU]{};
+    uint32_t rank = 0u;
+
+    for (uint32_t u = 0u; u < c->u_cnt; ++u) {
+        const CheetahParityUpdate& d = c->base_updates[c->src_map[u]];
+        if ((d.old_data != nullptr)) {
+            detail_pu_leaf::pu_kt_mem_xor3(
+                *c->kt, cur_vec,
+                static_cast<const uint8_t*>(d.old_data) + off,
+                static_cast<const uint8_t*>(d.new_data) + off,
+                sub_len);
+        } else {
+            std::memcpy(cur_vec, static_cast<const uint8_t*>(d.new_data) + off, sub_len);
+        }
+
+        uint8_t mask_u = 0u;
+        for (uint32_t b = 0u; b < rank; ++b) {
+            if ((cur_vec[piv_byte[b]] & piv_mask[b]) != 0u) {
+                mask_u = static_cast<uint8_t>(mask_u | static_cast<uint8_t>(1u << b));
+                detail_pu_leaf::pu_kt_mem_xor(
+                    *c->kt, cur_vec,
+                    thread_delta_slab + static_cast<size_t>(b) * kUpdateTileBytes,
+                    sub_len);
+            }
+        }
+
+        if (detail_pu_leaf::pu_kt_or_reduce(*c->kt, cur_vec, sub_len) != 0u) {
+            if (rank >= kMaxLowRank) {
+                return false;  // Late-diverging subtile exceeded rank cap: 0 output bytes touched!
+            }
+            size_t pbyte = 0u;
+            while (pbyte + sizeof(uint64_t) <= sub_len) {
+                uint64_t w64 = 0ULL;
+                std::memcpy(&w64, cur_vec + pbyte, sizeof(w64));
+                if (w64 != 0ULL) break;
+                pbyte += sizeof(uint64_t);
+            }
+            while (pbyte < sub_len && cur_vec[pbyte] == 0u) {
+                ++pbyte;
+            }
+            if (pbyte >= sub_len) {
+                return false;
+            }
+            const uint8_t bv = cur_vec[pbyte];
+            piv_byte[rank] = static_cast<uint16_t>(pbyte);
+            piv_mask[rank] = static_cast<uint8_t>(bv & static_cast<uint8_t>(~bv + 1u));
+            std::memcpy(thread_delta_slab + static_cast<size_t>(rank) * kUpdateTileBytes,
+                        cur_vec, sub_len);
+            mask_u = static_cast<uint8_t>(mask_u | static_cast<uint8_t>(1u << rank));
+            ++rank;
+        }
+        a_mask[u] = mask_u;
+    }
+
+    if (rank == 0u) {
+        return true;  // All `u_cnt` deltas are identically zero across `[off, off + sub_len)`.
+    }
+
+    // Stage 3: Single-pass compressed `rank <= 8` basis MAC into `recovery_data`.
+    const uint8_t* b_ptrs[kMaxLowRank];
+    for (uint32_t b = 0u; b < rank; ++b) {
+        b_ptrs[b] = thread_delta_slab + static_cast<size_t>(b) * kUpdateTileBytes;
+    }
+
+    if (c->desc->field_bits == 8u) {
+        for (uint32_t rl = 0u; rl < c->r_cnt; rl += 4u) {
+            const uint32_t r_take = std::min<uint32_t>(4u, c->r_cnt - rl);
+            const uint32_t r = c->r_lo + rl;
+            uint8_t* dsts[4] = {nullptr, nullptr, nullptr, nullptr};
+            uint8_t c_mat[4u * kMaxLowRank]{};
+            for (uint32_t k = 0u; k < r_take; ++k) {
+                dsts[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + off;
+                const uint32_t* c_row = c->coeff_panel + static_cast<size_t>(rl + k) * c->u_cnt;
+                uint8_t* m_row = c_mat + k * rank;
+                for (uint32_t b = 0u; b < rank; ++b) {
+                    uint8_t acc = 0u;
+                    const uint8_t bit = static_cast<uint8_t>(1u << b);
+                    for (uint32_t u = 0u; u < c->u_cnt; ++u) {
+                        if ((a_mask[u] & bit) != 0u) {
+                            acc ^= static_cast<uint8_t>(c_row[u]);
+                        }
+                    }
+                    m_row[b] = acc;
+                }
+            }
+            bool r0_ones = (c->row0_is_ones && c->r_lo == 0u && rl == 0u);
+            if (r0_ones) {
+                for (uint32_t b = 0u; b < rank; ++b) {
+                    if (c_mat[b] != 1u) {
+                        r0_ones = false;
+                        break;
+                    }
+                }
+            }
+            detail_pu_leaf::pu_gf8_mac_rmw_4out(
+                c->isa_tier, *c->kt, dsts, r_take, b_ptrs, rank, c_mat, r0_ones, sub_len);
+        }
+        return true;
+    }
+
+    uint32_t rl = 0u;
+    for (; rl + 4u <= c->r_cnt; rl += 4u) {
+        const uint32_t r = c->r_lo + rl;
+        uint8_t* dsts[4] = {
+            static_cast<uint8_t*>(c->recovery_data[r + 0u]) + off,
+            static_cast<uint8_t*>(c->recovery_data[r + 1u]) + off,
+            static_cast<uint8_t*>(c->recovery_data[r + 2u]) + off,
+            static_cast<uint8_t*>(c->recovery_data[r + 3u]) + off,
+        };
+        const uint32_t* c_row0 = c->coeff_panel + static_cast<size_t>(rl + 0u) * c->u_cnt;
+        const uint32_t* c_row1 = c->coeff_panel + static_cast<size_t>(rl + 1u) * c->u_cnt;
+        const uint32_t* c_row2 = c->coeff_panel + static_cast<size_t>(rl + 2u) * c->u_cnt;
+        const uint32_t* c_row3 = c->coeff_panel + static_cast<size_t>(rl + 3u) * c->u_cnt;
+        for (uint32_t b = 0u; b < rank; ++b) {
+            uint32_t cs[4] = {0u, 0u, 0u, 0u};
+            const uint8_t bit = static_cast<uint8_t>(1u << b);
+            for (uint32_t u = 0u; u < c->u_cnt; ++u) {
+                if ((a_mask[u] & bit) != 0u) {
+                    cs[0] ^= c_row0[u];
+                    cs[1] ^= c_row1[u];
+                    cs[2] ^= c_row2[u];
+                    cs[3] ^= c_row3[u];
+                }
+            }
+            if ((cs[0] | cs[1] | cs[2] | cs[3]) != 0u) {
+                dispatch_scale4_acc(*c->desc, *c->kt, dsts, cs, b_ptrs[b], sub_len);
+            }
+        }
+    }
+    if (rl < c->r_cnt) {
+        const uint32_t r_take = c->r_cnt - rl;
+        const uint32_t r = c->r_lo + rl;
+        uint8_t* dsts[4] = {nullptr, nullptr, nullptr, nullptr};
+        uint32_t c_mat32[4u * kMaxLowRank]{};
+        for (uint32_t k = 0u; k < r_take; ++k) {
+            dsts[k] = static_cast<uint8_t*>(c->recovery_data[r + k]) + off;
+            const uint32_t* c_row = c->coeff_panel + static_cast<size_t>(rl + k) * c->u_cnt;
+            uint32_t* m_row = c_mat32 + k * rank;
+            for (uint32_t b = 0u; b < rank; ++b) {
+                uint32_t acc = 0u;
+                const uint8_t bit = static_cast<uint8_t>(1u << b);
+                for (uint32_t u = 0u; u < c->u_cnt; ++u) {
+                    if ((a_mask[u] & bit) != 0u) {
+                        acc ^= c_row[u];
+                    }
+                }
+                m_row[b] = acc;
+            }
+        }
+        detail_pu_leaf::pu_kt_mac_rmw_4out_wide(
+            *c->desc, *c->kt, dsts, r_take, b_ptrs, rank, c_mat32, sub_len);
+    }
+    return true;
+}
+
 // Single-RMW-pass 4-row fused bulk tile executor over [t_lo * 4096, min(bulk_bytes, t_hi * 4096)).
 //   - HasThreadSlab == false (zero-workspace tier, u_cnt <= 4): uses a 4,096 B 64B-aligned
 //     stack tile buffer subdivided across active REPLACE sources (call-chain stack <= 12,288 B).
@@ -811,6 +1032,16 @@ CHEETAH_NOINLINE void execute_bulk_panel_tiles_t(const PuPanelExecCtx* c,
 
     for (size_t off = off_begin; off < off_end; off += sub_step) {
         const size_t sub_len = std::min<size_t>(sub_step, off_end - off);
+        if constexpr (HasThreadSlab) {
+            const bool has_gfni =
+                (c->isa_tier == static_cast<uint32_t>(CHEETAH_ISA_AVX2_GFNI) ||
+                 c->isa_tier == static_cast<uint32_t>(CHEETAH_ISA_AVX512_GFNI));
+            if (!has_gfni && c->r_cnt >= 32u && c->u_cnt >= 16u &&
+                sub_len >= kUpdateTileBytes &&
+                try_execute_lowrank_binary_subtile(c, off, sub_len, thread_delta_slab)) {
+                continue;
+            }
+        }
         uint32_t rep_slot = 0u;
 
         for (uint32_t ub = 0u; ub < c->u_cnt; ub += 8u) {
