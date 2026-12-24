@@ -67,6 +67,29 @@ export declare const CHEETAH_CORRECT_FLAGS: {
   readonly PREVALIDATED: 128;
 };
 
+export declare const CHEETAH_SCRUB_FLAGS: {
+  readonly NONE: 0;
+  readonly VERIFY_ONLY: 1;
+  readonly DATA_ONLY: 2;
+  readonly ALLOW_UNVERIFIED_R_PROMOTION: 4;
+};
+
+export declare const CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES = 4096;
+export declare const CHEETAH_SCRUB_MIN_BLOCK_BYTES = 64;
+
+export interface CheetahScrubResult {
+  status: number;
+  blocksTotal: number;
+  blocksVerifiedClean: number;
+  blocksHealed: number;
+  tagsRegenerated: number;
+  uncorrectableBlocks: number;
+  bytesRewritten: bigint;
+  culpritShardMaskLo: bigint;
+  culpritShardCount: number;
+  witnessMode: number;
+}
+
 export declare const CHEETAH_ALIGNMENT = 64;
 
 export interface CheetahStripeOptions {
@@ -145,5 +168,13 @@ export declare class CheetahStripeSession {
   locate(hasErasures?: boolean): CheetahErrorResult;
   correct(flags?: number, hasErasures?: boolean): CheetahErrorResult;
   updateParity(updates: CheetahParityUpdateInput[]): void;
+  scrubScratchBytes(blockBytes?: number, flags?: number): number;
+  witnessGenerate(stripeId?: bigint | number, blockBytes?: number): Uint8Array;
+  scrubExtents(
+    stripeId?: bigint | number,
+    tagsInOut?: Uint8Array | null,
+    flags?: number,
+    blockBytes?: number
+  ): CheetahScrubResult;
   destroy(): void;
 }

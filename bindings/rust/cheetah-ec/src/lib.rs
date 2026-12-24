@@ -51,6 +51,20 @@ pub const CORRECT_ALL: u32 = sys::CHEETAH_CORRECT_ALL;
 pub const CORRECT_COLLABORATIVE_IRS: u32 = sys::CHEETAH_CORRECT_COLLABORATIVE_IRS;
 pub const FLAG_PREVALIDATED: u32 = sys::CHEETAH_FLAG_PREVALIDATED;
 
+// Sub-block witness & beyond-floor(R/2) scrub constants (`include/cheetah/scrub.h`, `CHEETAH_2.1`).
+pub const SCRUB_DEFAULT_BLOCK_BYTES: usize = sys::CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES;
+pub const SCRUB_MIN_BLOCK_BYTES: usize = sys::CHEETAH_SCRUB_MIN_BLOCK_BYTES;
+pub const SCRUB_MAX_BLOCK_BYTES: usize = sys::CHEETAH_SCRUB_MAX_BLOCK_BYTES;
+pub const SCRUB_VERIFY_ONLY: u32 = sys::CHEETAH_SCRUB_VERIFY_ONLY;
+pub const SCRUB_DATA_ONLY: u32 = sys::CHEETAH_SCRUB_DATA_ONLY;
+pub const SCRUB_ALLOW_UNVERIFIED_R_PROMOTION: u32 = sys::CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION;
+
+/// 16-byte domain-separated sub-block witness tag (`CheetahWitness128`).
+pub type Witness128 = sys::CheetahWitness128;
+
+/// Sub-block scrub audit & repair report (`CheetahScrubReport`).
+pub type ScrubReport = sys::CheetahScrubReport;
+
 /// Error codes mapped 1-to-1 from `CHEETAH_2.0` `CheetahResult`.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Error {
@@ -774,6 +788,36 @@ impl Scratch {
         Ok(sc)
     }
 
+    /// Pre-allocate scratch for [`Plan::scrub_extents`] at `(shard_bytes, block_bytes, flags)`.
+    pub fn for_plan_scrub(
+        plan: &Plan,
+        shard_bytes: usize,
+        block_bytes: usize,
+        flags: u32,
+    ) -> Result<Self, Error> {
+        let mut sc = Self::new();
+        sc.ensure_for_scrub(plan, shard_bytes, block_bytes, flags)?;
+        Ok(sc)
+    }
+
+    /// Ensure this [`Scratch`] has sufficient workspace and staging capacity for [`Plan::scrub_extents`].
+    pub fn ensure_for_scrub(
+        &mut self,
+        plan: &Plan,
+        shard_bytes: usize,
+        block_bytes: usize,
+        flags: u32,
+    ) -> Result<(), Error> {
+        let ws_bytes = plan.scrub_scratch_bytes(shard_bytes, block_bytes, flags)?;
+        let n = plan.total_count() as usize;
+        if ws_bytes > 0 {
+            self.workspace.ensure_uninit(ws_bytes)?;
+        }
+        reserve_vec_min(&mut self.const_ptrs_a, n);
+        reserve_vec_min(&mut self.mut_ptrs_a, n);
+        Ok(())
+    }
+
     /// Ensure this [`Scratch`] has sufficient C workspace and Rust descriptor staging capacity for
     /// all operations on `plan` at `shard_bytes` (including up to `plan.original_count()` updates).
     pub fn ensure_for(&mut self, plan: &Plan, shard_bytes: usize) -> Result<(), Error> {
@@ -896,6 +940,11 @@ impl Plan {
     }
 
     #[inline]
+    pub fn total_count(&self) -> u32 {
+        self.k + self.r
+    }
+
+    #[inline]
     pub fn total_shards(&self) -> usize {
         (self.k as usize) + (self.r as usize)
     }
@@ -958,48 +1007,7 @@ impl Plan {
         Ok(out)
     }
 
-    /// Systematic encode: read `K` `data` shards and write `R` `parity` shards.
-    pub fn encode<D: AsRef<[u8]>, P: AsMut<[u8]>>(
-        &self,
-        data: &[D],
-        parity: &mut [P],
-        scratch: &mut Scratch,
-    ) -> Result<(), Error> {
-        let k = self.k as usize;
-        let r = self.r as usize;
-        if data.len() != k || parity.len() != r {
-            return Err(Error::InvalidCounts);
-        }
-
-        scratch.clear_transient();
-        let mut shard_len: Option<usize> = None;
-        for d in data {
-            // Bind `as_ref()` once per element for both length validation and FFI pointer extraction.
-            let sl = d.as_ref();
-            if let Some(s) = shard_len {
-                if sl.len() != s {
-                    scratch.clear_transient();
-                    return Err(Error::InvalidSize);
-                }
-            } else {
-                if let Err(e) = self.validate_shard_len(sl.len()) {
-                    scratch.clear_transient();
-                    return Err(e);
-                }
-                shard_len = Some(sl.len());
-            }
-            scratch.const_ptrs_a.push(sl.as_ptr().cast());
-        }
-        let s = shard_len.ok_or(Error::InvalidCounts)?;
-        for p in parity.iter_mut() {
-            let sl = p.as_mut();
-            if sl.len() != s {
-                scratch.clear_transient();
-                return Err(Error::InvalidSize);
-            }
-            scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
-        }
-
+    fn encode_staged(&self, s: usize, scratch: &mut Scratch) -> Result<(), Error> {
         let req_ws = match self.scratch_bytes(s, OP_ENCODE, 0) {
             Ok(v) => v,
             Err(e) => {
@@ -1014,7 +1022,7 @@ impl Plan {
                 return Err(e);
             }
         };
-        let par_ptr = if r == 0 {
+        let par_ptr = if self.r == 0 {
             ptr::null()
         } else {
             scratch.mut_ptrs_a.as_ptr()
@@ -1033,24 +1041,37 @@ impl Plan {
         Error::from_raw(rc)
     }
 
-    /// Systematic encode when inputs are held as `&mut [D]` (`split_at_mut`).
-    pub fn encode_mut_inputs<D: AsMut<[u8]>, P: AsMut<[u8]>>(
+    fn stage_encode_parity<P: AsMut<[u8]>>(
         &self,
-        data: &mut [D],
+        s: usize,
         parity: &mut [P],
         scratch: &mut Scratch,
     ) -> Result<(), Error> {
-        let k = self.k as usize;
-        let r = self.r as usize;
-        if data.len() != k || parity.len() != r {
+        for p in parity.iter_mut() {
+            let sl = p.as_mut();
+            if sl.len() != s {
+                scratch.clear_transient();
+                return Err(Error::InvalidSize);
+            }
+            scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
+        }
+        self.encode_staged(s, scratch)
+    }
+
+    /// Systematic encode: read `K` `data` shards and write `R` `parity` shards.
+    pub fn encode<D: AsRef<[u8]>, P: AsMut<[u8]>>(
+        &self,
+        data: &[D],
+        parity: &mut [P],
+        scratch: &mut Scratch,
+    ) -> Result<(), Error> {
+        if data.len() != self.k as usize || parity.len() != self.r as usize {
             return Err(Error::InvalidCounts);
         }
-
         scratch.clear_transient();
         let mut shard_len: Option<usize> = None;
-        for d in data.iter_mut() {
-            // Bind `as_mut()` once per element for both length validation and FFI pointer extraction.
-            let sl = d.as_mut();
+        for d in data {
+            let sl = d.as_ref();
             if let Some(s) = shard_len {
                 if sl.len() != s {
                     scratch.clear_transient();
@@ -1066,16 +1087,213 @@ impl Plan {
             scratch.const_ptrs_a.push(sl.as_ptr().cast());
         }
         let s = shard_len.ok_or(Error::InvalidCounts)?;
-        for p in parity.iter_mut() {
-            let sl = p.as_mut();
-            if sl.len() != s {
+        self.stage_encode_parity(s, parity, scratch)
+    }
+
+    /// Systematic encode over a split mutable slice `&mut [&mut [u8]]` (`data, parity`).
+    pub fn encode_mut_inputs<D: AsMut<[u8]>, P: AsMut<[u8]>>(
+        &self,
+        data: &mut [D],
+        parity: &mut [P],
+        scratch: &mut Scratch,
+    ) -> Result<(), Error> {
+        if data.len() != self.k as usize || parity.len() != self.r as usize {
+            return Err(Error::InvalidCounts);
+        }
+        scratch.clear_transient();
+        let mut shard_len: Option<usize> = None;
+        for d in data.iter_mut() {
+            let sl: &[u8] = d.as_mut();
+            if let Some(s) = shard_len {
+                if sl.len() != s {
+                    scratch.clear_transient();
+                    return Err(Error::InvalidSize);
+                }
+            } else {
+                if let Err(e) = self.validate_shard_len(sl.len()) {
+                    scratch.clear_transient();
+                    return Err(e);
+                }
+                shard_len = Some(sl.len());
+            }
+            scratch.const_ptrs_a.push(sl.as_ptr().cast());
+        }
+        let s = shard_len.ok_or(Error::InvalidCounts)?;
+        self.stage_encode_parity(s, parity, scratch)
+    }
+
+    /// Exact scratch workspace bytes required by [`Plan::scrub_extents`].
+    pub fn scrub_scratch_bytes(
+        &self,
+        shard_bytes: usize,
+        block_bytes: usize,
+        flags: u32,
+    ) -> Result<usize, Error> {
+        let mut out: usize = 0;
+        let rc = unsafe {
+            sys::cheetah_plan_scrub_scratch_bytes(
+                self.raw.as_ptr(),
+                shard_bytes,
+                block_bytes,
+                flags,
+                &mut out,
+            )
+        };
+        Error::from_raw(rc)?;
+        Ok(out)
+    }
+
+    #[inline]
+    #[allow(clippy::manual_is_multiple_of)]
+    fn validate_scrub_blocks(&self, shard_bytes: usize, block_bytes: usize) -> Result<usize, Error> {
+        self.validate_shard_len(shard_bytes)?;
+        let eff_blk = if block_bytes == 0 {
+            SCRUB_DEFAULT_BLOCK_BYTES
+        } else {
+            block_bytes
+        };
+        if eff_blk < SCRUB_MIN_BLOCK_BYTES
+            || eff_blk > SCRUB_MAX_BLOCK_BYTES
+            || (eff_blk & 63) != 0
+            || (shard_bytes % eff_blk) != 0
+        {
+            return Err(Error::InvalidSize);
+        }
+        let num_blocks = shard_bytes / eff_blk;
+        (self.total_count() as usize)
+            .checked_mul(num_blocks)
+            .ok_or(Error::InvalidSize)
+    }
+
+    /// Generate 128-bit domain-separated sub-block witness tags across all `N = K + R` shards.
+    pub fn witness_generate<S: AsRef<[u8]>>(
+        &self,
+        stripe_id: u64,
+        block_bytes: usize,
+        shards: &[S],
+        out_tags: &mut [Witness128],
+        scratch: &mut Scratch,
+    ) -> Result<(), Error> {
+        let n = self.total_count() as usize;
+        if shards.len() != n {
+            return Err(Error::InvalidCounts);
+        }
+        scratch.clear_transient();
+        let mut shard_len: Option<usize> = None;
+        for sh in shards {
+            let sl = sh.as_ref();
+            if let Some(s) = shard_len {
+                if sl.len() != s {
+                    scratch.clear_transient();
+                    return Err(Error::InvalidSize);
+                }
+            } else {
+                shard_len = Some(sl.len());
+            }
+            scratch.const_ptrs_a.push(sl.as_ptr().cast());
+        }
+        let s = shard_len.ok_or(Error::InvalidCounts)?;
+        let total_tags = match self.validate_scrub_blocks(s, block_bytes) {
+            Ok(t) => t,
+            Err(e) => {
                 scratch.clear_transient();
-                return Err(Error::InvalidSize);
+                return Err(e);
+            }
+        };
+        if out_tags.len() < total_tags {
+            scratch.clear_transient();
+            return Err(Error::InvalidSize);
+        }
+        let rc = unsafe {
+            sys::cheetah_plan_witness_generate(
+                self.raw.as_ptr(),
+                stripe_id,
+                s,
+                block_bytes,
+                scratch.const_ptrs_a.as_ptr(),
+                out_tags.as_mut_ptr(),
+                ptr::null_mut(),
+                0,
+            )
+        };
+        scratch.clear_transient();
+        Error::from_raw(rc)
+    }
+
+    /// Scrub and heal sub-block silent bit-rot across all `N = K + R` shards (Mode A with witness
+    /// `tags_inout = Some(...)`, or Mode B witness-free 2-pass scrub with `tags_inout = None`).
+    /// On uncorrectable blocks, returns `Err(Error::Uncorrectable)`; use [`Plan::scrub_extents_with_report`]
+    /// to inspect the partial [`ScrubReport`] alongside `Error::Uncorrectable`.
+    pub fn scrub_extents<S: AsMut<[u8]>>(
+        &self,
+        stripe_id: u64,
+        block_bytes: usize,
+        shards: &mut [S],
+        tags_inout: Option<&mut [Witness128]>,
+        flags: u32,
+        scratch: &mut Scratch,
+    ) -> Result<ScrubReport, Error> {
+        let mut rep = ScrubReport::default();
+        self.scrub_extents_with_report(
+            stripe_id,
+            block_bytes,
+            shards,
+            tags_inout,
+            flags,
+            &mut rep,
+            scratch,
+        )?;
+        Ok(rep)
+    }
+
+    /// Like [`Plan::scrub_extents`], populating `out_report` even when returning `Err(Error::Uncorrectable)`.
+    pub fn scrub_extents_with_report<S: AsMut<[u8]>>(
+        &self,
+        stripe_id: u64,
+        block_bytes: usize,
+        shards: &mut [S],
+        tags_inout: Option<&mut [Witness128]>,
+        flags: u32,
+        out_report: &mut ScrubReport,
+        scratch: &mut Scratch,
+    ) -> Result<(), Error> {
+        let n = self.total_count() as usize;
+        if shards.len() != n {
+            return Err(Error::InvalidCounts);
+        }
+        scratch.clear_transient();
+        let mut shard_len: Option<usize> = None;
+        for sh in shards.iter_mut() {
+            let sl = sh.as_mut();
+            if let Some(s) = shard_len {
+                if sl.len() != s {
+                    scratch.clear_transient();
+                    return Err(Error::InvalidSize);
+                }
+            } else {
+                shard_len = Some(sl.len());
             }
             scratch.mut_ptrs_a.push(sl.as_mut_ptr().cast());
         }
-
-        let req_ws = match self.scratch_bytes(s, OP_ENCODE, 0) {
+        let s = shard_len.ok_or(Error::InvalidCounts)?;
+        let total_tags = match self.validate_scrub_blocks(s, block_bytes) {
+            Ok(t) => t,
+            Err(e) => {
+                scratch.clear_transient();
+                return Err(e);
+            }
+        };
+        let tags_ptr = match tags_inout {
+            Some(tags) => {
+                if tags.len() < total_tags {
+                    scratch.clear_transient();
+                    return Err(Error::InvalidSize);
+                }
+                tags.as_mut_ptr()
+            }
+            None => ptr::null_mut(),
+        };
+        let req_ws = match self.scrub_scratch_bytes(s, block_bytes, flags) {
             Ok(v) => v,
             Err(e) => {
                 scratch.clear_transient();
@@ -1089,17 +1307,17 @@ impl Plan {
                 return Err(e);
             }
         };
-        let par_ptr = if r == 0 {
-            ptr::null()
-        } else {
-            scratch.mut_ptrs_a.as_ptr()
-        };
+        *out_report = ScrubReport::default();
         let rc = unsafe {
-            sys::cheetah_plan_encode(
+            sys::cheetah_plan_scrub_extents(
                 self.raw.as_ptr(),
+                stripe_id,
                 s,
-                scratch.const_ptrs_a.as_ptr(),
-                par_ptr,
+                block_bytes,
+                scratch.mut_ptrs_a.as_ptr(),
+                tags_ptr,
+                flags,
+                out_report,
                 ws_ptr,
                 ws_len,
             )
@@ -2960,5 +3178,46 @@ mod tests {
                 .expect_err("WasmSimd128 must reject on native non-WASM host");
             assert_eq!(err, Error::PlatformUnsupported);
         }
+    }
+
+    #[test]
+    fn test_subblock_witness_and_scrub_extents() {
+        let k = 6usize;
+        let r = 3usize;
+        let n = k + r;
+        let s = 512usize;
+        let blk = 128usize;
+        let num_blocks = s / blk;
+        let plan = Plan::new(k as u32, r as u32).unwrap();
+        let mut scratch = Scratch::for_plan(&plan, s).unwrap();
+        scratch.ensure_for_scrub(&plan, s, blk, 0).unwrap();
+
+        let mut shards: Vec<Vec<u8>> = (0..n)
+            .map(|i| (0..s).map(|b| ((i * 37 + b * 13 + 7) & 0xFF) as u8).collect())
+            .collect();
+        {
+            let (data_part, par_part) = shards.split_at_mut(k);
+            plan.encode_mut_inputs(data_part, par_part, &mut scratch).unwrap();
+        }
+        let orig = shards.clone();
+        let mut tags = vec![Witness128::default(); n * num_blocks];
+        plan.witness_generate(0xCAFE_BABE_1234_5678, blk, &shards, &mut tags, &mut scratch)
+            .unwrap();
+        let orig_tags = tags.clone();
+
+        // Corrupt R = 3 shards on block 1 (2 data + 1 tag) -> Mode A heals beyond floor(R/2) = 1!
+        shards[0][blk + 5] ^= 0xA5;
+        shards[3][blk + 61] ^= 0x5A;
+        tags[7 * num_blocks + 1].bytes[0] ^= 0x01;
+        let rep = plan
+            .scrub_extents(0xCAFE_BABE_1234_5678, blk, &mut shards, Some(&mut tags), 0, &mut scratch)
+            .unwrap();
+        assert_eq!(rep.blocks_total, num_blocks);
+        assert_eq!(rep.blocks_healed, 1);
+        assert_eq!(rep.uncorrectable_blocks, 0);
+        assert_eq!(rep.tags_regenerated, 1);
+        assert_eq!(rep.witness_mode, 1);
+        assert_eq!(shards, orig);
+        assert_eq!(tags, orig_tags);
     }
 }

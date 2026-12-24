@@ -27,6 +27,9 @@ HAS_SHARD_EC: bool
 MAX_SHARDS: int
 ALIGNMENT: int
 SPIN_HOLD_OFF: int
+SCRUB_DEFAULT_BLOCK_BYTES: int
+SCRUB_MIN_BLOCK_BYTES: int
+SCRUB_MAX_BLOCK_BYTES: int
 
 class CheetahError(RuntimeError):
     code: int
@@ -135,6 +138,24 @@ class CorrectFlags(IntFlag):
     ALL = 1
     COLLABORATIVE_IRS = 4
     PREVALIDATED = 128
+
+class ScrubFlags(IntFlag):
+    NONE = 0
+    VERIFY_ONLY = 1
+    DATA_ONLY = 2
+    ALLOW_UNVERIFIED_R_PROMOTION = 4
+
+@dataclass(frozen=True)
+class ScrubReport:
+    blocks_total: int
+    blocks_verified_clean: int
+    blocks_healed: int
+    tags_regenerated: int
+    uncorrectable_blocks: int
+    bytes_rewritten: int
+    culprit_shard_mask_lo: int
+    culprit_shard_count: int
+    witness_mode: int
 
 @dataclass(frozen=True)
 class ErrorReport:
@@ -378,5 +399,42 @@ class Plan:
         *,
         workspace: _WorkspaceArg = None,
     ) -> None: ...
+    def scrub_scratch_bytes(
+        self,
+        shard_bytes: int,
+        *,
+        block_bytes: int = 0,
+        flags: Union[ScrubFlags, int] = ScrubFlags.NONE,
+    ) -> int: ...
+    @overload
+    def witness_generate(
+        self,
+        stripe_id: int,
+        shards: Sequence[ReadableBuffer],
+        *,
+        block_bytes: int = 0,
+        out_tags: None = None,
+        workspace: _WorkspaceArg = None,
+    ) -> bytes: ...
+    @overload
+    def witness_generate(
+        self,
+        stripe_id: int,
+        shards: Sequence[ReadableBuffer],
+        *,
+        block_bytes: int = 0,
+        out_tags: WritableBuffer,
+        workspace: _WorkspaceArg = None,
+    ) -> None: ...
+    def scrub_extents(
+        self,
+        stripe_id: int,
+        shards: Sequence[Union[ReadableBuffer, WritableBuffer]],
+        tags_inout: Optional[Union[ReadableBuffer, WritableBuffer]] = None,
+        *,
+        block_bytes: int = 0,
+        flags: Union[ScrubFlags, int] = ScrubFlags.NONE,
+        workspace: _WorkspaceArg = None,
+    ) -> ScrubReport: ...
 
 Codec = Plan

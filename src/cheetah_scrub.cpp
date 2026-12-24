@@ -6,7 +6,7 @@
     Orchestrator (`CHEETAH_2.1`, strict baseline ISA tier):
       - 0 non-baseline SIMD instructions (compiled with baseline flags on all platforms).
       - 0 hot-path heap allocations (100% caller-owned 64B-aligned workspace).
-      - Direct enum-switched leaf dispatch (0 indirect function-pointer sites for static stack audit).
+      - Direct enum-switched leaf dispatch (0 indirect function-pointer sites in this TU).
       - Portable FIPS-197 Rijndael AESENC round oracle bit-for-bit identical to AES-NI, VAES, and
         ARMv8 FEAT_AES.
 */
@@ -47,8 +47,6 @@ using cheetah_core::checked_add_sz;
 using cheetah_core::checked_align64_sz;
 using cheetah_core::checked_mul_sz;
 using cheetah_core::CodecStatus;
-using cheetah_core::CodecWorkspace;
-using cheetah_core::DecodeMode;
 using cheetah_core::IErasureCodec;
 using cheetah_core::kWorkspaceOverflow;
 using cheetah_core::overlap::ByteSpan;
@@ -60,13 +58,29 @@ using cheetah_core::overlap::spans_overlap;
 using cheetah_internal::scrub::kWitnessRk;
 using cheetah_internal::scrub::PlanScrubView;
 using cheetah_internal::scrub::ScrubPoolLease;
+using cheetah_internal::scrub::scrub_decode_block;
 using cheetah_internal::scrub::scrub_inspect_plan;
 using cheetah_internal::scrub::scrub_plan_overlaps;
 using cheetah_internal::scrub::witness_domain_words;
 using cheetah_internal::scrub::WitnessIsa;
 
-inline constexpr uint32_t kKnownScrubFlags =
-    static_cast<uint32_t>(CHEETAH_SCRUB_VERIFY_ONLY | CHEETAH_SCRUB_DATA_ONLY);
+inline constexpr uint32_t kKnownScrubFlags = static_cast<uint32_t>(
+    CHEETAH_SCRUB_VERIFY_ONLY | CHEETAH_SCRUB_DATA_ONLY |
+    CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION);
+
+/* Baseline-safe SWAR bit operations (0 <bit> COMDATs, 0 POPCNT/TZCNT/BMI leaks). */
+inline constexpr uint32_t swar_popcount64(uint64_t x) noexcept {
+    x -= (x >> 1u) & 0x5555555555555555ULL;
+    x = (x & 0x3333333333333333ULL) + ((x >> 2u) & 0x3333333333333333ULL);
+    x = (x + (x >> 4u)) & 0x0F0F0F0F0F0F0F0FULL;
+    return static_cast<uint32_t>((x * 0x0101010101010101ULL) >> 56u);
+}
+
+inline constexpr uint32_t swar_ctz64(uint64_t x) noexcept {
+    /* Precondition: x != 0 */
+    const uint64_t lsb = x & (uint64_t{0u} - x);
+    return swar_popcount64(lsb - 1u);
+}
 
 /* Standard FIPS-197 Rijndael S-Box (256 bytes .rodata). */
 alignas(64) constexpr uint8_t kAesSbox[256] = {
@@ -88,18 +102,35 @@ alignas(64) constexpr uint8_t kAesSbox[256] = {
     0x8cu,0xa1u,0x89u,0x0du,0xbfu,0xe6u,0x42u,0x68u,0x41u,0x99u,0x2du,0x0fu,0xb0u,0x54u,0xbbu,0x16u
 };
 
-inline constexpr uint8_t aes_xtime(uint8_t b) noexcept {
-    return static_cast<uint8_t>((static_cast<uint32_t>(b) << 1u) ^
-                                ((static_cast<uint32_t>(b) >> 7u) * 0x1Bu));
+inline constexpr uint8_t aes_xtime(uint8_t x) noexcept {
+    return static_cast<uint8_t>((x << 1u) ^ (((x >> 7u) & 1u) * 0x1bu));
 }
 
 inline void aesenc_scalar_128(uint8_t state[16], const uint8_t rk[16]) noexcept {
+    const uint8_t s0  = kAesSbox[state[0]];
+    const uint8_t s1  = kAesSbox[state[5]];
+    const uint8_t s2  = kAesSbox[state[10]];
+    const uint8_t s3  = kAesSbox[state[15]];
+    const uint8_t s4  = kAesSbox[state[4]];
+    const uint8_t s5  = kAesSbox[state[9]];
+    const uint8_t s6  = kAesSbox[state[14]];
+    const uint8_t s7  = kAesSbox[state[3]];
+    const uint8_t s8  = kAesSbox[state[8]];
+    const uint8_t s9  = kAesSbox[state[13]];
+    const uint8_t s10 = kAesSbox[state[2]];
+    const uint8_t s11 = kAesSbox[state[7]];
+    const uint8_t s12 = kAesSbox[state[12]];
+    const uint8_t s13 = kAesSbox[state[1]];
+    const uint8_t s14 = kAesSbox[state[6]];
+    const uint8_t s15 = kAesSbox[state[11]];
+
+    const uint8_t sr[16] = {s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15};
     uint8_t out[16];
-    for (unsigned c = 0u; c < 4u; ++c) {
-        const uint8_t t0 = kAesSbox[state[4u * ((c + 0u) & 3u) + 0u]];
-        const uint8_t t1 = kAesSbox[state[4u * ((c + 1u) & 3u) + 1u]];
-        const uint8_t t2 = kAesSbox[state[4u * ((c + 2u) & 3u) + 2u]];
-        const uint8_t t3 = kAesSbox[state[4u * ((c + 3u) & 3u) + 3u]];
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        const uint8_t t0 = sr[4u * c + 0u];
+        const uint8_t t1 = sr[4u * c + 1u];
+        const uint8_t t2 = sr[4u * c + 2u];
+        const uint8_t t3 = sr[4u * c + 3u];
         const uint8_t u  = static_cast<uint8_t>(t0 ^ t1 ^ t2 ^ t3);
         out[4u * c + 0u] = static_cast<uint8_t>(t0 ^ u ^ aes_xtime(static_cast<uint8_t>(t0 ^ t1)) ^ rk[4u * c + 0u]);
         out[4u * c + 1u] = static_cast<uint8_t>(t1 ^ u ^ aes_xtime(static_cast<uint8_t>(t1 ^ t2)) ^ rk[4u * c + 1u]);
@@ -143,9 +174,11 @@ inline CheetahResult normalize_and_validate_block_sizes(const PlanScrubView& pv,
                                                         size_t& out_block_bytes,
                                                         size_t& out_num_blocks) noexcept {
 #if SIZE_MAX > 0xFFFFFFFFu
-    constexpr size_t kMaxBuf = static_cast<size_t>(uint64_t{1u} << 40u);
+    constexpr size_t kMaxBuf   = static_cast<size_t>(uint64_t{1u} << 40u);
+    constexpr size_t kMaxBlock = static_cast<size_t>(uint64_t{1u} << 31u);
 #else
-    constexpr size_t kMaxBuf = size_t{1u} << 30u;
+    constexpr size_t kMaxBuf   = size_t{1u} << 30u;
+    constexpr size_t kMaxBlock = size_t{1u} << 30u;
 #endif
     if (shard_bytes == 0u || shard_bytes > kMaxBuf) {
         return CHEETAH_INVALID_SIZE;
@@ -155,7 +188,7 @@ inline CheetahResult normalize_and_validate_block_sizes(const PlanScrubView& pv,
         return CHEETAH_INVALID_SIZE;
     }
     const size_t blk = (raw_block_bytes == 0u) ? CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES : raw_block_bytes;
-    if (blk < CHEETAH_SCRUB_MIN_BLOCK_BYTES || !is_power_of_two_sz(blk) ||
+    if (blk < CHEETAH_SCRUB_MIN_BLOCK_BYTES || blk > kMaxBlock || !is_power_of_two_sz(blk) ||
         blk > shard_bytes || (shard_bytes % blk) != 0u || (blk % gran) != 0u) {
         return CHEETAH_INVALID_SIZE;
     }
@@ -163,6 +196,14 @@ inline CheetahResult normalize_and_validate_block_sizes(const PlanScrubView& pv,
     out_num_blocks  = shard_bytes / blk;
     return CHEETAH_SUCCESS;
 }
+
+/* Per-LBA 32-byte witness culprit record populated in Step A1 (`0` re-hashes in Step A2!):
+     - When `N <= 256`: `words[0..3]` is an exact 256-bit bad-shard bitmask.
+     - When `N > 256`: `u32[0]` is `n_bad`, and `u32[1..7]` caches up to 7 bad shard indices. */
+struct alignas(32) BlockDirtyRecord {
+    uint64_t words[4];
+};
+static_assert(sizeof(BlockDirtyRecord) == 32u, "BlockDirtyRecord must be 32 bytes");
 
 struct ScrubWorkspaceLayout {
     size_t decode_ws_bytes = 0u;
@@ -173,7 +214,9 @@ struct ScrubWorkspaceLayout {
 
     size_t off_global_suspect = 0u; /* N * sizeof(std::atomic<uint8_t>), 64B-aligned */
     size_t off_block_state    = 0u; /* num_blocks * sizeof(uint8_t), 64B-aligned */
-    size_t off_uptr_scratch   = 0u; /* N * sizeof(uintptr_t), 64B-aligned (for O(N log N) overlap check) */
+    size_t off_block_dirty    = 0u; /* num_blocks * sizeof(BlockDirtyRecord), 64B-aligned */
+    size_t off_dirty_lbas     = 0u; /* num_blocks * sizeof(size_t), 64B-aligned */
+    size_t off_uptr_scratch   = 0u; /* N * sizeof(uintptr_t), 64B-aligned */
     size_t off_workers_base   = 0u;
 
     /* Per-worker sub-offsets inside `worker_stride`: */
@@ -186,12 +229,14 @@ struct ScrubWorkspaceLayout {
     size_t worker_stride      = 0u;
 
     uint32_t max_workers      = 1u;
+    uint32_t heal_workers     = 1u;
     size_t   total_bytes      = 0u;
 };
 
 bool compute_scrub_workspace_layout(const PlanScrubView& pv,
                                     size_t block_bytes,
                                     size_t num_blocks,
+                                    uint32_t scrub_flags,
                                     ScrubWorkspaceLayout& L) noexcept {
     static_assert(sizeof(std::atomic<uint8_t>) == sizeof(uint8_t),
                   "std::atomic<uint8_t> must be lock-free 1-byte layout");
@@ -232,6 +277,18 @@ bool compute_scrub_workspace_layout(const PlanScrubView& pv,
 
     L.off_block_state = cur;
     if (!checked_align64_sz(num_blocks, al) || !checked_add_sz(cur, al, cur)) return false;
+
+    L.off_block_dirty = cur;
+    if (!checked_mul_sz(num_blocks, sizeof(BlockDirtyRecord), sz) ||
+        !checked_align64_sz(sz, al) || !checked_add_sz(cur, al, cur)) {
+        return false;
+    }
+
+    L.off_dirty_lbas = cur;
+    if (!checked_mul_sz(num_blocks, sizeof(size_t), sz) ||
+        !checked_align64_sz(sz, al) || !checked_add_sz(cur, al, cur)) {
+        return false;
+    }
 
     L.off_uptr_scratch = cur;
     if (!checked_mul_sz(static_cast<size_t>(pv.N), sizeof(uintptr_t), sz) ||
@@ -276,38 +333,36 @@ bool compute_scrub_workspace_layout(const PlanScrubView& pv,
         std::min<size_t>(std::max<size_t>(1u, pv.num_threads), std::max<size_t>(1u, num_blocks)));
     L.max_workers = eff_w;
 
-    /* Codec workspace frame is used strictly by the caller thread (workers run zero-scratch
-       leaf witness hashing or internal codec tile pools), saving (eff_w - 1)x workspace RAM! */
-    if (!checked_add_sz(L.off_workers_base, L.worker_stride, L.total_bytes)) {
+    /* For sub-32 KiB LBA blocks (e.g. 4 KiB NVMe sectors) when healing in place, allocate up to
+       `min(eff_w, 16)` independent per-worker decode/verify frames so dirty LBAs heal in parallel
+       across cores (`< 512 KiB` at 8T, 4 KiB, R=4). Under `CHEETAH_SCRUB_VERIFY_ONLY` or large
+       `>= 32 KiB` blocks (which parallelize inside `blk_pool`), keep 1 frame to minimize RAM. */
+    const bool verify_only = (scrub_flags & CHEETAH_SCRUB_VERIFY_ONLY) != 0u;
+    const uint32_t heal_w = (!verify_only && block_bytes < size_t{32768u})
+                                ? std::min<uint32_t>(eff_w, 16u)
+                                : 1u;
+    L.heal_workers = heal_w;
+
+    size_t all_workers_bytes = 0u;
+    if (!checked_mul_sz(L.worker_stride, static_cast<size_t>(heal_w), all_workers_bytes) ||
+        !checked_add_sz(L.off_workers_base, all_workers_bytes, L.total_bytes)) {
         return false;
     }
     return true;
 }
 
-struct NonOwningCodecWs {
-    CodecWorkspace ws;
-    NonOwningCodecWs(uint8_t* ptr, size_t len) noexcept {
-        ws.storage.ptr  = ptr;
-        ws.storage.size = len;
-    }
-    ~NonOwningCodecWs() noexcept {
-        ws.storage.ptr  = nullptr;
-        ws.storage.size = 0u;
-    }
-};
-
 }  // namespace
 
 extern "C" void cheetah_scrub_witness_blocks_scalar(uint64_t stripe_id,
                                                     uint32_t shard_idx,
-                                                    const uint8_t* shard_base,
+                                                    const uint8_t* data_base,
                                                     size_t block_lo,
                                                     size_t block_count,
                                                     size_t block_bytes,
                                                     CheetahWitness128* out_tags) noexcept {
     for (size_t i = 0u; i < block_count; ++i) {
         const size_t b = block_lo + i;
-        const uint8_t* ptr = shard_base + b * block_bytes;
+        const uint8_t* ptr = data_base + i * block_bytes;
 
         uint8_t acc[4][16];
         for (uint32_t l = 0u; l < 4u; ++l) {
@@ -358,19 +413,19 @@ bool witness_isa_is_available(WitnessIsa isa) noexcept {
         case WitnessIsa::Scalar:
             return true;
         case WitnessIsa::Aesni:
-#if defined(CHEETAH_HAS_X86_AESNI)
+#if defined(CHEETAH_HAS_X86_AESNI) && (defined(__x86_64__) || defined(_M_X64))
             return cheetah_internal::x86_has_aesni();
 #else
             return false;
 #endif
         case WitnessIsa::Vaes:
-#if defined(CHEETAH_HAS_X86_VAES)
+#if defined(CHEETAH_HAS_X86_VAES) && (defined(__x86_64__) || defined(_M_X64))
             return cheetah_internal::x86_has_vaes();
 #else
             return false;
 #endif
         case WitnessIsa::Arm64Aes:
-#if defined(CHEETAH_HAS_ARM64_AES)
+#if defined(CHEETAH_HAS_ARM64_AES) && (defined(__aarch64__) || defined(_M_ARM64))
             return cheetah_internal::arm64_has_aes();
 #else
             return false;
@@ -379,17 +434,74 @@ bool witness_isa_is_available(WitnessIsa isa) noexcept {
     return false;
 }
 
-WitnessIsa detect_best_witness_isa() noexcept {
-#if defined(CHEETAH_HAS_X86_VAES)
-    if (cheetah_internal::x86_has_vaes()) return WitnessIsa::Vaes;
+WitnessIsa detect_best_witness_isa(CheetahCpuIsa plan_isa) noexcept {
+    if (plan_isa == CHEETAH_ISA_SCALAR || plan_isa == CHEETAH_ISA_WASM_SIMD128) {
+        return WitnessIsa::Scalar;
+    }
+#if defined(CHEETAH_HAS_X86_VAES) && (defined(__x86_64__) || defined(_M_X64))
+    const bool allow_vaes = (plan_isa == CHEETAH_ISA_AUTO ||
+                             plan_isa == CHEETAH_ISA_AVX512 ||
+                             plan_isa == CHEETAH_ISA_AVX512_GFNI);
+    if (allow_vaes && cheetah_internal::x86_has_vaes()) {
+        return WitnessIsa::Vaes;
+    }
 #endif
-#if defined(CHEETAH_HAS_X86_AESNI)
-    if (cheetah_internal::x86_has_aesni()) return WitnessIsa::Aesni;
+#if defined(CHEETAH_HAS_X86_AESNI) && (defined(__x86_64__) || defined(_M_X64))
+    const bool allow_aesni = (plan_isa == CHEETAH_ISA_AUTO ||
+                              plan_isa == CHEETAH_ISA_SSSE3 ||
+                              plan_isa == CHEETAH_ISA_AVX2 ||
+                              plan_isa == CHEETAH_ISA_AVX2_GFNI ||
+                              plan_isa == CHEETAH_ISA_AVX512 ||
+                              plan_isa == CHEETAH_ISA_AVX512_GFNI);
+    if (allow_aesni && cheetah_internal::x86_has_aesni()) {
+        return WitnessIsa::Aesni;
+    }
 #endif
-#if defined(CHEETAH_HAS_ARM64_AES)
-    if (cheetah_internal::arm64_has_aes()) return WitnessIsa::Arm64Aes;
+#if defined(CHEETAH_HAS_ARM64_AES) && (defined(__aarch64__) || defined(_M_ARM64))
+    const bool allow_arm_aes = (plan_isa == CHEETAH_ISA_AUTO ||
+                                plan_isa == CHEETAH_ISA_NEON ||
+                                plan_isa == CHEETAH_ISA_NEON_SHA3 ||
+                                plan_isa == CHEETAH_ISA_SVE2);
+    if (allow_arm_aes && cheetah_internal::arm64_has_aes()) {
+        return WitnessIsa::Arm64Aes;
+    }
 #endif
     return WitnessIsa::Scalar;
+}
+
+static inline void dispatch_witness_blocks_raw(WitnessIsa isa,
+                                               uint64_t stripe_id,
+                                               uint32_t shard_idx,
+                                               const uint8_t* data_base,
+                                               size_t block_lo,
+                                               size_t block_count,
+                                               size_t block_bytes,
+                                               CheetahWitness128* out_tags) noexcept {
+    if (block_count == 0u) return;
+    switch (isa) {
+#if defined(CHEETAH_HAS_X86_VAES) && (defined(__x86_64__) || defined(_M_X64))
+        case WitnessIsa::Vaes:
+            cheetah_scrub_witness_blocks_vaes(
+                stripe_id, shard_idx, data_base, block_lo, block_count, block_bytes, out_tags);
+            return;
+#endif
+#if defined(CHEETAH_HAS_X86_AESNI) && (defined(__x86_64__) || defined(_M_X64))
+        case WitnessIsa::Aesni:
+            cheetah_scrub_witness_blocks_aesni(
+                stripe_id, shard_idx, data_base, block_lo, block_count, block_bytes, out_tags);
+            return;
+#endif
+#if defined(CHEETAH_HAS_ARM64_AES) && (defined(__aarch64__) || defined(_M_ARM64))
+        case WitnessIsa::Arm64Aes:
+            cheetah_scrub_witness_blocks_arm64_aes(
+                stripe_id, shard_idx, data_base, block_lo, block_count, block_bytes, out_tags);
+            return;
+#endif
+        default:
+            cheetah_scrub_witness_blocks_scalar(
+                stripe_id, shard_idx, data_base, block_lo, block_count, block_bytes, out_tags);
+            return;
+    }
 }
 
 void compute_witness_blocks_for_isa(WitnessIsa isa,
@@ -400,30 +512,21 @@ void compute_witness_blocks_for_isa(WitnessIsa isa,
                                     size_t block_count,
                                     size_t block_bytes,
                                     CheetahWitness128* out_tags) noexcept {
-    switch (isa) {
-#if defined(CHEETAH_HAS_X86_VAES)
-        case WitnessIsa::Vaes:
-            cheetah_scrub_witness_blocks_vaes(
-                stripe_id, shard_idx, shard_base, block_lo, block_count, block_bytes, out_tags);
-            return;
-#endif
-#if defined(CHEETAH_HAS_X86_AESNI)
-        case WitnessIsa::Aesni:
-            cheetah_scrub_witness_blocks_aesni(
-                stripe_id, shard_idx, shard_base, block_lo, block_count, block_bytes, out_tags);
-            return;
-#endif
-#if defined(CHEETAH_HAS_ARM64_AES)
-        case WitnessIsa::Arm64Aes:
-            cheetah_scrub_witness_blocks_arm64_aes(
-                stripe_id, shard_idx, shard_base, block_lo, block_count, block_bytes, out_tags);
-            return;
-#endif
-        default:
-            cheetah_scrub_witness_blocks_scalar(
-                stripe_id, shard_idx, shard_base, block_lo, block_count, block_bytes, out_tags);
-            return;
-    }
+    if (block_count == 0u) return;
+    dispatch_witness_blocks_raw(
+        isa, stripe_id, shard_idx, shard_base + block_lo * block_bytes,
+        block_lo, block_count, block_bytes, out_tags);
+}
+
+void compute_witness_single_block_for_isa(WitnessIsa isa,
+                                          uint64_t stripe_id,
+                                          uint32_t shard_idx,
+                                          const uint8_t* single_block_ptr,
+                                          size_t block_idx,
+                                          size_t block_bytes,
+                                          CheetahWitness128* out_tag) noexcept {
+    dispatch_witness_blocks_raw(
+        isa, stripe_id, shard_idx, single_block_ptr, block_idx, 1u, block_bytes, out_tag);
 }
 
 }  // namespace cheetah_internal::scrub
@@ -435,7 +538,11 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_scratch_bytes(const CheetahPlan*
                                                               size_t block_bytes,
                                                               uint32_t scrub_flags,
                                                               size_t* out_bytes) {
-    if (!plan || !out_bytes || (scrub_flags & ~kKnownScrubFlags) != 0u) {
+    if (!out_bytes) {
+        return CHEETAH_INVALID_ARGUMENT;
+    }
+    *out_bytes = 0u;
+    if (!plan || (scrub_flags & ~kKnownScrubFlags) != 0u) {
         return CHEETAH_INVALID_ARGUMENT;
     }
     PlanScrubView pv{};
@@ -452,7 +559,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_scratch_bytes(const CheetahPlan*
         return sz_rc;
     }
     ScrubWorkspaceLayout L{};
-    if (!compute_scrub_workspace_layout(pv, blk, num_blocks, L)) {
+    if (!compute_scrub_workspace_layout(pv, blk, num_blocks, scrub_flags, L)) {
         return CHEETAH_INVALID_SIZE;
     }
     *out_bytes = L.total_bytes;
@@ -505,15 +612,15 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_witness_generate(const CheetahPlan* pl
         return CHEETAH_INVALID_ARGUMENT;
     }
     const ByteSpan tags_span = make_span(out_tags, tags_bytes);
-    const ByteSpan ws_span =
-        (workspace && workspace_bytes > 0u) ? make_span(workspace, workspace_bytes) : ByteSpan{};
+    const bool has_ws = (workspace != nullptr && workspace_bytes > 0u);
+    const ByteSpan ws_span = has_ws ? make_span(workspace, workspace_bytes) : ByteSpan{};
 
     if (scrub_plan_overlaps(plan, tags_span) ||
         scrub_plan_overlaps(plan, shards_tbl_span) ||
-        scrub_plan_overlaps(plan, ws_span) ||
         spans_overlap(tags_span, shards_tbl_span) ||
-        spans_overlap(tags_span, ws_span) ||
-        spans_overlap(shards_tbl_span, ws_span)) {
+        (has_ws && (scrub_plan_overlaps(plan, ws_span) ||
+                    spans_overlap(tags_span, ws_span) ||
+                    spans_overlap(shards_tbl_span, ws_span)))) {
         return CHEETAH_INVALID_ARGUMENT;
     }
 
@@ -527,12 +634,12 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_witness_generate(const CheetahPlan* pl
             return CHEETAH_BAD_ALIGNMENT;
         }
         const ByteSpan sp = make_span(p, shard_bytes);
-        if (spans_overlap(sp, tags_span) || spans_overlap(sp, ws_span)) {
+        if (spans_overlap(sp, tags_span) || (has_ws && spans_overlap(sp, ws_span))) {
             return CHEETAH_INVALID_ARGUMENT;
         }
     }
 
-    const WitnessIsa wisa = cheetah_internal::scrub::detect_best_witness_isa();
+    const WitnessIsa wisa = cheetah_internal::scrub::detect_best_witness_isa(pv.resolved_isa);
     struct GenCtx {
         WitnessIsa isa;
         uint64_t stripe_id;
@@ -543,9 +650,6 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_witness_generate(const CheetahPlan* pl
         CheetahWitness128* out_tags;
     } ctx{wisa, stripe_id, pv.N, num_blocks, blk, shards, out_tags};
 
-    /* Parallelize over the `N * num_blocks` total sub-blocks or over `num_blocks` LBA stripes!
-       Striping over `num_blocks` keeps per-drive tag writes cache-line disjoint when block chunks
-       are multiples of 4 tags (64 B)! */
     const uint32_t max_w = static_cast<uint32_t>(
         std::min<size_t>(std::max<size_t>(1u, pv.num_threads), num_blocks));
     auto gen_chunk = [&ctx](uint32_t, size_t lo, size_t hi) noexcept {
@@ -612,7 +716,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_extents(const CheetahPlan* plan,
     }
 
     ScrubWorkspaceLayout L{};
-    if (!compute_scrub_workspace_layout(pv, blk, num_blocks, L)) {
+    if (!compute_scrub_workspace_layout(pv, blk, num_blocks, scrub_flags, L)) {
         return CHEETAH_INVALID_SIZE;
     }
     if (!tags_inout && !L.locate_supported) {
@@ -687,14 +791,16 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_extents(const CheetahPlan* plan,
         suspect_atoms[j].store(uint8_t{0u}, std::memory_order_relaxed);
     }
     uint8_t* block_state = ws_bytes + L.off_block_state;
-    std::memset(block_state, 0, num_blocks);
+    auto* block_dirty    = reinterpret_cast<BlockDirtyRecord*>(ws_bytes + L.off_block_dirty);
+    size_t* dirty_lbas   = reinterpret_cast<size_t*>(ws_bytes + L.off_dirty_lbas);
 
     size_t out_clean = 0u, out_healed = 0u, out_tags = 0u, out_uncorr = 0u;
     uint64_t out_rewritten = 0u;
 
-    const bool verify_only = (scrub_flags & CHEETAH_SCRUB_VERIFY_ONLY) != 0u;
-    const bool data_only   = (scrub_flags & CHEETAH_SCRUB_DATA_ONLY) != 0u;
-    const WitnessIsa wisa  = cheetah_internal::scrub::detect_best_witness_isa();
+    const bool verify_only   = (scrub_flags & CHEETAH_SCRUB_VERIFY_ONLY) != 0u;
+    const bool data_only     = (scrub_flags & CHEETAH_SCRUB_DATA_ONLY) != 0u;
+    const bool allow_r_promo = (scrub_flags & CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION) != 0u;
+    const WitnessIsa wisa    = cheetah_internal::scrub::detect_best_witness_isa(pv.resolved_isa);
 
     /* Helper: verify a contiguous clean sub-block span [span_lo, span_hi) in ONE SIMD/MT call
        whenever workspace covers `(span_hi - span_lo) * blk`, falling back cleanly if dirty. */
@@ -737,10 +843,10 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_extents(const CheetahPlan* plan,
     if (tags_inout != nullptr) {
         /* ====================================================================
          * MODE A: 128-Bit Sub-Block Witness Mode (Heals up to e_data + e_tag <= R)
-         *   Step A1: Multi-core leaf witness tag scan across [0, num_blocks) on PinnedThreadPool
-         *            (zero virtual codec calls inside worker_loop => < 700 B worker stack!).
+         *   Step A1: Multi-core leaf witness tag scan across [0, num_blocks), caching exact
+         *            per-LBA culprit bitmasks/lists (`0` redundant witness re-hashes in Step A2).
          *   Step A2: Contiguous-span multi-core parity verification across clean LBA runs +
-         *            targeted sub-block beyond-floor(R/2) erasure healing on dirty LBAs.
+         *            parallel multi-core verified sub-block erasure healing across dirty LBAs.
          * ==================================================================== */
         struct ModeAScanCtx {
             WitnessIsa wisa;
@@ -752,11 +858,18 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_extents(const CheetahPlan* plan,
             const CheetahWitness128* tags;
             std::atomic<uint8_t>* suspect_atoms;
             uint8_t* block_state;
-        } actx{wisa, stripe_id, pv.N, num_blocks, blk, shards_inout, tags_inout, suspect_atoms, block_state};
+            BlockDirtyRecord* block_dirty;
+        } actx{wisa, stripe_id, pv.N, num_blocks, blk, shards_inout, tags_inout,
+               suspect_atoms, block_state, block_dirty};
 
         auto mode_a_witness_scan = [&actx](uint32_t, size_t lo, size_t hi) noexcept {
             if (lo >= hi) return;
+            const size_t slice_cnt = hi - lo;
+            std::memset(actx.block_state + lo, 0, slice_cnt);
+            std::memset(actx.block_dirty + lo, 0, slice_cnt * sizeof(BlockDirtyRecord));
+
             CheetahWitness128 batch[4];
+            const bool use_bitmask = (actx.N <= 256u);
             for (uint32_t j = 0u; j < actx.N; ++j) {
                 const uint8_t* sbase = static_cast<const uint8_t*>(actx.shards[j]);
                 const CheetahWitness128* tbase = actx.tags + static_cast<size_t>(j) * actx.num_blocks;
@@ -769,8 +882,19 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_extents(const CheetahPlan* plan,
                         actx.wisa, actx.stripe_id, j, sbase, b, cnt, actx.block_bytes, batch);
                     for (size_t k = 0u; k < cnt; ++k) {
                         if (std::memcmp(batch[k].bytes, tbase[b + k].bytes, 16u) != 0) {
-                            actx.block_state[b + k] = uint8_t{1u};
+                            const size_t bi = b + k;
+                            actx.block_state[bi] = uint8_t{1u};
                             shard_bad = true;
+                            if (use_bitmask) {
+                                actx.block_dirty[bi].words[j >> 6u] |= (uint64_t{1u} << (j & 63u));
+                            } else {
+                                auto* u32 = reinterpret_cast<uint32_t*>(actx.block_dirty[bi].words);
+                                const uint32_t c = u32[0];
+                                if (c < 7u) {
+                                    u32[1u + c] = j;
+                                }
+                                u32[0] = c + 1u;
+                            }
                         }
                     }
                     b += cnt;
@@ -789,145 +913,320 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_extents(const CheetahPlan* plan,
             return CHEETAH_INTERNAL_ERROR;
         }
 
-        uint8_t* wbase   = ws_bytes + L.off_workers_base;
-        auto** ptrs0     = reinterpret_cast<const void**>(wbase + L.w_off_ptrs0);
-        auto** dec_ptrs  = reinterpret_cast<uint8_t**>(wbase + L.w_off_ptrs1);
-        uint8_t* mask    = wbase + L.w_off_mask;
-        uint32_t* bad_js = reinterpret_cast<uint32_t*>(wbase + L.w_off_err_idx);
-        uint8_t* tmp_blk = wbase + L.w_off_temp_blocks;
-        uint8_t* op_ws   = wbase + L.w_off_codec_ws;
+        uint8_t* wbase0 = ws_bytes + L.off_workers_base;
+        auto** ptrs0_main = reinterpret_cast<const void**>(wbase0 + L.w_off_ptrs0);
+        uint8_t* op_ws_main = wbase0 + L.w_off_codec_ws;
         cheetah_core::PinnedThreadPool* blk_pool = (blk >= 32768u) ? lease_a.ptr : nullptr;
 
+        /* Step A2a: Verify clean contiguous LBA spans in bulk and collect dirty LBA indices. */
+        size_t n_dirty = 0u;
         size_t b = 0u;
         while (b < num_blocks) {
-            if (block_state[b] == 0u) {
-                size_t run_hi = b + 1u;
-                while (run_hi < num_blocks && block_state[run_hi] == 0u) {
-                    ++run_hi;
-                }
-                bool called = false, span_valid_ok = false;
-                if (try_verify_span(b, run_hi, ptrs0, op_ws, lease_a.ptr, called, span_valid_ok) !=
-                    CHEETAH_SUCCESS) {
-                    return CHEETAH_INTERNAL_ERROR;
-                }
-                if (called && span_valid_ok) {
-                    out_clean += (run_hi - b);
-                    b = run_hi;
-                    continue;
-                }
-                /* Pathological fallback: witness tags matched un-encoded parities inside [b, run_hi). */
-                for (size_t sb = b; sb < run_hi; ++sb) {
-                    bool scalled = false, svalid = false;
-                    if (try_verify_span(sb, sb + 1u, ptrs0, op_ws, blk_pool, scalled, svalid) !=
-                        CHEETAH_SUCCESS) {
-                        return CHEETAH_INTERNAL_ERROR;
-                    }
-                    if (svalid) ++out_clean;
-                    else ++out_uncorr;
-                }
+            if (block_state[b] != 0u) {
+                dirty_lbas[n_dirty++] = b;
+                ++b;
+                continue;
+            }
+            size_t run_hi = b + 1u;
+            while (run_hi < num_blocks && block_state[run_hi] == 0u) {
+                ++run_hi;
+            }
+            bool called = false, span_valid_ok = false;
+            if (try_verify_span(b, run_hi, ptrs0_main, op_ws_main, lease_a.ptr, called, span_valid_ok) !=
+                CHEETAH_SUCCESS) {
+                return CHEETAH_INTERNAL_ERROR;
+            }
+            if (called && span_valid_ok) {
+                out_clean += (run_hi - b);
                 b = run_hi;
                 continue;
             }
-
-            const size_t byte_off = b * blk;
-            uint32_t n_bad = 0u;
-            bool over_radius = false;
-            for (uint32_t j = 0u; j < pv.N; ++j) {
-                ptrs0[j] = static_cast<const uint8_t*>(shards_inout[j]) + byte_off;
-                CheetahWitness128 actual{};
-                cheetah_internal::scrub::compute_witness_blocks_for_isa(
-                    wisa, stripe_id, j, static_cast<const uint8_t*>(shards_inout[j]),
-                    b, 1u, blk, &actual);
-                const CheetahWitness128& stored = tags_inout[static_cast<size_t>(j) * num_blocks + b];
-                if (std::memcmp(actual.bytes, stored.bytes, 16u) != 0) {
-                    mask[j] = uint8_t{1u};
-                    if (n_bad < pv.R) {
-                        bad_js[n_bad] = j;
-                    } else {
-                        over_radius = true;
-                    }
-                    ++n_bad;
-                } else {
-                    mask[j] = uint8_t{0u};
+            /* Witness-consistent torn/lost write inside [b, run_hi): isolate dirty LBAs. */
+            for (size_t sb = b; sb < run_hi; ++sb) {
+                bool scalled = false, svalid = false;
+                if (try_verify_span(sb, sb + 1u, ptrs0_main, op_ws_main, blk_pool, scalled, svalid) !=
+                    CHEETAH_SUCCESS) {
+                    return CHEETAH_INTERNAL_ERROR;
                 }
+                if (svalid) ++out_clean;
+                else ++out_uncorr;
             }
+            b = run_hi;
+        }
 
-            if (over_radius) {
-                ++out_uncorr;
-                ++b;
-                continue;
-            }
+        /* Step A2b: Parallel verified sub-block erasure healing across dirty LBAs. */
+        if (n_dirty > 0u) {
+            std::atomic<size_t>   at_healed{0u};
+            std::atomic<size_t>   at_tags{0u};
+            std::atomic<size_t>   at_uncorr{0u};
+            std::atomic<uint64_t> at_rewritten{0u};
+            std::atomic<uint8_t>  at_internal_err{0u};
 
-            uint8_t valid = 0u;
-            const CheetahResult vrc = cheetah_core::shard_ec::execute_plan_verify(
-                pv.codec, pv.K, pv.R, pv.resolved_engine, pv.resolved_isa,
-                blk, ptrs0, ptrs0 + pv.K, &valid, op_ws, L.verify_ws_bytes, blk_pool);
-            if (vrc != CHEETAH_SUCCESS) {
+            struct ModeAHealCtx {
+                const PlanScrubView* pv;
+                const ScrubWorkspaceLayout* L;
+                uint8_t* ws_bytes;
+                const BlockDirtyRecord* block_dirty;
+                const size_t* dirty_lbas;
+                void* const* shards_inout;
+                CheetahWitness128* tags_inout;
+                cheetah_core::PinnedThreadPool* blk_pool;
+                uint64_t stripe_id;
+                size_t num_blocks;
+                size_t blk;
+                WitnessIsa wisa;
+                bool verify_only;
+                bool data_only;
+                bool allow_r_promo;
+                std::atomic<size_t>* at_healed;
+                std::atomic<size_t>* at_tags;
+                std::atomic<size_t>* at_uncorr;
+                std::atomic<uint64_t>* at_rewritten;
+                std::atomic<uint8_t>* at_internal_err;
+            } hctx{&pv, &L, ws_bytes, block_dirty, dirty_lbas, shards_inout, tags_inout,
+                   blk_pool, stripe_id, num_blocks, blk, wisa, verify_only, data_only,
+                   allow_r_promo, &at_healed, &at_tags, &at_uncorr, &at_rewritten, &at_internal_err};
+
+            auto mode_a_heal_chunk = [&hctx](uint32_t tid, size_t d_lo, size_t d_hi) noexcept {
+                if (d_lo >= d_hi) return;
+                const PlanScrubView& hpv = *hctx.pv;
+                const ScrubWorkspaceLayout& hL = *hctx.L;
+                uint8_t* wf      = hctx.ws_bytes + hL.off_workers_base +
+                                   static_cast<size_t>(tid) * hL.worker_stride;
+                auto** ptrs0     = reinterpret_cast<const void**>(wf + hL.w_off_ptrs0);
+                auto** dec_ptrs  = reinterpret_cast<uint8_t**>(wf + hL.w_off_ptrs1);
+                uint8_t* mask    = wf + hL.w_off_mask;
+                uint32_t* bad_js = reinterpret_cast<uint32_t*>(wf + hL.w_off_err_idx);
+                uint8_t* tmp_blk = wf + hL.w_off_temp_blocks;
+                uint8_t* op_ws   = wf + hL.w_off_codec_ws;
+
+                const size_t blk_sz = hctx.blk;
+                const size_t nblk   = hctx.num_blocks;
+                const bool use_bm   = (hpv.N <= 256u);
+
+                size_t loc_healed = 0u, loc_tags = 0u, loc_uncorr = 0u;
+                uint64_t loc_rewritten = 0u;
+
+                for (size_t di = d_lo; di < d_hi; ++di) {
+                    const size_t lb = hctx.dirty_lbas[di];
+                    const size_t byte_off = lb * blk_sz;
+                    const BlockDirtyRecord& rec = hctx.block_dirty[lb];
+
+                    uint32_t n_bad = 0u;
+                    if (use_bm) {
+                        const uint64_t w0 = rec.words[0];
+                        const uint64_t w1 = rec.words[1];
+                        const uint64_t w2 = rec.words[2];
+                        const uint64_t w3 = rec.words[3];
+                        n_bad = swar_popcount64(w0) + swar_popcount64(w1) +
+                                swar_popcount64(w2) + swar_popcount64(w3);
+                        if (n_bad == 0u || n_bad > hpv.R) {
+                            ++loc_uncorr;
+                            continue;
+                        }
+                        std::memset(mask, 0, hpv.N);
+                        uint32_t idx = 0u;
+                        for (uint32_t wi = 0u; wi < 4u; ++wi) {
+                            uint64_t w = rec.words[wi];
+                            const uint32_t base_j = wi << 6u;
+                            while (w != 0u) {
+                                const uint32_t bit = swar_ctz64(w);
+                                const uint32_t j = base_j + bit;
+                                mask[j] = uint8_t{1u};
+                                bad_js[idx++] = j;
+                                w &= (w - 1u);
+                            }
+                        }
+                    } else {
+                        const auto* u32 = reinterpret_cast<const uint32_t*>(rec.words);
+                        n_bad = u32[0];
+                        if (n_bad == 0u || n_bad > hpv.R) {
+                            ++loc_uncorr;
+                            continue;
+                        }
+                        std::memset(mask, 0, hpv.N);
+                        if (n_bad <= 7u) {
+                            for (uint32_t k = 0u; k < n_bad; ++k) {
+                                const uint32_t j = u32[1u + k];
+                                bad_js[k] = j;
+                                mask[j] = uint8_t{1u};
+                            }
+                        } else {
+                            /* Wide-stripe N > 256 with 8 <= n_bad <= R: rescan LBA `lb`. */
+                            uint32_t idx = 0u;
+                            bool over = false;
+                            for (uint32_t j = 0u; j < hpv.N; ++j) {
+                                CheetahWitness128 actual{};
+                                cheetah_internal::scrub::compute_witness_blocks_for_isa(
+                                    hctx.wisa, hctx.stripe_id, j,
+                                    static_cast<const uint8_t*>(hctx.shards_inout[j]),
+                                    lb, 1u, blk_sz, &actual);
+                                const CheetahWitness128& stored =
+                                    hctx.tags_inout[static_cast<size_t>(j) * nblk + lb];
+                                if (std::memcmp(actual.bytes, stored.bytes, 16u) != 0) {
+                                    if (idx < hpv.R) {
+                                        mask[j] = uint8_t{1u};
+                                        bad_js[idx++] = j;
+                                    } else {
+                                        over = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (over || idx == 0u) {
+                                ++loc_uncorr;
+                                continue;
+                            }
+                            n_bad = idx;
+                        }
+                    }
+
+                    for (uint32_t j = 0u; j < hpv.N; ++j) {
+                        ptrs0[j] = static_cast<const uint8_t*>(hctx.shards_inout[j]) + byte_off;
+                    }
+
+                    uint8_t valid = 0u;
+                    const CheetahResult vrc = cheetah_core::shard_ec::execute_plan_verify(
+                        hpv.codec, hpv.K, hpv.R, hpv.resolved_engine, hpv.resolved_isa,
+                        blk_sz, ptrs0, ptrs0 + hpv.K, &valid, op_ws, hL.verify_ws_bytes, hctx.blk_pool);
+                    if (vrc != CHEETAH_SUCCESS) {
+                        hctx.at_internal_err->store(uint8_t{1u}, std::memory_order_relaxed);
+                        return;
+                    }
+
+                    if (valid != 0u) {
+                        /* Theorem 9.2: Pure witness-tag rot (`0 B` shard data rewrite!). */
+                        for (uint32_t k = 0u; k < n_bad; ++k) {
+                            const uint32_t j = bad_js[k];
+                            if (hctx.data_only && j >= hpv.K) continue;
+                            ++loc_tags;
+                            if (!hctx.verify_only) {
+                                cheetah_internal::scrub::compute_witness_blocks_for_isa(
+                                    hctx.wisa, hctx.stripe_id, j,
+                                    static_cast<const uint8_t*>(hctx.shards_inout[j]),
+                                    lb, 1u, blk_sz,
+                                    &hctx.tags_inout[static_cast<size_t>(j) * nblk + lb]);
+                                loc_rewritten += sizeof(CheetahWitness128);
+                            }
+                        }
+                        continue;
+                    }
+
+                    uint32_t slot_idx = 0u;
+                    for (uint32_t j = 0u; j < hpv.N; ++j) {
+                        if (mask[j] != 0u) {
+                            dec_ptrs[j] = tmp_blk + static_cast<size_t>(slot_idx++) * blk_sz;
+                        } else {
+                            dec_ptrs[j] = static_cast<uint8_t*>(hctx.shards_inout[j]) + byte_off;
+                        }
+                    }
+
+                    /* Always stage all erased slots (`RecoverAllErased`) so post-decode parity
+                       verification inspects every parity equation even under `DATA_ONLY`. */
+                    const CodecStatus dst = scrub_decode_block(
+                        hpv.codec, dec_ptrs, mask, blk_sz, op_ws, hL.decode_ws_bytes, hctx.blk_pool);
+                    if (dst != CodecStatus::Ok) {
+                        ++loc_uncorr;
+                        continue;
+                    }
+
+                    if (n_bad < hpv.R) {
+                        /* CH-BUG-01: Verify against the `R - n_bad >= 1` spare MDS parity equations
+                           before committing a single shard or witness-tag write! */
+                        uint8_t post_valid = 0u;
+                        const CheetahResult pv_rc = cheetah_core::shard_ec::execute_plan_verify(
+                            hpv.codec, hpv.K, hpv.R, hpv.resolved_engine, hpv.resolved_isa,
+                            blk_sz,
+                            reinterpret_cast<const void* const*>(dec_ptrs),
+                            reinterpret_cast<const void* const*>(dec_ptrs + hpv.K),
+                            &post_valid, op_ws, hL.verify_ws_bytes, hctx.blk_pool);
+                        if (pv_rc != CHEETAH_SUCCESS || post_valid == 0u) {
+                            ++loc_uncorr;
+                            continue;
+                        }
+                    } else if (!hctx.allow_r_promo) {
+                        /* CH-BUG-01 + CH-ALG-02: At `n_bad == R` (`0` spare parity equations),
+                           under Theorem 9.1 (`|E_data| + |E_tag| <= R`), `E_data` and `E_tag` are
+                           disjoint, so every flagged shard `j` must authenticate via either intact
+                           data (`orig_sub == rec_sub`) or its intact 128-bit stored witness tag
+                           (`witness(rec_sub) == stored_tag`). */
+                        bool auth_ok = true;
+                        for (uint32_t k = 0u; k < n_bad; ++k) {
+                            const uint32_t j = bad_js[k];
+                            const uint8_t* orig_sub =
+                                static_cast<const uint8_t*>(hctx.shards_inout[j]) + byte_off;
+                            const uint8_t* rec_sub = tmp_blk + static_cast<size_t>(k) * blk_sz;
+                            if (std::memcmp(orig_sub, rec_sub, blk_sz) != 0) {
+                                CheetahWitness128 cand_tag{};
+                                cheetah_internal::scrub::compute_witness_single_block_for_isa(
+                                    hctx.wisa, hctx.stripe_id, j, rec_sub, lb, blk_sz, &cand_tag);
+                                const CheetahWitness128& stored_tag =
+                                    hctx.tags_inout[static_cast<size_t>(j) * nblk + lb];
+                                if (std::memcmp(cand_tag.bytes, stored_tag.bytes, 16u) != 0) {
+                                    auth_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!auth_ok) {
+                            ++loc_uncorr;
+                            continue;
+                        }
+                    }
+
+                    /* Verified / authenticated recovery: rewrite only differing data sectors and
+                       only witness tags that actually differ from `witness(rec_sub)` (CH-BUG-09). */
+                    bool any_data_diff = false;
+                    for (uint32_t k = 0u; k < n_bad; ++k) {
+                        const uint32_t j = bad_js[k];
+                        if (hctx.data_only && j >= hpv.K) continue;
+                        uint8_t* orig_sub = static_cast<uint8_t*>(hctx.shards_inout[j]) + byte_off;
+                        const uint8_t* rec_sub = tmp_blk + static_cast<size_t>(k) * blk_sz;
+                        if (std::memcmp(orig_sub, rec_sub, blk_sz) != 0) {
+                            any_data_diff = true;
+                            if (!hctx.verify_only) {
+                                std::memcpy(orig_sub, rec_sub, blk_sz);
+                                loc_rewritten += blk_sz;
+                            }
+                        }
+                        CheetahWitness128 new_tag{};
+                        cheetah_internal::scrub::compute_witness_single_block_for_isa(
+                            hctx.wisa, hctx.stripe_id, j, rec_sub, lb, blk_sz, &new_tag);
+                        CheetahWitness128& stored_tag =
+                            hctx.tags_inout[static_cast<size_t>(j) * nblk + lb];
+                        if (std::memcmp(new_tag.bytes, stored_tag.bytes, 16u) != 0) {
+                            ++loc_tags;
+                            if (!hctx.verify_only) {
+                                stored_tag = new_tag;
+                                loc_rewritten += sizeof(CheetahWitness128);
+                            }
+                        }
+                    }
+                    if (any_data_diff) {
+                        ++loc_healed;
+                    }
+                }
+
+                if (loc_healed)    hctx.at_healed->fetch_add(loc_healed, std::memory_order_relaxed);
+                if (loc_tags)      hctx.at_tags->fetch_add(loc_tags, std::memory_order_relaxed);
+                if (loc_uncorr)    hctx.at_uncorr->fetch_add(loc_uncorr, std::memory_order_relaxed);
+                if (loc_rewritten) hctx.at_rewritten->fetch_add(loc_rewritten, std::memory_order_relaxed);
+            };
+
+            const uint32_t eff_heal_w = static_cast<uint32_t>(
+                std::min<size_t>(static_cast<size_t>(L.heal_workers), n_dirty));
+            const bool heal_disp_ok =
+                (lease_a.ptr && eff_heal_w > 1u)
+                    ? lease_a.ptr->dispatch_subset_chunks(n_dirty, eff_heal_w, mode_a_heal_chunk)
+                    : (mode_a_heal_chunk(0u, 0u, n_dirty), true);
+            if (!heal_disp_ok || at_internal_err.load(std::memory_order_relaxed) != 0u) {
                 return CHEETAH_INTERNAL_ERROR;
             }
 
-            if (valid != 0u) {
-                /* Pure witness-tag rot: Singleton d_min = R + 1 guarantees 0 B shard data corruption! */
-                for (uint32_t k = 0u; k < n_bad; ++k) {
-                    const uint32_t j = bad_js[k];
-                    if (data_only && j >= pv.K) continue;
-                    ++out_tags;
-                    if (!verify_only) {
-                        cheetah_internal::scrub::compute_witness_blocks_for_isa(
-                            wisa, stripe_id, j, static_cast<const uint8_t*>(shards_inout[j]),
-                            b, 1u, blk, &tags_inout[static_cast<size_t>(j) * num_blocks + b]);
-                        out_rewritten += sizeof(CheetahWitness128);
-                    }
-                }
-                ++b;
-                continue;
-            }
-
-            uint32_t slot_idx = 0u;
-            for (uint32_t j = 0u; j < pv.N; ++j) {
-                if (mask[j] != 0u) {
-                    dec_ptrs[j] = tmp_blk + static_cast<size_t>(slot_idx++) * blk;
-                } else {
-                    dec_ptrs[j] = static_cast<uint8_t*>(shards_inout[j]) + byte_off;
-                }
-            }
-
-            NonOwningCodecWs cws(op_ws, L.decode_ws_bytes);
-            const DecodeMode dmode =
-                data_only ? DecodeMode::RecoverDataOnly : DecodeMode::RecoverAllErased;
-            const CodecStatus dst = pv.codec->decode(
-                dec_ptrs, mask, blk, cws.ws, blk_pool, dmode);
-            if (dst != CodecStatus::Ok) {
-                ++out_uncorr;
-                ++b;
-                continue;
-            }
-
-            bool any_data_diff = false;
-            for (uint32_t k = 0u; k < n_bad; ++k) {
-                const uint32_t j = bad_js[k];
-                if (data_only && j >= pv.K) continue;
-                uint8_t* orig_sub = static_cast<uint8_t*>(shards_inout[j]) + byte_off;
-                const uint8_t* rec_sub = tmp_blk + static_cast<size_t>(k) * blk;
-                if (std::memcmp(orig_sub, rec_sub, blk) != 0) {
-                    any_data_diff = true;
-                    if (!verify_only) {
-                        std::memcpy(orig_sub, rec_sub, blk);
-                        out_rewritten += blk;
-                    }
-                }
-                ++out_tags;
-                if (!verify_only) {
-                    cheetah_internal::scrub::compute_witness_blocks_for_isa(
-                        wisa, stripe_id, j, static_cast<const uint8_t*>(shards_inout[j]),
-                        b, 1u, blk, &tags_inout[static_cast<size_t>(j) * num_blocks + b]);
-                    out_rewritten += sizeof(CheetahWitness128);
-                }
-            }
-            if (any_data_diff) {
-                ++out_healed;
-            }
-            ++b;
+            out_healed    += at_healed.load(std::memory_order_relaxed);
+            out_tags      += at_tags.load(std::memory_order_relaxed);
+            out_uncorr    += at_uncorr.load(std::memory_order_relaxed);
+            out_rewritten += at_rewritten.load(std::memory_order_relaxed);
         }
     } else {
         /* ====================================================================
@@ -935,8 +1234,10 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_extents(const CheetahPlan* plan,
          *   Step B0: Stack-bounded iterative binary-halving span verification marks dirty LBAs
          *            in O(1 + e * log2(num_blocks)) SIMD/MT calls (0 recursion!).
          *   Step B1: Sub-LBA locate/heal on dirty LBAs (<= floor(R/2)).
-         *   Step B2: Cross-LBA Suspect-to-Erasure Promotion on multi-hit LBAs (s <= R).
+         *   Step B2: Cross-LBA Suspect-to-Erasure Promotion on multi-hit LBAs (`1 <= s <= R - 1`
+         *            parity-verified by default; `s <= R` under `ALLOW_UNVERIFIED_R_PROMOTION`).
          * ==================================================================== */
+        std::memset(block_state, 0, num_blocks);
         ScrubPoolLease lease_b(plan);
         uint8_t* wbase    = ws_bytes + L.off_workers_base;
         auto** ptrs0      = reinterpret_cast<void**>(wbase + L.w_off_ptrs0);
@@ -1026,9 +1327,8 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_extents(const CheetahPlan* plan,
                             dec_ptrs[j] = static_cast<uint8_t*>(ptrs0[j]);
                         }
                     }
-                    NonOwningCodecWs cws(op_ws, L.decode_ws_bytes);
-                    const CodecStatus dst = pv.codec->decode(
-                        dec_ptrs, mask, blk, cws.ws, blk_pool, DecodeMode::RecoverAllErased);
+                    const CodecStatus dst = scrub_decode_block(
+                        pv.codec, dec_ptrs, mask, blk, op_ws, L.decode_ws_bytes, blk_pool);
                     if (dst == CodecStatus::Ok) {
                         uint8_t post_valid = 0u;
                         const CheetahResult pv_rc = cheetah_core::shard_ec::execute_plan_verify(
@@ -1053,8 +1353,9 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_extents(const CheetahPlan* plan,
                                 }
                             }
                             block_state[b] = uint8_t{0u};
+                            /* CH-BUG-04: Never increment `out_clean` on parity-rotten LBAs skipped
+                               under `CHEETAH_SCRUB_DATA_ONLY`! */
                             if (wrote_any) ++out_healed;
-                            else ++out_clean;
                             continue;
                         }
                     }
@@ -1072,7 +1373,10 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_extents(const CheetahPlan* plan,
                 mask[j] = sj;
                 if (sj != 0u) ++s_tot;
             }
-            if (s_tot == 0u || s_tot > pv.R) {
+            /* CH-BUG-02: Require >= 1 spare parity equation (`s_tot < pv.R`) by default so
+               `execute_plan_verify` is never tautological; allow `s_tot == pv.R` only on opt-in. */
+            const uint32_t max_promo_s = allow_r_promo ? pv.R : (pv.R - 1u);
+            if (s_tot == 0u || s_tot > max_promo_s) {
                 out_uncorr += n_pending;
             } else {
                 for (size_t b = 0u; b < num_blocks; ++b) {
@@ -1086,9 +1390,8 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_extents(const CheetahPlan* plan,
                             dec_ptrs[j] = static_cast<uint8_t*>(shards_inout[j]) + byte_off;
                         }
                     }
-                    NonOwningCodecWs cws(op_ws, L.decode_ws_bytes);
-                    const CodecStatus dst = pv.codec->decode(
-                        dec_ptrs, mask, blk, cws.ws, blk_pool, DecodeMode::RecoverAllErased);
+                    const CodecStatus dst = scrub_decode_block(
+                        pv.codec, dec_ptrs, mask, blk, op_ws, L.decode_ws_bytes, blk_pool);
                     if (dst != CodecStatus::Ok) {
                         ++out_uncorr;
                         continue;
@@ -1139,6 +1442,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scrub_extents(const CheetahPlan* plan,
 
     const size_t uncorr_total = out_uncorr;
     if (out_report) {
+        std::memset(out_report, 0, sizeof(*out_report));
         out_report->blocks_total          = num_blocks;
         out_report->blocks_verified_clean = out_clean;
         out_report->blocks_healed         = out_healed;

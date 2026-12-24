@@ -524,14 +524,6 @@ bool arm64_has_aes() noexcept {
     return (arm64_capabilities() & kCapArm64Aes) != 0u;
 }
 
-bool arm64_has_dotprod() noexcept {
-    return (arm64_capabilities() & kCapArm64DotProd) != 0u;
-}
-
-bool arm64_has_i8mm() noexcept {
-    return (arm64_capabilities() & kCapArm64I8mm) != 0u;
-}
-
 bool arm64_has_sha3() noexcept {
     return (arm64_capabilities() & kCapArm64Sha3) != 0u;
 }

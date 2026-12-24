@@ -9,6 +9,7 @@
 #define CHEETAH_RS_HPP
 
 #include "cheetah.h"
+#include "cheetah/scrub.h"
 
 #include <algorithm>
 #include <array>
@@ -181,6 +182,8 @@ using CpuIsa = CheetahCpuIsa;
 using NtPolicy = CheetahNtPolicy;
 using ErrorReport = CheetahErrorReport;
 using ParityUpdate = CheetahParityUpdate;
+using Witness128 = CheetahWitness128;
+using ScrubReport = CheetahScrubReport;
 
 static_assert(sizeof(Result) == 4u && sizeof(Engine) == 4u &&
                   sizeof(CpuIsa) == 4u && sizeof(NtPolicy) == 4u,
@@ -481,6 +484,11 @@ public:
                       size_t shard_bytes,
                       uint32_t op_mask = CHEETAH_OP_ALL,
                       uint32_t max_updates = 0u) noexcept;
+
+    Result ensure_for_scrub(const Plan& plan,
+                            size_t shard_bytes,
+                            size_t block_bytes = CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES,
+                            uint32_t flags = 0u) noexcept;
 
     [[nodiscard]] uint8_t* data() noexcept { return workspace_.data(); }
     [[nodiscard]] const uint8_t* data() const noexcept { return workspace_.data(); }
@@ -1170,6 +1178,37 @@ public:
         return Scratch(*this, shard_bytes, op_mask, max_updates);
     }
 
+    Result scrub_scratch_bytes(size_t shard_bytes,
+                               size_t block_bytes,
+                               uint32_t flags,
+                               size_t& out_bytes) const noexcept {
+        return cheetah_plan_scrub_scratch_bytes(plan_.get(), shard_bytes, block_bytes, flags, &out_bytes);
+    }
+
+    [[nodiscard]] size_t scrub_scratch_bytes(size_t shard_bytes,
+                                             size_t block_bytes = CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES,
+                                             uint32_t flags = 0u) const {
+        size_t out = 0u;
+        const Result rc = cheetah_plan_scrub_scratch_bytes(
+            plan_.get(), shard_bytes, block_bytes, flags, &out);
+        if (rc != CHEETAH_SUCCESS) {
+            detail::throw_runtime_or_abort("cheetah::Plan::scrub_scratch_bytes failed: ", rc);
+        }
+        return out;
+    }
+
+    [[nodiscard]] Scratch make_scrub_scratch(size_t shard_bytes,
+                                             size_t block_bytes = CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES,
+                                             uint32_t flags = 0u) const {
+        Scratch sc;
+        const Result rc = sc.ensure_for_scrub(*this, shard_bytes, block_bytes, flags);
+        if (rc != CHEETAH_SUCCESS) {
+            if (rc == CHEETAH_OUT_OF_MEMORY) detail::throw_bad_alloc_or_abort();
+            detail::throw_runtime_or_abort("cheetah::Plan::make_scrub_scratch failed: ", rc);
+        }
+        return sc;
+    }
+
     // ---- Raw-pointer zero-overhead entry points (fixed C arrays excluded from decay!) ----
 
     template <typename OrigPtr, typename RecPtr>
@@ -1362,6 +1401,35 @@ public:
         const ParityUpdate u = make_delta_update(original_index, delta);
         return cheetah_plan_update_parity(plan_.get(), shard_bytes, &u, 1u,
                                           recovery_data, workspace, workspace_bytes);
+    }
+
+    template <typename ShardsPtr>
+        requires detail::ExactPtrArg<ShardsPtr, const void* const*>
+    Result witness_generate(uint64_t stripe_id,
+                            size_t shard_bytes,
+                            size_t block_bytes,
+                            ShardsPtr&& shards,
+                            Witness128* out_tags,
+                            void* workspace = nullptr,
+                            size_t workspace_bytes = 0u) const noexcept {
+        return cheetah_plan_witness_generate(plan_.get(), stripe_id, shard_bytes, block_bytes,
+                                             shards, out_tags, workspace, workspace_bytes);
+    }
+
+    template <typename ShardsPtr>
+        requires detail::ExactPtrArg<ShardsPtr, void* const*>
+    Result scrub_extents(uint64_t stripe_id,
+                         size_t shard_bytes,
+                         size_t block_bytes,
+                         ShardsPtr&& shards,
+                         Witness128* tags_inout,
+                         uint32_t flags,
+                         ScrubReport* out_report,
+                         void* workspace,
+                         size_t workspace_bytes) const noexcept {
+        return cheetah_plan_scrub_extents(plan_.get(), stripe_id, shard_bytes, block_bytes,
+                                          shards, tags_inout, flags, out_report,
+                                          workspace, workspace_bytes);
     }
 
     // ---- Typed range overloads (strictly zero hot-path allocations!) ----
@@ -1710,6 +1778,85 @@ public:
                                           scratch.data(), scratch.size());
     }
 
+    template <detail::BorrowableConstShardRange ShardRange>
+    Result witness_generate(uint64_t stripe_id,
+                            size_t shard_bytes,
+                            size_t block_bytes,
+                            const ShardRange& shards,
+                            std::span<Witness128> out_tags,
+                            Scratch& scratch) const noexcept {
+        scratch.last_reported_errors_ = 0u;
+        if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        const size_t n = total_count();
+        if (std::ranges::size(shards) != n) return CHEETAH_INVALID_COUNTS;
+        const size_t eff_blk = (block_bytes == 0u) ? CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES : block_bytes;
+        if (shard_bytes == 0u || eff_blk < CHEETAH_SCRUB_MIN_BLOCK_BYTES ||
+            eff_blk > CHEETAH_SCRUB_MAX_BLOCK_BYTES || (eff_blk & 63u) != 0u ||
+            (shard_bytes % eff_blk) != 0u) {
+            return CHEETAH_INVALID_SIZE;
+        }
+        const size_t num_blocks = shard_bytes / eff_blk;
+        if (n > 0u && num_blocks > (std::numeric_limits<size_t>::max() / n)) {
+            return CHEETAH_INVALID_SIZE;
+        }
+        if (out_tags.size() < n * num_blocks) return CHEETAH_INVALID_SIZE;
+        if (scratch.stage_const_.capacity() < n) return CHEETAH_WORKSPACE_TOO_SMALL;
+        size_t idx = 0u;
+        for (const auto& s : shards) {
+            const void* p = nullptr;
+            bool is_null = false;
+            if (!detail::extract_const_shard(s, shard_bytes, p, is_null) || is_null) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            scratch.stage_const_[idx++] = p;
+        }
+        return cheetah_plan_witness_generate(plan_.get(), stripe_id, shard_bytes, block_bytes,
+                                             scratch.stage_const_.data(), out_tags.data(),
+                                             nullptr, 0u);
+    }
+
+    template <detail::BorrowableShardRange ShardRange>
+    Result scrub_extents(uint64_t stripe_id,
+                         size_t shard_bytes,
+                         size_t block_bytes,
+                         ShardRange&& shards,
+                         std::span<Witness128> tags_inout,
+                         Scratch& scratch,
+                         uint32_t flags = 0u,
+                         ScrubReport* out_report = nullptr) const noexcept {
+        scratch.last_reported_errors_ = 0u;
+        if (!plan_) return CHEETAH_INVALID_ARGUMENT;
+        const size_t n = total_count();
+        if (std::ranges::size(shards) != n) return CHEETAH_INVALID_COUNTS;
+        const size_t eff_blk = (block_bytes == 0u) ? CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES : block_bytes;
+        if (shard_bytes == 0u || eff_blk < CHEETAH_SCRUB_MIN_BLOCK_BYTES ||
+            eff_blk > CHEETAH_SCRUB_MAX_BLOCK_BYTES || (eff_blk & 63u) != 0u ||
+            (shard_bytes % eff_blk) != 0u) {
+            return CHEETAH_INVALID_SIZE;
+        }
+        const size_t num_blocks = shard_bytes / eff_blk;
+        if (!tags_inout.empty()) {
+            if (n > 0u && num_blocks > (std::numeric_limits<size_t>::max() / n)) {
+                return CHEETAH_INVALID_SIZE;
+            }
+            if (tags_inout.size() < n * num_blocks) return CHEETAH_INVALID_SIZE;
+        }
+        if (scratch.stage_mut_.capacity() < n) return CHEETAH_WORKSPACE_TOO_SMALL;
+        size_t idx = 0u;
+        for (auto&& s : shards) {
+            void* p = nullptr;
+            bool is_null = false;
+            if (!detail::extract_mut_shard(s, shard_bytes, p, is_null) || is_null) {
+                return CHEETAH_INVALID_ARGUMENT;
+            }
+            scratch.stage_mut_[idx++] = p;
+        }
+        Witness128* tags_ptr = tags_inout.empty() ? nullptr : tags_inout.data();
+        return cheetah_plan_scrub_extents(plan_.get(), stripe_id, shard_bytes, block_bytes,
+                                          scratch.stage_mut_.data(), tags_ptr, flags, out_report,
+                                          scratch.data(), scratch.size());
+    }
+
 private:
     struct PlanDeleter {
         void operator()(CheetahPlan* p) const noexcept { cheetah_plan_destroy(p); }
@@ -1780,6 +1927,25 @@ inline Result Scratch::ensure_for(const Plan& plan,
     }
     if (!detail::presize_scratch_vectors(
             plan, op_mask, stage_const_, stage_mut_, stage_erased_, error_indices_, stage_spans_)) {
+        return CHEETAH_OUT_OF_MEMORY;
+    }
+    return CHEETAH_SUCCESS;
+}
+
+inline Result Scratch::ensure_for_scrub(const Plan& plan,
+                                        size_t shard_bytes,
+                                        size_t block_bytes,
+                                        uint32_t flags) noexcept {
+    size_t req = 0u;
+    const Result rc = plan.scrub_scratch_bytes(shard_bytes, block_bytes, flags, req);
+    if (rc != CHEETAH_SUCCESS) {
+        return rc;
+    }
+    if (!workspace_.try_ensure(req)) {
+        return CHEETAH_OUT_OF_MEMORY;
+    }
+    const size_t n = plan.total_count();
+    if (!stage_const_.try_ensure(n) || !stage_mut_.try_ensure(n) || !stage_spans_.try_ensure(n)) {
         return CHEETAH_OUT_OF_MEMORY;
     }
     return CHEETAH_SUCCESS;

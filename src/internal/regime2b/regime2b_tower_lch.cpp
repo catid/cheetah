@@ -6528,7 +6528,7 @@ struct Regime2BTowerLCH::Impl {
                 const bool last = ((pos + cnt) == K);
                 uint32_t g = 0u;
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
-                for (; !eff_nt && g + 8u <= e_d; g += 8u) {
+                for (; !(eff_nt && K <= kBatch) && g + 8u <= e_d; g += 8u) {
                     for (uint32_t bi = 0u; bi < cnt; ++bi) {
                         const uint32_t slot = surv_slots[pos + bi];
                         compute_bary_group_tw(coord_of_shard(slot), surv_log_D[pos + bi],
@@ -6648,7 +6648,7 @@ struct Regime2BTowerLCH::Impl {
                 const bool last = (pos + cnt == K);
                 uint32_t g = 0u;
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)
-                for (; !eff_nt && g + 8u <= e_d; g += 8u) {
+                for (; !(eff_nt && K <= kBatch) && g + 8u <= e_d; g += 8u) {
                     const TowerTwiddle* tw8_ptrs[8] = {
                         bary_tw_vecs[g].data() + pos,      bary_tw_vecs[g + 1u].data() + pos,
                         bary_tw_vecs[g + 2u].data() + pos, bary_tw_vecs[g + 3u].data() + pos,
@@ -6773,10 +6773,6 @@ struct Regime2BTowerLCH::Impl {
                         emitted += bcnt;
                         bcnt = 0;
                     }
-                }
-                if (bcnt > 0u) {
-                    r2b16_raid5_xor_batch(shards[target], batch, bcnt, off + sub, slen,
-                                          emitted == 0u, eff_nt);
                 }
             }
             if (eff_nt) sfence_x86();

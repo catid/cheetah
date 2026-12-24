@@ -10,6 +10,7 @@ package cheetah
 
 /*
 #include "cheetah.h"
+#include "cheetah/scrub.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,6 +18,7 @@ typedef struct {
     size_t out_bytes;
     uint8_t valid;
     CheetahErrorReport report;
+    CheetahScrubReport scrub_report;
 } cheetah_go_scalars_t;
 */
 import "C"
@@ -30,10 +32,14 @@ import (
 )
 
 const (
-	VersionMajor = 3
-	VersionMinor = 0
-	VersionPatch = 0
-	APIVersion   = 2
+	VersionMajor = int(C.CHEETAH_VERSION_MAJOR)
+	VersionMinor = int(C.CHEETAH_VERSION_MINOR)
+	VersionPatch = int(C.CHEETAH_VERSION_PATCH)
+	APIVersion   = int(C.CHEETAH_API_VERSION)
+
+	ScrubDefaultBlockBytes = int(C.CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES)
+	ScrubMinBlockBytes     = int(C.CHEETAH_SCRUB_MIN_BLOCK_BYTES)
+	ScrubMaxBlockBytes     = int(C.CHEETAH_SCRUB_MAX_BLOCK_BYTES)
 
 	// Alignment is the required byte alignment for C workspaces (64 B).
 	Alignment = 64
@@ -237,6 +243,32 @@ const (
 	CorrectCollaborativeIRS CorrectFlags = C.CHEETAH_CORRECT_COLLABORATIVE_IRS
 	CorrectFlagPrevalidated CorrectFlags = C.CHEETAH_FLAG_PREVALIDATED
 )
+
+// ScrubFlags mirrors CHEETAH_SCRUB_* bitmask constants from include/cheetah/scrub.h.
+type ScrubFlags uint32
+
+const (
+	ScrubNone                      ScrubFlags = 0
+	ScrubVerifyOnly                ScrubFlags = C.CHEETAH_SCRUB_VERIFY_ONLY
+	ScrubDataOnly                  ScrubFlags = C.CHEETAH_SCRUB_DATA_ONLY
+	ScrubAllowUnverifiedRPromotion ScrubFlags = C.CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION
+)
+
+// Witness128 holds one 128-bit domain-separated sub-block witness tag (CheetahWitness128).
+type Witness128 [16]byte
+
+// ScrubReport mirrors CheetahScrubReport from include/cheetah/scrub.h.
+type ScrubReport struct {
+	BlocksTotal         int
+	BlocksVerifiedClean int
+	BlocksHealed        int
+	TagsRegenerated     int
+	UncorrectableBlocks int
+	BytesRewritten      uint64
+	CulpritShardMaskLo  uint64
+	CulpritShardCount   uint32
+	WitnessMode         uint32
+}
 
 // LocateReport holds discovered corrupted shard indices and counts from Locate/LocateBytes
 // or Correct/CorrectBytes.
@@ -2040,4 +2072,230 @@ func (p *Plan) UpdateParity(shardBytes int, updates []AlignedParityUpdate, parit
 		wsLen,
 	)
 	return checkResult(rc, "cheetah_plan_update_parity")
+}
+
+
+func scrubReportFromC(c *C.CheetahScrubReport) ScrubReport {
+	return ScrubReport{
+		BlocksTotal:         int(c.blocks_total),
+		BlocksVerifiedClean: int(c.blocks_verified_clean),
+		BlocksHealed:        int(c.blocks_healed),
+		TagsRegenerated:     int(c.tags_regenerated),
+		UncorrectableBlocks: int(c.uncorrectable_blocks),
+		BytesRewritten:      uint64(c.bytes_rewritten),
+		CulpritShardMaskLo:  uint64(c.culprit_shard_mask_lo),
+		CulpritShardCount:   uint32(c.culprit_shard_count),
+		WitnessMode:         uint32(c.witness_mode),
+	}
+}
+
+func (p *Plan) validateScrubTotalTagsLocked(shardBytes, blockBytes int) (int, error) {
+	if err := p.validatePlanShardBytesLocked(shardBytes); err != nil {
+		return 0, err
+	}
+	effBlk := blockBytes
+	if effBlk == 0 {
+		effBlk = ScrubDefaultBlockBytes
+	}
+	if effBlk < ScrubMinBlockBytes || effBlk > ScrubMaxBlockBytes || (effBlk&63) != 0 || shardBytes%effBlk != 0 {
+		return 0, fmt.Errorf("invalid scrub blockBytes %d for shardBytes %d: %w", blockBytes, shardBytes, ErrInvalidSize)
+	}
+	numBlocks := shardBytes / effBlk
+	n := int(p.state.k + p.state.r)
+	if n > 0 && numBlocks > maxInt/n {
+		return 0, fmt.Errorf("total scrub blocks overflow: %w", ErrInvalidSize)
+	}
+	return n * numBlocks, nil
+}
+
+func (p *Plan) scrubScratchBytesWithLocked(st *scratchState, shardBytes, blockBytes int, flags ScrubFlags) (int, error) {
+	if _, err := p.validateScrubTotalTagsLocked(shardBytes, blockBytes); err != nil {
+		return 0, err
+	}
+	if st != nil {
+		sc, err := st.ensureScalarsLocked()
+		if err != nil {
+			return 0, err
+		}
+		sc.out_bytes = 0
+		rc := C.cheetah_plan_scrub_scratch_bytes(
+			p.state.raw,
+			C.size_t(shardBytes),
+			C.size_t(blockBytes),
+			C.uint32_t(flags),
+			&sc.out_bytes,
+		)
+		if err := checkResult(rc, "cheetah_plan_scrub_scratch_bytes"); err != nil {
+			return 0, err
+		}
+		return sizeToInt(sc.out_bytes)
+	}
+	var out C.size_t
+	rc := C.cheetah_plan_scrub_scratch_bytes(
+		p.state.raw,
+		C.size_t(shardBytes),
+		C.size_t(blockBytes),
+		C.uint32_t(flags),
+		&out,
+	)
+	if err := checkResult(rc, "cheetah_plan_scrub_scratch_bytes"); err != nil {
+		return 0, err
+	}
+	return sizeToInt(out)
+}
+
+// ScrubScratchBytes returns exact workspace bytes required by ScrubExtents / ScrubExtentsBytes.
+func (p *Plan) ScrubScratchBytes(shardBytes, blockBytes int, flags ScrubFlags) (int, error) {
+	if p == nil || p.state == nil {
+		return 0, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
+	}
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
+		return 0, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
+	}
+	return p.scrubScratchBytesWithLocked(nil, shardBytes, blockBytes, flags)
+}
+
+// WitnessGenerate computes 128-bit domain-separated sub-block witness tags across all K+R AlignedBuf shards.
+func (p *Plan) WitnessGenerate(stripeID uint64, shardBytes, blockBytes int, shards []*AlignedBuf, outTags []Witness128, scratch *Scratch) error {
+	if p == nil || p.state == nil {
+		return fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
+	}
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
+		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
+	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
+	n := int(p.state.k + p.state.r)
+	if len(shards) != n {
+		return fmt.Errorf("shards len %d != %d: %w", len(shards), n, ErrInvalidCounts)
+	}
+	totalTags, err := p.validateScrubTotalTagsLocked(shardBytes, blockBytes)
+	if err != nil {
+		return err
+	}
+	if len(outTags) < totalTags {
+		return fmt.Errorf("outTags len %d < %d: %w", len(outTags), totalTags, ErrInvalidSize)
+	}
+	shPtrs, shRaw, err := st.ensurePtrsALocked(n)
+	if err != nil {
+		return err
+	}
+	st.lockAligned1(shards)
+	defer st.unlockAligned()
+	for i := 0; i < n; i++ {
+		ptr, err := shards[i].validateShardLocked(shardBytes)
+		if err != nil {
+			return err
+		}
+		shPtrs[i] = ptr
+	}
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	tagPtr := (*C.CheetahWitness128)(unsafe.Pointer(unsafe.SliceData(outTags)))
+	pin.Pin(tagPtr)
+
+	rc := C.cheetah_plan_witness_generate(
+		p.state.raw,
+		C.uint64_t(stripeID),
+		C.size_t(shardBytes),
+		C.size_t(blockBytes),
+		(*unsafe.Pointer)(shRaw),
+		tagPtr,
+		nil,
+		0,
+	)
+	return checkResult(rc, "cheetah_plan_witness_generate")
+}
+
+// ScrubExtents audits and heals sub-block silent bit-rot across all K+R AlignedBuf shards.
+// Pass tagsInOut == nil for Mode B witness-free 2-pass scrubbing, or len(tagsInOut) >= N*(S/B) for Mode A.
+func (p *Plan) ScrubExtents(stripeID uint64, shardBytes, blockBytes int, shards []*AlignedBuf, tagsInOut []Witness128, flags ScrubFlags, scratch *Scratch) (ScrubReport, error) {
+	if p == nil || p.state == nil {
+		return ScrubReport{}, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
+	}
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
+		return ScrubReport{}, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
+	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return ScrubReport{}, err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
+	n := int(p.state.k + p.state.r)
+	if len(shards) != n {
+		return ScrubReport{}, fmt.Errorf("shards len %d != %d: %w", len(shards), n, ErrInvalidCounts)
+	}
+	totalTags, err := p.validateScrubTotalTagsLocked(shardBytes, blockBytes)
+	if err != nil {
+		return ScrubReport{}, err
+	}
+	if tagsInOut != nil && len(tagsInOut) < totalTags {
+		return ScrubReport{}, fmt.Errorf("tagsInOut len %d < %d: %w", len(tagsInOut), totalTags, ErrInvalidSize)
+	}
+	reqWs, err := p.scrubScratchBytesWithLocked(st, shardBytes, blockBytes, flags)
+	if err != nil {
+		return ScrubReport{}, err
+	}
+	wsPtr, wsLen, err := st.ensureWsLocked(reqWs)
+	if err != nil {
+		return ScrubReport{}, err
+	}
+	shPtrs, shRaw, err := st.ensurePtrsALocked(n)
+	if err != nil {
+		return ScrubReport{}, err
+	}
+	sc, err := st.ensureScalarsLocked()
+	if err != nil {
+		return ScrubReport{}, err
+	}
+	st.lockAligned1(shards)
+	defer st.unlockAligned()
+	for i := 0; i < n; i++ {
+		ptr, err := shards[i].validateShardLocked(shardBytes)
+		if err != nil {
+			return ScrubReport{}, err
+		}
+		shPtrs[i] = ptr
+	}
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	var tagPtr *C.CheetahWitness128
+	if tagsInOut != nil {
+		tagPtr = (*C.CheetahWitness128)(unsafe.Pointer(unsafe.SliceData(tagsInOut)))
+		pin.Pin(tagPtr)
+	}
+	sc.scrub_report = C.CheetahScrubReport{}
+	rc := C.cheetah_plan_scrub_extents(
+		p.state.raw,
+		C.uint64_t(stripeID),
+		C.size_t(shardBytes),
+		C.size_t(blockBytes),
+		(*unsafe.Pointer)(shRaw),
+		tagPtr,
+		C.uint32_t(flags),
+		&sc.scrub_report,
+		wsPtr,
+		wsLen,
+	)
+	rep := scrubReportFromC(&sc.scrub_report)
+	if err := checkResult(rc, "cheetah_plan_scrub_extents"); err != nil {
+		return rep, err
+	}
+	return rep, nil
 }

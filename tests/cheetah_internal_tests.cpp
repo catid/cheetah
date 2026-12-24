@@ -1774,8 +1774,6 @@ void test_track_d_deferred_alpha_splithalf_and_vtbl3ac_oracle() {
             if (!cheetah_internal::isa_is_available(isa)) continue;
             const auto* pkt = portable::get_portable_kernels_for_isa(isa);
             if (!pkt || !pkt->gf16_matmul) continue;
-            const bool is_arm_neon = (isa == CHEETAH_ISA_NEON || isa == CHEETAH_ISA_NEON_SHA3 || isa == CHEETAH_ISA_SVE2);
-
             for (uint8_t alpha : {kDefaultTowerAlpha, kValidTowerAlphas[0], kValidTowerAlphas[99]}) {
                 for (uint32_t R : {1u, 2u, 3u, 5u, 8u}) {
                     for (uint32_t K : {1u, 7u, 9u, 17u, 33u}) {
@@ -1786,8 +1784,10 @@ void test_track_d_deferred_alpha_splithalf_and_vtbl3ac_oracle() {
                             tw[i] = make_tower_twiddle(mat[i], alpha);
                         }
                         for (size_t len : tail_and_edge_lens) {
-                            if (!is_arm_neon && (len & 63u) != 0u) continue;
-                            if (is_arm_neon && len < 64u && K > 9u && len != 2u && len != 30u && len != 62u) continue;
+                            if ((len & 63u) != 0u && K > 9u &&
+                                len != 2u && len != 30u && len != 62u && len != 66u && len != 126u) {
+                                continue;
+                            }
                             for (int mode = 0; mode < 8; ++mode) {
                                 const bool sp = (mode & 1) != 0;
                                 const bool dp = (mode & 2) != 0;

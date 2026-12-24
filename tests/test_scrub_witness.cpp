@@ -6,6 +6,7 @@
     Test Suite for Cheetah Sub-Block Silent Bit-Rot Witness & Scrub (`CHEETAH_2.1`, include/cheetah/scrub.h).
 */
 
+#include "cheetah.hpp"
 #include "cheetah/scrub.h"
 #include "scrub/scrub_kernels.hpp"
 
@@ -307,7 +308,10 @@ void run_geometry_suite(uint32_t K, uint32_t R, uint32_t num_threads, uint64_t& 
         std::vector<uint32_t> bad;
 
         /* 3B. Scattered 4K LBAs (each bad shard hits its own LBA + 1 multi-hit LBA on all `e` bad shards!):
-         *     BOTH 128-bit Witness mode AND 0.000%-tag Cross-LBA mode MUST heal 100% up to e = R! */
+         *     - Mode A (128-bit Witness) heals 100% up to e = R under default flags.
+         *     - Mode B (0%-tag Cross-LBA) heals up to e = R - 1 under default flags (CH-BUG-02: >= 1 spare
+         *       parity check), fails closed on the e == R multi-hit LBA by default, and heals 100% at e == R
+         *       when CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION is explicitly enabled! */
         for (int mode = 0; mode < 2; ++mode) {
             reset_work();
             std::vector<CheetahWitness128> tags = ref_tags;
@@ -322,15 +326,40 @@ void run_geometry_suite(uint32_t K, uint32_t R, uint32_t num_threads, uint64_t& 
                 }
             }
             CheetahScrubReport rep{};
-            const CheetahResult rc = cheetah_plan_scrub_extents(
-                plan, stripe_id, shard_bytes, block_bytes, work_ptrs,
-                (mode == 1) ? tags.data() : nullptr, 0u, &rep, scrub_ws.ptr, scrub_ws.len);
-            SCRUB_CHECK(rc == CHEETAH_SUCCESS);
-            SCRUB_CHECK(rep.uncorrectable_blocks == 0u && rep.blocks_healed >= 1u);
-            check_all_shards_exact();
-            if (mode == 1) {
-                SCRUB_CHECK(std::memcmp(tags.data(), ref_tags.data(),
-                                        tags.size() * sizeof(CheetahWitness128)) == 0);
+            if (mode == 0 && e == R) {
+                const CheetahResult rc_def = cheetah_plan_scrub_extents(
+                    plan, stripe_id, shard_bytes, block_bytes, work_ptrs,
+                    nullptr, 0u, &rep, scrub_ws.ptr, scrub_ws.len);
+                SCRUB_CHECK(rc_def == CHEETAH_UNCORRECTABLE);
+                SCRUB_CHECK(rep.uncorrectable_blocks == 1u);
+
+                /* Re-inject and verify opt-in stationary-drive R-promotion heals 100%! */
+                reset_work();
+                for (uint32_t k = 0u; k < e; ++k) {
+                    const size_t solo_lba = k % (num_blocks - 1u);
+                    work_shards[bad[k]].ptr[solo_lba * block_bytes + 17u * k] ^= static_cast<uint8_t>(0x55u + k);
+                    for (size_t q = 0u; q < 64u; ++q) {
+                        work_shards[bad[k]].ptr[(num_blocks - 1u) * block_bytes + q] ^=
+                            static_cast<uint8_t>(splitmix64(rng));
+                    }
+                }
+                const CheetahResult rc_opt = cheetah_plan_scrub_extents(
+                    plan, stripe_id, shard_bytes, block_bytes, work_ptrs,
+                    nullptr, CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION, &rep, scrub_ws.ptr, scrub_ws.len);
+                SCRUB_CHECK(rc_opt == CHEETAH_SUCCESS);
+                SCRUB_CHECK(rep.uncorrectable_blocks == 0u && rep.blocks_healed >= 1u);
+                check_all_shards_exact();
+            } else {
+                const CheetahResult rc = cheetah_plan_scrub_extents(
+                    plan, stripe_id, shard_bytes, block_bytes, work_ptrs,
+                    (mode == 1) ? tags.data() : nullptr, 0u, &rep, scrub_ws.ptr, scrub_ws.len);
+                SCRUB_CHECK(rc == CHEETAH_SUCCESS);
+                SCRUB_CHECK(rep.uncorrectable_blocks == 0u && rep.blocks_healed >= 1u);
+                check_all_shards_exact();
+                if (mode == 1) {
+                    SCRUB_CHECK(std::memcmp(tags.data(), ref_tags.data(),
+                                            tags.size() * sizeof(CheetahWitness128)) == 0);
+                }
             }
         }
 
@@ -369,8 +398,9 @@ void run_geometry_suite(uint32_t K, uint32_t R, uint32_t num_threads, uint64_t& 
                             plan, stripe_id, shard_bytes, block_bytes, work_ptrs, tags.data(),
                             0u, &rep, scrub_ws.ptr, scrub_ws.len) == CHEETAH_SUCCESS);
             SCRUB_CHECK(rep.blocks_healed == 1u && rep.uncorrectable_blocks == 0u);
-            SCRUB_CHECK(rep.bytes_rewritten ==
-                        static_cast<uint64_t>(e) * (block_bytes + sizeof(CheetahWitness128)));
+            /* CH-BUG-09: intact witness tags on data-only rot are verified, NOT redundantly rewritten! */
+            SCRUB_CHECK(rep.tags_regenerated == 0u);
+            SCRUB_CHECK(rep.bytes_rewritten == static_cast<uint64_t>(e) * block_bytes);
             check_all_shards_exact();
             SCRUB_CHECK(std::memcmp(tags.data(), ref_tags.data(),
                                     tags.size() * sizeof(CheetahWitness128)) == 0);
@@ -410,11 +440,11 @@ void run_geometry_suite(uint32_t K, uint32_t R, uint32_t num_threads, uint64_t& 
         SCRUB_CHECK(cheetah_plan_scrub_extents(plan, stripe_id, shard_bytes, block_bytes,
                                                work_ptrs, tags.data(), 0u, &mrep,
                                                scrub_ws.ptr, scrub_ws.len) == CHEETAH_SUCCESS);
-        SCRUB_CHECK(mrep.uncorrectable_blocks == 0u && mrep.tags_regenerated == R);
-        /* Exact NVMe wear check: only (R - 1) data sectors + R tags rewritten (0 B data on tag-only shard)! */
+        SCRUB_CHECK(mrep.uncorrectable_blocks == 0u && mrep.tags_regenerated == 1u);
+        /* Exact NVMe wear check (CH-BUG-09): only (R - 1) data sectors + 1 rotten tag rewritten! */
         SCRUB_CHECK(mrep.bytes_rewritten ==
                     static_cast<uint64_t>(R - 1u) * block_bytes +
-                    static_cast<uint64_t>(R) * sizeof(CheetahWitness128));
+                    sizeof(CheetahWitness128));
         check_all_shards_exact();
         SCRUB_CHECK(std::memcmp(tags.data(), ref_tags.data(),
                                 tags.size() * sizeof(CheetahWitness128)) == 0);
@@ -488,9 +518,363 @@ void run_geometry_suite(uint32_t K, uint32_t R, uint32_t num_threads, uint64_t& 
 
 }  // namespace
 
+// ============================================================================
+// 4. Round-3 Audit Dedicated Regressions (CH-BUG-01..04, 07..09, 11, 12 + CH-ALG-02)
+// ============================================================================
+void test_ch_bug_01_mode_a_torn_write_unverified_heal() {
+    constexpr uint32_t K = 10u, R = 4u, N = K + R;
+    constexpr size_t blk = 4096u, num_blocks = 8u, S = blk * num_blocks;
+    constexpr uint64_t stripe_id = 0xB0601CAFE0001ULL;
+
+    CheetahPlan* plan = nullptr;
+    SCRUB_CHECK(cheetah_plan_create(K, R, nullptr, &plan) == CHEETAH_SUCCESS && plan != nullptr);
+    size_t enc_ws_b = 0u, scrub_ws_b = 0u;
+    SCRUB_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_ENCODE, 0u, &enc_ws_b) == CHEETAH_SUCCESS);
+    SCRUB_CHECK(cheetah_plan_scrub_scratch_bytes(plan, S, blk, 0u, &scrub_ws_b) == CHEETAH_SUCCESS);
+    AlignedBuf enc_ws(enc_ws_b), scrub_ws(scrub_ws_b);
+
+    uint64_t rng = 0x1111222233334444ULL;
+    std::vector<AlignedBuf> ref_sh, stale_sh, work_sh;
+    ref_sh.reserve(N); stale_sh.reserve(N); work_sh.reserve(N);
+    const void* orig_p[N]; void* rec_p[R]; const void* all_cp[N];
+    const void* stale_cp[N]; void* work_p[N];
+    for (uint32_t j = 0u; j < N; ++j) {
+        ref_sh.emplace_back(S);
+        stale_sh.emplace_back(S);
+        work_sh.emplace_back(S);
+        for (size_t off = 0u; off < S; off += 8u) {
+            const uint64_t w1 = splitmix64(rng);
+            const uint64_t w2 = splitmix64(rng);
+            std::memcpy(ref_sh[j].ptr + off, &w1, 8u);
+            std::memcpy(stale_sh[j].ptr + off, &w2, 8u);
+        }
+        if (j < K) orig_p[j] = ref_sh[j].ptr;
+        else rec_p[j - K] = ref_sh[j].ptr;
+        all_cp[j] = ref_sh[j].ptr;
+        stale_cp[j] = stale_sh[j].ptr;
+        work_p[j] = work_sh[j].ptr;
+    }
+    SCRUB_CHECK(cheetah_plan_encode(plan, S, orig_p, rec_p, enc_ws.ptr, enc_ws.len) == CHEETAH_SUCCESS);
+
+    std::vector<CheetahWitness128> ref_tags(N * num_blocks), stale_tags(N * num_blocks);
+    SCRUB_CHECK(cheetah_plan_witness_generate(plan, stripe_id, S, blk, all_cp, ref_tags.data(), nullptr, 0u) == CHEETAH_SUCCESS);
+    SCRUB_CHECK(cheetah_plan_witness_generate(plan, stripe_id, S, blk, stale_cp, stale_tags.data(), nullptr, 0u) == CHEETAH_SUCCESS);
+
+    /* Case 0..3: witness-consistent lost/torn write on shard 0 LBA 5 (both data & tag from prior epoch)
+       paired with:
+         (0) 1-bit tag rot on shard 1 LBA 5 (n_bad = 1 < R),
+         (1) 1-bit data rot on shard 1 LBA 5 (n_bad = 1 < R),
+         (2) 1-bit data rot on shard 1 LBA 5 under CHEETAH_SCRUB_DATA_ONLY,
+         (3) CH-ALG-02: 1-bit data rot on shards 1..4 LBA 5 (n_bad == R == 4, intact tags on 1..4!).
+       In ALL 4 cases, post-decode parity / 128-bit stored-witness authentication MUST reject the
+       inconsistent reconstruction with 0 bytes mutated across all 14 shards and all tags! */
+    for (int subcase = 0; subcase < 4; ++subcase) {
+        for (uint32_t j = 0u; j < N; ++j) std::memcpy(work_sh[j].ptr, ref_sh[j].ptr, S);
+        std::vector<CheetahWitness128> tags = ref_tags;
+
+        /* Witness-consistent torn write on shard 0, LBA 5: */
+        std::memcpy(work_sh[0].ptr + 5u * blk, stale_sh[0].ptr + 5u * blk, blk);
+        tags[0u * num_blocks + 5u] = stale_tags[0u * num_blocks + 5u];
+
+        uint32_t flags = 0u;
+        if (subcase == 0) {
+            tags[1u * num_blocks + 5u].bytes[0] ^= 0x01u;
+        } else if (subcase == 1) {
+            work_sh[1].ptr[5u * blk + 19u] ^= 0x01u;
+        } else if (subcase == 2) {
+            work_sh[1].ptr[5u * blk + 19u] ^= 0x01u;
+            flags = CHEETAH_SCRUB_DATA_ONLY;
+        } else {
+            for (uint32_t j = 1u; j <= R; ++j) {
+                work_sh[j].ptr[5u * blk + 19u * j] ^= 0x01u;
+            }
+        }
+
+        std::vector<std::vector<uint8_t>> snap_sh(N);
+        for (uint32_t j = 0u; j < N; ++j) {
+            snap_sh[j].assign(work_sh[j].ptr, work_sh[j].ptr + S);
+        }
+        const std::vector<CheetahWitness128> snap_tags = tags;
+
+        CheetahScrubReport rep{};
+        const CheetahResult rc = cheetah_plan_scrub_extents(
+            plan, stripe_id, S, blk, work_p, tags.data(), flags, &rep, scrub_ws.ptr, scrub_ws.len);
+        SCRUB_CHECK(rc == CHEETAH_UNCORRECTABLE);
+        SCRUB_CHECK(rep.uncorrectable_blocks == 1u);
+        SCRUB_CHECK(rep.blocks_healed == 0u && rep.tags_regenerated == 0u && rep.bytes_rewritten == 0u);
+        for (uint32_t j = 0u; j < N; ++j) {
+            SCRUB_CHECK(std::memcmp(work_sh[j].ptr, snap_sh[j].data(), S) == 0);
+        }
+        SCRUB_CHECK(std::memcmp(tags.data(), snap_tags.data(), tags.size() * sizeof(CheetahWitness128)) == 0);
+    }
+
+    cheetah_plan_destroy(plan);
+    std::printf("[PASS] CH-BUG-01 + CH-ALG-02: Mode A torn-write fail-closed parity & n_bad==R 128-bit witness auth\n");
+}
+
+void test_ch_bug_02_mode_b_tautological_r_promotion() {
+    constexpr uint32_t K = 4u, R = 2u, N = K + R;
+    constexpr size_t blk = 4096u, num_blocks = 4u, S = blk * num_blocks;
+
+    CheetahPlan* plan = nullptr;
+    SCRUB_CHECK(cheetah_plan_create(K, R, nullptr, &plan) == CHEETAH_SUCCESS && plan != nullptr);
+    size_t enc_ws_b = 0u, scrub_ws_b = 0u;
+    SCRUB_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_ENCODE, 0u, &enc_ws_b) == CHEETAH_SUCCESS);
+    SCRUB_CHECK(cheetah_plan_scrub_scratch_bytes(plan, S, blk, 0u, &scrub_ws_b) == CHEETAH_SUCCESS);
+    AlignedBuf enc_ws(enc_ws_b), scrub_ws(scrub_ws_b);
+
+    uint64_t rng = 0x2222333344445555ULL;
+    std::vector<AlignedBuf> ref_sh, work_sh;
+    ref_sh.reserve(N); work_sh.reserve(N);
+    const void* orig_p[K]; void* rec_p[R]; void* work_p[N];
+    for (uint32_t j = 0u; j < N; ++j) {
+        ref_sh.emplace_back(S);
+        work_sh.emplace_back(S);
+        if (j < K) {
+            for (size_t off = 0u; off < S; off += 8u) {
+                const uint64_t w = splitmix64(rng);
+                std::memcpy(ref_sh[j].ptr + off, &w, 8u);
+            }
+            orig_p[j] = ref_sh[j].ptr;
+        } else {
+            rec_p[j - K] = ref_sh[j].ptr;
+        }
+        work_p[j] = work_sh[j].ptr;
+    }
+    SCRUB_CHECK(cheetah_plan_encode(plan, S, orig_p, rec_p, enc_ws.ptr, enc_ws.len) == CHEETAH_SUCCESS);
+    for (uint32_t j = 0u; j < N; ++j) std::memcpy(work_sh[j].ptr, ref_sh[j].ptr, S);
+
+    /* Pass 1 seeds S = {0, 1} (|S| = 2 == R) via single-shard errors on LBA 0 and LBA 1.
+       LBA 2 has 2-shard corruption on {2, 3} (completely disjoint from S!). */
+    work_sh[0].ptr[0u * blk + 11u] ^= 0x5Au;
+    work_sh[1].ptr[1u * blk + 23u] ^= 0xA5u;
+    for (size_t q = 0u; q < 64u; ++q) {
+        work_sh[2].ptr[2u * blk + q] ^= 0xCCu;
+        work_sh[3].ptr[2u * blk + q] ^= 0x33u;
+    }
+    std::vector<uint8_t> lba2_sh2(work_sh[2].ptr + 2u * blk, work_sh[2].ptr + 3u * blk);
+    std::vector<uint8_t> lba2_sh3(work_sh[3].ptr + 2u * blk, work_sh[3].ptr + 3u * blk);
+
+    CheetahScrubReport rep{};
+    const CheetahResult rc = cheetah_plan_scrub_extents(
+        plan, 0xB0602ULL, S, blk, work_p, nullptr, 0u, &rep, scrub_ws.ptr, scrub_ws.len);
+    SCRUB_CHECK(rc == CHEETAH_UNCORRECTABLE);
+    SCRUB_CHECK(rep.uncorrectable_blocks == 1u);
+    SCRUB_CHECK(rep.blocks_healed == 2u);
+    SCRUB_CHECK(rep.blocks_verified_clean == 1u);
+    /* LBAs 0 and 1 healed; LBA 2 shards 0 & 1 MUST NOT be overwritten with garbage! */
+    for (uint32_t j = 0u; j < N; ++j) {
+        SCRUB_CHECK(std::memcmp(work_sh[j].ptr + 0u * blk, ref_sh[j].ptr + 0u * blk, blk) == 0);
+        SCRUB_CHECK(std::memcmp(work_sh[j].ptr + 1u * blk, ref_sh[j].ptr + 1u * blk, blk) == 0);
+        SCRUB_CHECK(std::memcmp(work_sh[j].ptr + 3u * blk, ref_sh[j].ptr + 3u * blk, blk) == 0);
+    }
+    SCRUB_CHECK(std::memcmp(work_sh[0].ptr + 2u * blk, ref_sh[0].ptr + 2u * blk, blk) == 0);
+    SCRUB_CHECK(std::memcmp(work_sh[1].ptr + 2u * blk, ref_sh[1].ptr + 2u * blk, blk) == 0);
+    SCRUB_CHECK(std::memcmp(work_sh[2].ptr + 2u * blk, lba2_sh2.data(), blk) == 0);
+    SCRUB_CHECK(std::memcmp(work_sh[3].ptr + 2u * blk, lba2_sh3.data(), blk) == 0);
+
+    cheetah_plan_destroy(plan);
+    std::printf("[PASS] CH-BUG-02: Mode B rejects tautological |S|==R Pass-2 promotion with 0 intact-data clobbers\n");
+}
+
+void test_ch_bug_03_mode_a_matching_bitflips() {
+    constexpr uint32_t K = 4u, R = 2u, N = K + R;
+    constexpr size_t blk = 4096u, num_blocks = 2u, S = blk * num_blocks;
+    constexpr uint64_t stripe_id = 0xB0603ULL;
+
+    CheetahPlan* plan = nullptr;
+    SCRUB_CHECK(cheetah_plan_create(K, R, nullptr, &plan) == CHEETAH_SUCCESS && plan != nullptr);
+    size_t enc_ws_b = 0u, scrub_ws_b = 0u;
+    SCRUB_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_ENCODE, 0u, &enc_ws_b) == CHEETAH_SUCCESS);
+    SCRUB_CHECK(cheetah_plan_scrub_scratch_bytes(plan, S, blk, 0u, &scrub_ws_b) == CHEETAH_SUCCESS);
+    AlignedBuf enc_ws(enc_ws_b), scrub_ws(scrub_ws_b);
+
+    uint64_t rng = 0x3333444455556666ULL;
+    std::vector<AlignedBuf> ref_sh, work_sh;
+    ref_sh.reserve(N); work_sh.reserve(N);
+    const void* orig_p[K]; void* rec_p[R]; const void* all_cp[N]; void* work_p[N];
+    for (uint32_t j = 0u; j < N; ++j) {
+        ref_sh.emplace_back(S);
+        work_sh.emplace_back(S);
+        if (j < K) {
+            for (size_t off = 0u; off < S; off += 8u) {
+                const uint64_t w = splitmix64(rng);
+                std::memcpy(ref_sh[j].ptr + off, &w, 8u);
+            }
+            orig_p[j] = ref_sh[j].ptr;
+        } else {
+            rec_p[j - K] = ref_sh[j].ptr;
+        }
+        all_cp[j] = ref_sh[j].ptr;
+        work_p[j] = work_sh[j].ptr;
+    }
+    SCRUB_CHECK(cheetah_plan_encode(plan, S, orig_p, rec_p, enc_ws.ptr, enc_ws.len) == CHEETAH_SUCCESS);
+    std::vector<CheetahWitness128> ref_tags(N * num_blocks);
+    SCRUB_CHECK(cheetah_plan_witness_generate(plan, stripe_id, S, blk, all_cp, ref_tags.data(), nullptr, 0u) == CHEETAH_SUCCESS);
+
+    for (uint32_t j = 0u; j < N; ++j) std::memcpy(work_sh[j].ptr, ref_sh[j].ptr, S);
+    std::vector<CheetahWitness128> tags = ref_tags;
+    /* Identical bit-flips at the same byte offset on 2 data shards (cancels P = XOR parity at R = 2!):
+       Mode A (128-bit witness) heals both data shards instead of miscorrecting Q! */
+    work_sh[0].ptr[1u * blk + 137u] ^= 0x08u;
+    work_sh[1].ptr[1u * blk + 137u] ^= 0x08u;
+    CheetahScrubReport rep{};
+    SCRUB_CHECK(cheetah_plan_scrub_extents(plan, stripe_id, S, blk, work_p, tags.data(), 0u, &rep,
+                                           scrub_ws.ptr, scrub_ws.len) == CHEETAH_SUCCESS);
+    SCRUB_CHECK(rep.blocks_healed == 1u && rep.tags_regenerated == 0u && rep.bytes_rewritten == 2u * blk);
+    for (uint32_t j = 0u; j < N; ++j) {
+        SCRUB_CHECK(std::memcmp(work_sh[j].ptr, ref_sh[j].ptr, S) == 0);
+    }
+
+    cheetah_plan_destroy(plan);
+    std::printf("[PASS] CH-BUG-03: Mode A heals rank-1 P-canceling 2-shard bit-flips at R=2 without Q miscorrection\n");
+}
+
+void test_ch_bug_04_report_buckets_and_data_only_parity_rot() {
+    constexpr uint32_t K = 6u, R = 3u, N = K + R;
+    constexpr size_t blk = 4096u, num_blocks = 4u, S = blk * num_blocks;
+    constexpr uint64_t stripe_id = 0xB0604ULL;
+
+    CheetahPlan* plan = nullptr;
+    SCRUB_CHECK(cheetah_plan_create(K, R, nullptr, &plan) == CHEETAH_SUCCESS && plan != nullptr);
+    size_t enc_ws_b = 0u, scrub_ws_b = 0u;
+    SCRUB_CHECK(cheetah_plan_scratch_bytes(plan, S, CHEETAH_OP_ENCODE, 0u, &enc_ws_b) == CHEETAH_SUCCESS);
+    SCRUB_CHECK(cheetah_plan_scrub_scratch_bytes(plan, S, blk, CHEETAH_SCRUB_DATA_ONLY, &scrub_ws_b) == CHEETAH_SUCCESS);
+    AlignedBuf enc_ws(enc_ws_b), scrub_ws(scrub_ws_b);
+
+    uint64_t rng = 0x4444555566667777ULL;
+    std::vector<AlignedBuf> ref_sh, work_sh;
+    ref_sh.reserve(N); work_sh.reserve(N);
+    const void* orig_p[K]; void* rec_p[R]; const void* all_cp[N]; void* work_p[N];
+    for (uint32_t j = 0u; j < N; ++j) {
+        ref_sh.emplace_back(S);
+        work_sh.emplace_back(S);
+        if (j < K) {
+            for (size_t off = 0u; off < S; off += 8u) {
+                const uint64_t w = splitmix64(rng);
+                std::memcpy(ref_sh[j].ptr + off, &w, 8u);
+            }
+            orig_p[j] = ref_sh[j].ptr;
+        } else {
+            rec_p[j - K] = ref_sh[j].ptr;
+        }
+        all_cp[j] = ref_sh[j].ptr;
+        work_p[j] = work_sh[j].ptr;
+    }
+    SCRUB_CHECK(cheetah_plan_encode(plan, S, orig_p, rec_p, enc_ws.ptr, enc_ws.len) == CHEETAH_SUCCESS);
+    std::vector<CheetahWitness128> ref_tags(N * num_blocks);
+    SCRUB_CHECK(cheetah_plan_witness_generate(plan, stripe_id, S, blk, all_cp, ref_tags.data(), nullptr, 0u) == CHEETAH_SUCCESS);
+
+    /* 1. Mode B (tags_inout == nullptr) under CHEETAH_SCRUB_DATA_ONLY:
+          LBA 0: parity shard K rot (Pass 1, e = 1 <= floor(3/2))
+          LBA 1: parity shard K+1 rot (Pass 1, e = 1 <= floor(3/2)) -> seeds S = {K, K+1} (|S| = 2 <= R - 1 = 2)
+          LBA 2: parity shards K and K+1 rot (Pass 2, e = 2 > floor(3/2))
+          LBA 3: completely clean!
+          Only LBA 3 may be counted in blocks_verified_clean (1, NEVER 3 or 4!). */
+    for (uint32_t j = 0u; j < N; ++j) std::memcpy(work_sh[j].ptr, ref_sh[j].ptr, S);
+    work_sh[K].ptr[0u * blk + 7u] ^= 0x11u;
+    work_sh[K + 1u].ptr[1u * blk + 9u] ^= 0x22u;
+    work_sh[K].ptr[2u * blk + 13u] ^= 0x44u;
+    work_sh[K + 1u].ptr[2u * blk + 13u] ^= 0x88u;
+
+    CheetahScrubReport rep_b{};
+    SCRUB_CHECK(cheetah_plan_scrub_extents(plan, stripe_id, S, blk, work_p, nullptr,
+                                           CHEETAH_SCRUB_DATA_ONLY, &rep_b,
+                                           scrub_ws.ptr, scrub_ws.len) == CHEETAH_SUCCESS);
+    SCRUB_CHECK(rep_b.blocks_total == 4u);
+    SCRUB_CHECK(rep_b.blocks_verified_clean == 1u);
+    SCRUB_CHECK(rep_b.blocks_healed == 0u && rep_b.uncorrectable_blocks == 0u && rep_b.bytes_rewritten == 0u);
+
+    /* 2. Mode A (tags_inout != nullptr) under CHEETAH_SCRUB_DATA_ONLY on same parity-only corruptions: */
+    std::vector<CheetahWitness128> tags = ref_tags;
+    CheetahScrubReport rep_a{};
+    SCRUB_CHECK(cheetah_plan_scrub_extents(plan, stripe_id, S, blk, work_p, tags.data(),
+                                           CHEETAH_SCRUB_DATA_ONLY, &rep_a,
+                                           scrub_ws.ptr, scrub_ws.len) == CHEETAH_SUCCESS);
+    SCRUB_CHECK(rep_a.blocks_total == 4u);
+    SCRUB_CHECK(rep_a.blocks_verified_clean == 1u);
+    SCRUB_CHECK(rep_a.blocks_healed == 0u && rep_a.uncorrectable_blocks == 0u && rep_a.bytes_rewritten == 0u);
+
+    cheetah_plan_destroy(plan);
+    std::printf("[PASS] CH-BUG-04: Parity-only rot under DATA_ONLY never inflates blocks_verified_clean in Mode A or Mode B\n");
+}
+
+void test_ch_bug_07_08_09_11_12_p2_regressions() {
+    using cheetah_internal::scrub::detect_best_witness_isa;
+    using cheetah_internal::scrub::WitnessIsa;
+
+    /* CH-BUG-07: Plan ISA cap prevents EVEX/ZMM or SIMD witness execution on lower-pinned plans. */
+    SCRUB_CHECK(detect_best_witness_isa(CHEETAH_ISA_SCALAR) == WitnessIsa::Scalar);
+    SCRUB_CHECK(detect_best_witness_isa(CHEETAH_ISA_WASM_SIMD128) == WitnessIsa::Scalar);
+    SCRUB_CHECK(detect_best_witness_isa(CHEETAH_ISA_SSSE3) != WitnessIsa::Vaes);
+    SCRUB_CHECK(detect_best_witness_isa(CHEETAH_ISA_AVX2) != WitnessIsa::Vaes);
+    SCRUB_CHECK(detect_best_witness_isa(CHEETAH_ISA_AVX2_GFNI) != WitnessIsa::Vaes);
+
+    CheetahOptions sc_opts = cheetah_options_default();
+    sc_opts.cpu_isa = CHEETAH_ISA_SCALAR;
+    CheetahPlan* sc_plan = nullptr;
+    SCRUB_CHECK(cheetah_plan_create(4u, 2u, &sc_opts, &sc_plan) == CHEETAH_SUCCESS && sc_plan != nullptr);
+
+    /* CH-BUG-08: cheetah_plan_scrub_scratch_bytes MUST zero *out_bytes on every error path. */
+    size_t sentinel = 0xDEADBEEFCAFEBABEULL;
+    SCRUB_CHECK(cheetah_plan_scrub_scratch_bytes(nullptr, 4096u, 4096u, 0u, &sentinel) == CHEETAH_INVALID_ARGUMENT);
+    SCRUB_CHECK(sentinel == 0u);
+    sentinel = 0xDEADBEEFCAFEBABEULL;
+    SCRUB_CHECK(cheetah_plan_scrub_scratch_bytes(sc_plan, 4096u, 100u, 0u, &sentinel) == CHEETAH_INVALID_SIZE);
+    SCRUB_CHECK(sentinel == 0u);
+    sentinel = 0xDEADBEEFCAFEBABEULL;
+    SCRUB_CHECK(cheetah_plan_scrub_scratch_bytes(sc_plan, 4096u, 4096u, 0x100u, &sentinel) == CHEETAH_INVALID_ARGUMENT);
+    SCRUB_CHECK(sentinel == 0u);
+
+    /* CH-BUG-12: 64-bit block_bytes > CHEETAH_SCRUB_MAX_BLOCK_BYTES (2 GiB) rejected cleanly. */
+    if constexpr (sizeof(size_t) == 8u) {
+        const size_t huge_blk = (size_t{1u} << 32u); /* 4 GiB */
+        sentinel = 0xDEADBEEFCAFEBABEULL;
+        SCRUB_CHECK(cheetah_plan_scrub_scratch_bytes(sc_plan, huge_blk, huge_blk, 0u, &sentinel) ==
+                    CHEETAH_INVALID_SIZE);
+        SCRUB_CHECK(sentinel == 0u);
+    }
+    cheetah_plan_destroy(sc_plan);
+
+    /* CH-BUG-09 + CH-BUG-11: C++ RAII cheetah::Plan scrub wrappers + 0 tag rewrite on data-only rot! */
+    cheetah::Options cpp_opts;
+    cpp_opts.cpu_isa = CHEETAH_ISA_SCALAR;
+    cheetah::Plan cpp_plan(6u, 3u, cpp_opts);
+    constexpr size_t S = 512u, blk = 128u, nb = S / blk;
+    auto enc_sc = cpp_plan.make_scratch(S, CHEETAH_OP_ENCODE);
+    auto scrub_sc = cpp_plan.make_scrub_scratch(S, blk);
+
+    std::vector<std::vector<uint8_t>> shards(9u, std::vector<uint8_t>(S));
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        for (size_t b = 0u; b < S; ++b) shards[i][b] = static_cast<uint8_t>((i * 29u + b * 7u + 3u) & 0xFFu);
+    }
+    std::span<const std::vector<uint8_t>> d_span(shards.data(), 6u);
+    std::span<std::vector<uint8_t>> p_span(shards.data() + 6u, 3u);
+    SCRUB_CHECK(cpp_plan.encode(S, d_span, p_span, enc_sc) == CHEETAH_SUCCESS);
+    const auto orig = shards;
+
+    std::vector<cheetah::Witness128> tags(9u * nb);
+    SCRUB_CHECK(cpp_plan.witness_generate(0xC0FFEE99ULL, S, blk, shards, tags, scrub_sc) == CHEETAH_SUCCESS);
+    const auto orig_tags = tags;
+
+    /* Single data byte flip with intact witness tag -> 0 tags regenerated, exact blk bytes rewritten! */
+    shards[2][2u * blk + 19u] ^= 0x7Fu;
+    cheetah::ScrubReport rep{};
+    SCRUB_CHECK(cpp_plan.scrub_extents(0xC0FFEE99ULL, S, blk, shards, tags, scrub_sc, 0u, &rep) == CHEETAH_SUCCESS);
+    SCRUB_CHECK(rep.blocks_healed == 1u && rep.tags_regenerated == 0u && rep.bytes_rewritten == blk);
+    SCRUB_CHECK(shards == orig && std::memcmp(tags.data(), orig_tags.data(), tags.size() * sizeof(cheetah::Witness128)) == 0);
+
+    std::printf("[PASS] CH-BUG-07/08/09/11/12: Witness ISA cap, *out_bytes=0, 0-tag-rewrite, C++ wrappers & >2GiB block cap\n");
+}
+
 int main() {
     test_cross_isa_witness_parity();
     test_contracts_and_immutability();
+    test_ch_bug_01_mode_a_torn_write_unverified_heal();
+    test_ch_bug_02_mode_b_tautological_r_promotion();
+    test_ch_bug_03_mode_a_matching_bitflips();
+    test_ch_bug_04_report_buckets_and_data_only_parity_rot();
+    test_ch_bug_07_08_09_11_12_p2_regressions();
 
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
     for (uint32_t nt : {1u, 4u}) {

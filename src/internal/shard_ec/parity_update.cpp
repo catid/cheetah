@@ -13,7 +13,6 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <mutex>
 
 #include "cheetah_compiler.hpp"
 #include "core/generator_column.hpp"
@@ -1771,18 +1770,6 @@ bool layout_update_workspace_checked(const IErasureCodec* codec,
     }
     out_bytes = view.total_bytes;
     return true;
-}
-
-size_t layout_update_workspace(const IErasureCodec* codec,
-                               uint32_t K,
-                               uint32_t R,
-                               uint8_t granularity,
-                               size_t buffer_bytes,
-                               uint32_t num_updates) noexcept {
-    size_t out = 0u;
-    return layout_update_workspace_checked(codec, K, R, granularity, buffer_bytes, num_updates, out)
-               ? out
-               : size_t{0u};
 }
 
 CheetahResult execute_plan_update_parity_batch(const IErasureCodec* codec,

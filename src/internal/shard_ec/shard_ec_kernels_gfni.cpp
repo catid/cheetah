@@ -1240,6 +1240,15 @@ CHEETAH_NOINLINE void scale_gf32_gfni(uint8_t* dst,
     fill_m16(static_cast<uint16_t>(w_lo ^ w_hi), alpha, sc.m2_k0, sc.m2_k1, sc.m2_k2);
 
     const size_t full_len = len & ~size_t{127u};
+    if (w_hi == 0u) {
+        if (full_len > 0u) {
+            scale_gf16_gfni(dst, src, full_len, w_lo, alpha, true, xor_acc);
+        }
+        if (full_len + 64u <= len) {
+            gf32_scale_tail64_gfni(dst + full_len, src + full_len, sc, xor_acc);
+        }
+        return;
+    }
     if (xor_acc) {
         for (size_t i = 0u; i < full_len; i += 128u) {
             const Scale32Consts* cp = pin_ptr(&sc);
@@ -1394,6 +1403,10 @@ CHEETAH_NOINLINE void scale_gf32_interleaved_gfni(uint8_t* dst,
     const uint16_t w_hi = static_cast<uint16_t>(c >> 16u);
     if (w_hi == 0u && (w_lo >> 8u) == 0u) {
         scale_gf8_gfni(dst, src, len, static_cast<uint8_t>(w_lo), xor_acc);
+        return;
+    }
+    if (w_hi == 0u) {
+        scale_gf16_gfni(dst, src, len, w_lo, alpha, false, xor_acc);
         return;
     }
 

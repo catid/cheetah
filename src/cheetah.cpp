@@ -16,13 +16,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <list>
 #include <memory>
-#include <mutex>
 #include <new>
-#include <stdexcept>
 #include <type_traits>
-#include <unordered_map>
 
 #include "core/codec_api.hpp"
 #include "core/gf256.hpp"
@@ -3256,21 +3252,23 @@ bool scrub_plan_overlaps(const CheetahPlan* plan, cheetah_core::overlap::ByteSpa
     return plan ? plan->overlaps_state_fast(span) : false;
 }
 
+cheetah_core::CodecStatus scrub_decode_block(const cheetah_core::IErasureCodec* codec,
+                                             uint8_t* const* dec_ptrs,
+                                             const uint8_t* mask,
+                                             size_t block_bytes,
+                                             uint8_t* op_ws,
+                                             size_t decode_ws_bytes,
+                                             cheetah_core::PinnedThreadPool* pool) noexcept {
+    NonOwningWorkspaceView cws(op_ws, decode_ws_bytes);
+    return codec->decode(
+        dec_ptrs, mask, block_bytes, cws.ws, pool, cheetah_core::DecodeMode::RecoverAllErased);
+}
+
 ScrubPoolLease::ScrubPoolLease(const CheetahPlan* plan) noexcept {
-    if (!plan) return;
-    auto* bank = const_cast<CheetahThreadPool*>(plan->pool_bank());
-    if (!bank || bank->nominal_threads <= 1u || bank->num_slots == 0u ||
-        !bank->slots[0].pool || bank->slots[0].pool->is_forked_child()) {
-        return;
-    }
-    for (uint32_t i = 0u; i < bank->num_slots; ++i) {
-        PoolLeaseNode& slot = bank->slots[i];
-        if (slot.pool && !slot.in_use.exchange(true, std::memory_order_acquire)) {
-            leased_slot = &slot;
-            ptr = slot.pool.get();
-            return;
-        }
-    }
+    PoolLeaseGuard g(plan ? plan->pool_bank() : nullptr);
+    leased_slot = g.leased;
+    ptr = g.ptr;
+    g.leased = nullptr;
 }
 
 ScrubPoolLease::~ScrubPoolLease() noexcept {

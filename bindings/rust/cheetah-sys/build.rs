@@ -35,6 +35,11 @@ const GROUP_S_SSSE3: &[&str] = &[
     "src/internal/portable/kernels_ssse3.cpp",
 ];
 
+/// AE: Pure SSE2 + AES-NI scrub witness leaf TU (1 file, -fno-exceptions).
+const GROUP_AE_AESNI: &[&str] = &[
+    "src/internal/scrub/scrub_kernels_aesni.cpp",
+];
+
 /// A: Pure AVX2 leaf TU (1 file, no GFNI/BMI/POPCNT/FMA/F16C/AVX-512, -fno-exceptions).
 const GROUP_A_AVX2: &[&str] = &[
     "src/internal/portable/kernels_avx2.cpp",
@@ -52,6 +57,11 @@ const GROUP_G_AVX2_GFNI: &[&str] = &[
 /// Z: Plain AVX-512F/BW/VL portable leaf TU (1 file, no GFNI, -fno-exceptions).
 const GROUP_Z_AVX512: &[&str] = &[
     "src/internal/portable/kernels_avx512.cpp",
+];
+
+/// ZV: AVX-512F/BW/VL + VAES scrub witness leaf TU (1 file, no GFNI, -fno-exceptions).
+const GROUP_ZV_AVX512_VAES: &[&str] = &[
+    "src/internal/scrub/scrub_kernels_vaes.cpp",
 ];
 
 /// ZG: AVX-512F/BW/VL + GFNI leaf TUs (5 files, -fno-exceptions).
@@ -83,6 +93,11 @@ const GROUP_N_NEON: &[&str] = &[
 /// NP: ARMv8 Crypto PMULL64 leaf TU (1 file, -fno-exceptions).
 const GROUP_NP_NEON_PMULL: &[&str] = &[
     "src/internal/portable/kernels_neon_pmull.cpp",
+];
+
+/// NA: ARMv8 FEAT_AES scrub witness leaf TU (1 file, -fno-exceptions).
+const GROUP_NA_NEON_AES: &[&str] = &[
+    "src/internal/scrub/scrub_kernels_arm64_aes.cpp",
 ];
 
 /// NS: ARMv8.2-A FEAT_SHA3 (EOR3) NEON leaf TU (1 file, -fno-exceptions).
@@ -241,6 +256,67 @@ const X86_AVX512_GFNI_FLAGS: &[&str] = &[
     "-mno-avx512cd",
     "-mno-avx512vbmi",
     "-mno-avx512vbmi2",
+];
+
+const X86_AESNI_ONLY_FLAGS: &[&str] = &[
+    "-march=x86-64",
+    "-msse2",
+    "-maes",
+    "-mno-sse3",
+    "-mno-ssse3",
+    "-mno-sse4.1",
+    "-mno-sse4.2",
+    "-mno-sse4a",
+    "-mno-avx",
+    "-mno-avx2",
+    "-mno-avx512f",
+    "-mno-avx512vl",
+    "-mno-avx512bw",
+    "-mno-avx512dq",
+    "-mno-avx512cd",
+    "-mno-avx512vbmi",
+    "-mno-avx512vbmi2",
+    "-mno-gfni",
+    "-mno-pclmul",
+    "-mno-vpclmulqdq",
+    "-mno-vaes",
+    "-mno-sha",
+    "-mno-bmi",
+    "-mno-bmi2",
+    "-mno-popcnt",
+    "-mno-lzcnt",
+    "-mno-fma",
+    "-mno-f16c",
+    "-mno-adx",
+    "-mno-movbe",
+    "-mno-cx16",
+    "-mno-sahf",
+];
+
+const X86_AVX512_VAES_FLAGS: &[&str] = &[
+    "-march=x86-64",
+    "-mavx2",
+    "-mavx512f",
+    "-mavx512bw",
+    "-mavx512vl",
+    "-mvaes",
+    "-maes",
+    "-mno-gfni",
+    "-mno-pclmul",
+    "-mno-vpclmulqdq",
+    "-mno-sha",
+    "-mno-bmi",
+    "-mno-bmi2",
+    "-mno-popcnt",
+    "-mno-lzcnt",
+    "-mno-avx512dq",
+    "-mno-avx512cd",
+    "-mno-avx512vbmi",
+    "-mno-avx512vbmi2",
+    "-mno-adx",
+    "-mno-movbe",
+    "-mno-cx16",
+    "-mno-sahf",
 ];
 
 fn locate_source_root(manifest_dir: &Path) -> PathBuf {
@@ -452,6 +528,74 @@ fn probe_cxx_flags(
     let mut cmd = compiler.to_command();
     cmd.arg("-c").arg(&src_path);
     if is_clang_cl {
+        cmd.arg(format!("/Fo{}", obj_path.display()));
+    } else {
+        cmd.arg("-o").arg(&obj_path);
+    }
+    match cmd.output() {
+        Ok(out) => out.status.success() && obj_path.is_file(),
+        Err(_) => false,
+    }
+}
+
+fn probe_arm64_aes_compile(
+    src_root: &Path,
+    out_dir: &Path,
+    flags: &[&str],
+    is_msvc_cl: bool,
+    is_clang_cl: bool,
+) -> bool {
+    if !is_msvc_cl && !probe_cxx_flags(src_root, out_dir, flags, is_clang_cl) {
+        return false;
+    }
+    let probe_dir = out_dir.join("cheetah_arm64_aes_probe");
+    if fs::create_dir_all(&probe_dir).is_err() {
+        return false;
+    }
+    let src_path = probe_dir.join("arm64_aes_probe.cpp");
+    let obj_path = probe_dir.join(if is_msvc_cl || is_clang_cl {
+        "arm64_aes_probe.obj"
+    } else {
+        "arm64_aes_probe.o"
+    });
+    let _ = fs::remove_file(&obj_path);
+    let snippet = concat!(
+        "#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_ARM64)\n",
+        "# include <arm64_neon.h>\n",
+        "#else\n",
+        "# include <arm_neon.h>\n",
+        "#endif\n",
+        "int cheetah_arm64_aes_probe_fn() {\n",
+        "    uint8x16_t z = vdupq_n_u8(0);\n",
+        "    return static_cast<int>(vgetq_lane_u8(vaesmcq_u8(vaeseq_u8(z, z)), 0));\n",
+        "}\n",
+    );
+    if fs::write(&src_path, snippet).is_err() {
+        return false;
+    }
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .opt_level(3)
+        .inherit_rustflags(false)
+        .out_dir(&probe_dir)
+        .include(src_root.join("include"));
+    if is_msvc_cl || is_clang_cl {
+        build.flag("/std:c++20");
+    } else {
+        build.flag("-std=c++20");
+    }
+    for &f in flags {
+        if is_clang_cl {
+            build.flag(format!("/clang:{f}"));
+        } else {
+            build.flag(f);
+        }
+    }
+    let compiler = build.get_compiler();
+    let mut cmd = compiler.to_command();
+    cmd.arg("-c").arg(&src_path);
+    if is_msvc_cl || is_clang_cl {
         cmd.arg(format!("/Fo{}", obj_path.display()));
     } else {
         cmd.arg("-o").arg(&obj_path);
@@ -712,15 +856,19 @@ fn main() {
     let mut isa_defines: Vec<(&str, &str)> = Vec::new();
     let mut has_avx512_gfni = false;
     let mut has_avx512_portable = false;
+    let mut has_x86_aesni = false;
+    let mut has_x86_vaes = false;
     let mut has_prefer_vw512 = false;
     let mut is_x86_pre_clang20 = false;
     let mut tune_flag: Option<&str> = None;
     let mut arm64_base_flags: Vec<&str> = Vec::new();
     let mut arm64_pmull_flags: Vec<&str> = Vec::new();
+    let mut arm64_aes_flags: Vec<&str> = Vec::new();
     let mut arm64_sha3_flags: Vec<&str> = Vec::new();
     let mut arm64_has_mtune_generic = false;
     let mut arm64_has_sve_scalable = false;
     let mut has_arm64_pmull = false;
+    let mut has_arm64_aes = false;
     let mut has_arm64_sha3 = false;
     let mut has_arm64_sve2 = false;
     let mut arm32_has_neon = false;
@@ -736,13 +884,32 @@ fn main() {
                 .inherit_rustflags(false)
                 .is_flag_supported("/arch:AVX512")
                 .unwrap_or(false);
+            has_x86_aesni = src_root
+                .join("src/internal/scrub/scrub_kernels_aesni.cpp")
+                .is_file();
             if msvc_avx512 {
                 has_avx512_gfni = true;
                 has_avx512_portable = src_root
                     .join("src/internal/portable/kernels_avx512.cpp")
                     .is_file();
+                has_x86_vaes = src_root
+                    .join("src/internal/scrub/scrub_kernels_vaes.cpp")
+                    .is_file();
             }
         } else {
+            has_x86_aesni = src_root
+                .join("src/internal/scrub/scrub_kernels_aesni.cpp")
+                .is_file()
+                && probe_cxx_flags(&src_root, &out_dir, &["-msse2", "-maes"], is_clang_cl);
+            has_x86_vaes = src_root
+                .join("src/internal/scrub/scrub_kernels_vaes.cpp")
+                .is_file()
+                && probe_cxx_flags(
+                    &src_root,
+                    &out_dir,
+                    &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mvaes", "-maes"],
+                    is_clang_cl,
+                );
             has_avx512_gfni = probe_cxx_flags(
                 &src_root,
                 &out_dir,
@@ -783,6 +950,12 @@ fn main() {
         }
         if has_avx512_portable {
             isa_defines.push(("CHEETAH_HAS_AVX512_PORTABLE", "1"));
+        }
+        if has_x86_aesni {
+            isa_defines.push(("CHEETAH_HAS_X86_AESNI", "1"));
+        }
+        if has_x86_vaes {
+            isa_defines.push(("CHEETAH_HAS_X86_VAES", "1"));
         }
     } else if target_arch == "aarch64" {
         isa_defines.push(("CHEETAH_HAS_NEON", "1"));
@@ -874,6 +1047,61 @@ fn main() {
                 }
             }
             if src_root
+                .join("src/internal/scrub/scrub_kernels_arm64_aes.cpp")
+                .is_file()
+            {
+                if is_apple_os {
+                    let apple_aes_pair = [
+                        "-march=armv8-a+simd+nosve+nosha3+nolse+aes",
+                        "-mcpu=generic+nosve+nosha3+nolse+aes",
+                    ];
+                    let apple_crypto_mcpu = ["-mcpu=generic+nosve+nosha3+nolse+crypto"];
+                    if is_clang
+                        && probe_arm64_aes_compile(
+                            &src_root,
+                            &out_dir,
+                            &apple_aes_pair,
+                            false,
+                            is_clang_cl,
+                        )
+                    {
+                        has_arm64_aes = true;
+                        arm64_aes_flags.extend_from_slice(&apple_aes_pair);
+                    } else if probe_arm64_aes_compile(
+                        &src_root,
+                        &out_dir,
+                        &apple_crypto_mcpu,
+                        false,
+                        is_clang_cl,
+                    ) {
+                        has_arm64_aes = true;
+                        arm64_aes_flags.extend_from_slice(&apple_crypto_mcpu);
+                    }
+                } else {
+                    let aes_only = ["-march=armv8-a+simd+aes+nosve+nosha3"];
+                    let crypto_aes = ["-march=armv8-a+simd+crypto+nosve+nosha3"];
+                    if probe_arm64_aes_compile(&src_root, &out_dir, &aes_only, false, is_clang_cl) {
+                        has_arm64_aes = true;
+                        arm64_aes_flags.extend_from_slice(&aes_only);
+                    } else if probe_arm64_aes_compile(
+                        &src_root,
+                        &out_dir,
+                        &crypto_aes,
+                        false,
+                        is_clang_cl,
+                    ) {
+                        has_arm64_aes = true;
+                        arm64_aes_flags.extend_from_slice(&crypto_aes);
+                    }
+                    if has_arm64_aes && arm64_has_mtune_generic {
+                        arm64_aes_flags.push("-mtune=generic");
+                    }
+                }
+                if has_arm64_aes {
+                    isa_defines.push(("CHEETAH_HAS_ARM64_AES", "1"));
+                }
+            }
+            if src_root
                 .join("src/internal/portable/kernels_neon_sha3.cpp")
                 .is_file()
             {
@@ -939,6 +1167,13 @@ fn main() {
                     isa_defines.push(("CHEETAH_HAS_ARM64_SVE2", "1"));
                 }
             }
+        } else if src_root
+            .join("src/internal/scrub/scrub_kernels_arm64_aes.cpp")
+            .is_file()
+            && probe_arm64_aes_compile(&src_root, &out_dir, &[], true, false)
+        {
+            has_arm64_aes = true;
+            isa_defines.push(("CHEETAH_HAS_ARM64_AES", "1"));
         }
     } else if target_arch == "arm"
         && !is_msvc_cl
@@ -1120,6 +1355,23 @@ int w_std_fn() { return 0; }
             }
         });
 
+        // Group AE: Pure SSE2 + AES-NI scrub witness leaf (1 TU, -fno-exceptions).
+        if has_x86_aesni {
+            compile_group("ae_aesni", "aesni", GROUP_AE_AESNI, &|b| {
+                if !is_msvc_cl {
+                    for &f in X86_AESNI_ONLY_FLAGS {
+                        push_wrapped_x86_flag(b, f, is_clang_cl);
+                    }
+                    if is_gnu {
+                        push_wrapped_x86_flag(b, "-mno-sse2avx", is_clang_cl);
+                    }
+                    if !is_clang_cl {
+                        b.flag("-fno-exceptions");
+                    }
+                }
+            });
+        }
+
         // Group A: Pure AVX2 leaf (1 TU, -fno-exceptions).
         compile_group("a_avx2", "avx2", GROUP_A_AVX2, &|b| {
             if is_msvc_cl {
@@ -1173,6 +1425,26 @@ int w_std_fn() { return 0; }
                     }
                     if is_x86_pre_clang20 {
                         push_wrapped_x86_flag(b, "-fno-vectorize", is_clang_cl);
+                    }
+                    if !is_clang_cl {
+                        b.flag("-fno-exceptions");
+                    }
+                }
+            });
+        }
+
+        // Group ZV: AVX-512F/BW/VL + VAES scrub witness leaf (1 TU, -fno-exceptions).
+        if has_x86_vaes {
+            compile_group("zv_avx512_vaes", "avx512_vaes", GROUP_ZV_AVX512_VAES, &|b| {
+                b.define("CHEETAH_ALLOW_AVX512_LEAF", "1");
+                if is_msvc_cl {
+                    b.flag("/arch:AVX512");
+                } else {
+                    for &f in X86_AVX512_VAES_FLAGS {
+                        push_wrapped_x86_flag(b, f, is_clang_cl);
+                    }
+                    if let Some(tf) = tune_flag {
+                        push_wrapped_x86_flag(b, tf, is_clang_cl);
                     }
                     if !is_clang_cl {
                         b.flag("-fno-exceptions");
@@ -1242,6 +1514,16 @@ int w_std_fn() { return 0; }
         if has_arm64_pmull {
             compile_group("np_neon_pmull", "neon_pmull", GROUP_NP_NEON_PMULL, &|b| {
                 for &f in &arm64_pmull_flags {
+                    b.flag(f);
+                }
+                if !is_msvc_cl && !is_clang_cl {
+                    b.flag("-fno-exceptions");
+                }
+            });
+        }
+        if has_arm64_aes {
+            compile_group("na_neon_aes", "neon_aes", GROUP_NA_NEON_AES, &|b| {
+                for &f in &arm64_aes_flags {
                     b.flag(f);
                 }
                 if !is_msvc_cl && !is_clang_cl {

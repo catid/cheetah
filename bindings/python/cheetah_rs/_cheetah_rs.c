@@ -38,6 +38,7 @@ static cheetah_pid_t cheetah_current_pid(void) {
 #endif
 
 #include "cheetah.h"
+#include "cheetah/scrub.h"
 
 #define CHEETAH_PY_STACK_MAX 64u
 #define CHEETAH_MOD_IDX_CACHE_LEN 1024u
@@ -2700,6 +2701,9 @@ static PyObject* Plan_recover_bytes(PlanObject* self, PyObject* const* args, Py_
             b = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)shard_bytes);
             if (b == NULL) goto cleanup;
             ptrs[i] = (void*)PyBytes_AS_STRING(b);
+        } else if (PyBytes_CheckExact(sh_snap.items[i])) {
+            b = sh_snap.items[i];
+            Py_INCREF(b);
         } else {
             b = PyBytes_FromStringAndSize((const char*)views[i].buf, (Py_ssize_t)shard_bytes);
             if (b == NULL) goto cleanup;
@@ -3646,6 +3650,337 @@ cleanup:
     return ret;
 }
 
+static int parse_u64_strict(PyObject* obj, uint64_t* out, const char* name) {
+    if (PyBool_Check(obj)) {
+        PyErr_Format(PyExc_TypeError, "%s must be an integer, not bool", name);
+        return -1;
+    }
+    PyObject* idx = PyNumber_Index(obj);
+    if (idx == NULL) return -1;
+    unsigned long long v = PyLong_AsUnsignedLongLong(idx);
+    Py_DECREF(idx);
+    if (v == (unsigned long long)-1 && PyErr_Occurred()) {
+        raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "stripe_id must be in [0, 2^64 - 1]");
+        return -1;
+    }
+    *out = (uint64_t)v;
+    return 0;
+}
+
+static int parse_scrub_block_bytes(PyObject* obj, size_t* out) {
+    if (obj == NULL || obj == Py_None) {
+        *out = 0u;
+        return 0;
+    }
+    if (PyBool_Check(obj)) {
+        PyErr_SetString(PyExc_TypeError, "block_bytes must be an integer, not bool");
+        return -1;
+    }
+    PyObject* idx = PyNumber_Index(obj);
+    if (idx == NULL) return -1;
+    size_t v = PyLong_AsSize_t(idx);
+    Py_DECREF(idx);
+    if (v == (size_t)-1 && PyErr_Occurred()) {
+        raise_cheetah_error(CHEETAH_INVALID_SIZE, "invalid block_bytes");
+        return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+static int compute_scrub_tag_bytes(uint32_t N, size_t shard_bytes, size_t block_bytes, size_t* out_tag_bytes) {
+    const size_t eff_blk = (block_bytes == 0u) ? CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES : block_bytes;
+    if (shard_bytes == 0u || eff_blk < CHEETAH_SCRUB_MIN_BLOCK_BYTES ||
+        eff_blk > CHEETAH_SCRUB_MAX_BLOCK_BYTES || (eff_blk & 63u) != 0u ||
+        (shard_bytes % eff_blk) != 0u) {
+        raise_cheetah_error(CHEETAH_INVALID_SIZE, "invalid shard_bytes / block_bytes for scrub");
+        return -1;
+    }
+    const size_t num_blocks = shard_bytes / eff_blk;
+    if (N > 0u && num_blocks > (SIZE_MAX / (size_t)N)) {
+        raise_cheetah_error(CHEETAH_INVALID_SIZE, "total scrub blocks overflow");
+        return -1;
+    }
+    const size_t total_tags = (size_t)N * num_blocks;
+    if (total_tags > (SIZE_MAX / sizeof(CheetahWitness128)) ||
+        (total_tags * sizeof(CheetahWitness128)) > (size_t)PY_SSIZE_T_MAX) {
+        raise_cheetah_error(CHEETAH_INVALID_SIZE, "witness tag buffer size overflow");
+        return -1;
+    }
+    *out_tag_bytes = total_tags * sizeof(CheetahWitness128);
+    return 0;
+}
+
+static PyObject* Plan_scrub_scratch_bytes(PlanObject* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
+    if (ensure_plan_open(self) != 0) return NULL;
+    static const char* const params[] = {"shard_bytes", "block_bytes", "flags"};
+    PyObject* vals[3] = {NULL, NULL, NULL};
+    if (parse_fastcall_args(args, nargs, kwnames, "scrub_scratch_bytes", params, 1, 3, vals) != 0) {
+        return NULL;
+    }
+    size_t sb = 0u;
+    if (parse_shard_bytes_gran(vals[0], self->granularity, &sb) != 0) return NULL;
+    size_t bb = 0u;
+    if (parse_scrub_block_bytes(vals[1], &bb) != 0) return NULL;
+    uint32_t flags = 0u;
+    if (vals[2] != NULL && vals[2] != Py_None) {
+        if (parse_u32_strict(vals[2], &flags, UINT32_MAX, CHEETAH_INVALID_ARGUMENT, "flags") != 0) {
+            return NULL;
+        }
+    }
+    CheetahPlan* raw_plan = NULL;
+    if (plan_acquire_op(self, &raw_plan) != 0) return NULL;
+    size_t out_bytes = 0u;
+    CheetahResult rc = CHEETAH_INTERNAL_ERROR;
+    Py_BEGIN_ALLOW_THREADS
+    rc = cheetah_plan_scrub_scratch_bytes(raw_plan, sb, bb, flags, &out_bytes);
+    Py_END_ALLOW_THREADS
+    plan_release_op(self);
+    if (rc != CHEETAH_SUCCESS) {
+        raise_cheetah_error(rc, "cheetah_plan_scrub_scratch_bytes failed");
+        return NULL;
+    }
+    return PyLong_FromSize_t(out_bytes);
+}
+
+static PyObject* Plan_witness_generate(PlanObject* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
+    if (ensure_plan_open(self) != 0) return NULL;
+    static const char* const params[] = {"stripe_id", "shards", "block_bytes", "out_tags", "workspace"};
+    PyObject* vals[5] = {NULL, NULL, Py_None, Py_None, Py_None};
+    if (parse_fastcall_args(args, nargs, kwnames, "witness_generate", params, 2, 5, vals) != 0) {
+        return NULL;
+    }
+    uint64_t stripe_id = 0u;
+    if (parse_u64_strict(vals[0], &stripe_id, "stripe_id") != 0) return NULL;
+    size_t block_bytes = 0u;
+    if (parse_scrub_block_bytes(vals[2], &block_bytes) != 0) return NULL;
+    PyObject* shards_obj = vals[1];
+    PyObject* out_tags_obj = vals[3];
+    PyObject* ws_obj = vals[4];
+
+    CheetahPlan* raw_plan = NULL;
+    if (plan_acquire_op(self, &raw_plan) != 0) return NULL;
+
+    const uint32_t N = self->k + self->r;
+    SeqSnapshot sh_snap;
+    WorkspaceHolder ws;
+    seq_snapshot_init(&sh_snap);
+    workspace_holder_init(&ws);
+
+    Py_buffer st_views[CHEETAH_PY_STACK_MAX];
+    const void* st_ptrs[CHEETAH_PY_STACK_MAX];
+    Py_buffer* views = st_views;
+    const void** ptrs = st_ptrs;
+    int free_views = 0, free_ptrs = 0;
+    uint32_t n_views = 0u;
+    Py_buffer tag_view;
+    int has_tag_view = 0;
+    PyObject* tags_bytes = NULL;
+    PyObject* ret = NULL;
+
+    if (workspace_holder_pin_caller(ws_obj, &ws) != 0) goto cleanup;
+    if (seq_snapshot_acquire_ws(shards_obj, N, 1, N, CHEETAH_INVALID_COUNTS, "shards", &ws, 0, &sh_snap) != 0) goto cleanup;
+    views = ws_alloc_views_a(&ws, N, st_views, &free_views);
+    ptrs = ws_alloc_c_ptrs_a(&ws, N, st_ptrs, &free_ptrs);
+    if (!views || !ptrs) goto cleanup;
+
+    size_t shard_bytes = 0u;
+    for (uint32_t i = 0u; i < N; ++i) {
+        if (sh_snap.items[i] == Py_None) {
+            raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "shards entries must not be None");
+            goto cleanup;
+        }
+        if (PyObject_GetBuffer(sh_snap.items[i], &views[i], PyBUF_SIMPLE) != 0) goto cleanup;
+        n_views = i + 1u;
+        const size_t ulen = (views[i].len > 0) ? (size_t)views[i].len : 0u;
+        if (i == 0u) {
+            if (ulen == 0u || ulen > (SIZE_MAX / 4u) ||
+                (self->granularity > 1u && (ulen % self->granularity) != 0u)) {
+                raise_cheetah_error(CHEETAH_INVALID_SIZE, "invalid shards[0] byte length");
+                goto cleanup;
+            }
+            shard_bytes = ulen;
+        } else if (ulen != shard_bytes) {
+            raise_cheetah_error(CHEETAH_INVALID_SIZE, "mismatched shard byte length");
+            goto cleanup;
+        }
+        ptrs[i] = views[i].buf;
+    }
+
+    size_t tag_bytes = 0u;
+    if (compute_scrub_tag_bytes(N, shard_bytes, block_bytes, &tag_bytes) != 0) goto cleanup;
+
+    CheetahWitness128* tag_ptr = NULL;
+    if (out_tags_obj != NULL && out_tags_obj != Py_None) {
+        if (PyObject_GetBuffer(out_tags_obj, &tag_view, PyBUF_WRITABLE) != 0) goto cleanup;
+        has_tag_view = 1;
+        if ((size_t)tag_view.len < tag_bytes) {
+            raise_cheetah_error(CHEETAH_INVALID_SIZE, "out_tags buffer smaller than N * num_blocks * 16");
+            goto cleanup;
+        }
+        tag_ptr = (CheetahWitness128*)tag_view.buf;
+    } else {
+        tags_bytes = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)tag_bytes);
+        if (tags_bytes == NULL) goto cleanup;
+        tag_ptr = (CheetahWitness128*)PyBytes_AS_STRING(tags_bytes);
+    }
+
+    if (ensure_not_forked_before_c(self) != 0) goto cleanup;
+    CheetahResult rc = CHEETAH_INTERNAL_ERROR;
+    Py_BEGIN_ALLOW_THREADS
+    rc = cheetah_plan_witness_generate(raw_plan, stripe_id, shard_bytes, block_bytes,
+                                       ptrs, tag_ptr, NULL, 0u);
+    Py_END_ALLOW_THREADS
+    if (rc != CHEETAH_SUCCESS) {
+        raise_cheetah_error(rc, "cheetah_plan_witness_generate failed");
+        goto cleanup;
+    }
+    if (tags_bytes != NULL) {
+        ret = tags_bytes;
+        tags_bytes = NULL;
+    } else {
+        Py_INCREF(Py_None);
+        ret = Py_None;
+    }
+
+cleanup:
+    Py_XDECREF(tags_bytes);
+    if (has_tag_view) PyBuffer_Release(&tag_view);
+    for (uint32_t i = n_views; i-- > 0u; ) PyBuffer_Release(&views[i]);
+    if (free_views) PyMem_RawFree(views);
+    if (free_ptrs) PyMem_RawFree((void*)ptrs);
+    seq_snapshot_release(&sh_snap);
+    workspace_holder_release(&ws);
+    plan_release_op(self);
+    return ret;
+}
+
+static PyObject* Plan_scrub_extents(PlanObject* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
+    if (ensure_plan_open(self) != 0) return NULL;
+    static const char* const params[] = {"stripe_id", "shards", "tags_inout", "block_bytes", "flags", "workspace"};
+    PyObject* vals[6] = {NULL, NULL, Py_None, Py_None, NULL, Py_None};
+    if (parse_fastcall_args(args, nargs, kwnames, "scrub_extents", params, 2, 6, vals) != 0) {
+        return NULL;
+    }
+    uint64_t stripe_id = 0u;
+    if (parse_u64_strict(vals[0], &stripe_id, "stripe_id") != 0) return NULL;
+    size_t block_bytes = 0u;
+    if (parse_scrub_block_bytes(vals[3], &block_bytes) != 0) return NULL;
+    uint32_t flags = 0u;
+    if (vals[4] != NULL && vals[4] != Py_None) {
+        if (parse_u32_strict(vals[4], &flags, UINT32_MAX, CHEETAH_INVALID_ARGUMENT, "flags") != 0) {
+            return NULL;
+        }
+    }
+    PyObject* shards_obj = vals[1];
+    PyObject* tags_obj = vals[2];
+    PyObject* ws_obj = vals[5];
+
+    CheetahPlan* raw_plan = NULL;
+    if (plan_acquire_op(self, &raw_plan) != 0) return NULL;
+
+    const uint32_t N = self->k + self->r;
+    SeqSnapshot sh_snap;
+    WorkspaceHolder ws;
+    seq_snapshot_init(&sh_snap);
+    workspace_holder_init(&ws);
+
+    Py_buffer st_views[CHEETAH_PY_STACK_MAX];
+    void* st_ptrs[CHEETAH_PY_STACK_MAX];
+    Py_buffer* views = st_views;
+    void** ptrs = st_ptrs;
+    int free_views = 0, free_ptrs = 0;
+    uint32_t n_views = 0u;
+    Py_buffer tag_view;
+    int has_tag_view = 0;
+    PyObject* ret = NULL;
+
+    if (workspace_holder_pin_caller(ws_obj, &ws) != 0) goto cleanup;
+    if (seq_snapshot_acquire_ws(shards_obj, N, 1, N, CHEETAH_INVALID_COUNTS, "shards", &ws, 0, &sh_snap) != 0) goto cleanup;
+    views = ws_alloc_views_a(&ws, N, st_views, &free_views);
+    ptrs = ws_alloc_ptrs_a(&ws, N, st_ptrs, &free_ptrs);
+    if (!views || !ptrs) goto cleanup;
+
+    const int writable_req = ((flags & CHEETAH_SCRUB_VERIFY_ONLY) == 0u) ? PyBUF_WRITABLE : PyBUF_SIMPLE;
+    size_t shard_bytes = 0u;
+    for (uint32_t i = 0u; i < N; ++i) {
+        if (sh_snap.items[i] == Py_None) {
+            raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "shards entries must not be None");
+            goto cleanup;
+        }
+        if (PyObject_GetBuffer(sh_snap.items[i], &views[i], writable_req) != 0) goto cleanup;
+        n_views = i + 1u;
+        const size_t ulen = (views[i].len > 0) ? (size_t)views[i].len : 0u;
+        if (i == 0u) {
+            if (ulen == 0u || ulen > (SIZE_MAX / 4u) ||
+                (self->granularity > 1u && (ulen % self->granularity) != 0u)) {
+                raise_cheetah_error(CHEETAH_INVALID_SIZE, "invalid shards[0] byte length");
+                goto cleanup;
+            }
+            shard_bytes = ulen;
+        } else if (ulen != shard_bytes) {
+            raise_cheetah_error(CHEETAH_INVALID_SIZE, "mismatched shard byte length");
+            goto cleanup;
+        }
+        ptrs[i] = views[i].buf;
+    }
+
+    size_t tag_bytes = 0u;
+    if (compute_scrub_tag_bytes(N, shard_bytes, block_bytes, &tag_bytes) != 0) goto cleanup;
+
+    CheetahWitness128* tag_ptr = NULL;
+    if (tags_obj != NULL && tags_obj != Py_None) {
+        if (PyObject_GetBuffer(tags_obj, &tag_view, writable_req) != 0) goto cleanup;
+        has_tag_view = 1;
+        if ((size_t)tag_view.len < tag_bytes) {
+            raise_cheetah_error(CHEETAH_INVALID_SIZE, "tags_inout buffer smaller than N * num_blocks * 16");
+            goto cleanup;
+        }
+        tag_ptr = (CheetahWitness128*)tag_view.buf;
+    }
+
+    if (ensure_not_forked_before_c(self) != 0) goto cleanup;
+    size_t req_ws = 0u;
+    CheetahResult rc = cheetah_plan_scrub_scratch_bytes(raw_plan, shard_bytes, block_bytes, flags, &req_ws);
+    if (rc != CHEETAH_SUCCESS) {
+        raise_cheetah_error(rc, "cheetah_plan_scrub_scratch_bytes failed");
+        goto cleanup;
+    }
+    if (workspace_holder_ensure_size(&ws, req_ws) != 0) goto cleanup;
+    if (ensure_not_forked_before_c(self) != 0) goto cleanup;
+
+    CheetahScrubReport rep;
+    memset(&rep, 0, sizeof(rep));
+    Py_BEGIN_ALLOW_THREADS
+    rc = cheetah_plan_scrub_extents(raw_plan, stripe_id, shard_bytes, block_bytes,
+                                    ptrs, tag_ptr, flags, &rep, ws.ptr, ws.size);
+    Py_END_ALLOW_THREADS
+    if (rc != CHEETAH_SUCCESS) {
+        raise_cheetah_error(rc, "cheetah_plan_scrub_extents failed");
+        goto cleanup;
+    }
+    ret = Py_BuildValue("(nnnnnKKII)",
+                        (Py_ssize_t)rep.blocks_total,
+                        (Py_ssize_t)rep.blocks_verified_clean,
+                        (Py_ssize_t)rep.blocks_healed,
+                        (Py_ssize_t)rep.tags_regenerated,
+                        (Py_ssize_t)rep.uncorrectable_blocks,
+                        (unsigned long long)rep.bytes_rewritten,
+                        (unsigned long long)rep.culprit_shard_mask_lo,
+                        (unsigned int)rep.culprit_shard_count,
+                        (unsigned int)rep.witness_mode);
+
+cleanup:
+    if (has_tag_view) PyBuffer_Release(&tag_view);
+    for (uint32_t i = n_views; i-- > 0u; ) PyBuffer_Release(&views[i]);
+    if (free_views) PyMem_RawFree(views);
+    if (free_ptrs) PyMem_RawFree(ptrs);
+    seq_snapshot_release(&sh_snap);
+    workspace_holder_release(&ws);
+    plan_release_op(self);
+    return ret;
+}
+
 static PyMethodDef Plan_methods[] = {
     {"close", (PyCFunction)(void (*)(void))Plan_close, METH_NOARGS,
      "Release native CheetahPlan handle (defers C destruction until active operations finish)."},
@@ -3669,6 +4004,12 @@ static PyMethodDef Plan_methods[] = {
      "Unified atomic errors-and-erasures correction returning (shards_out, report_tuple)."},
     {"update_parity", (PyCFunction)(void (*)(void))Plan_update_parity, METH_FASTCALL | METH_KEYWORDS,
      "Unified auto-sorting/coalescing incremental parity update across replacement & delta entries."},
+    {"scrub_scratch_bytes", (PyCFunction)(void (*)(void))Plan_scrub_scratch_bytes, METH_FASTCALL | METH_KEYWORDS,
+     "Exact workspace bytes required by scrub_extents(shard_bytes, block_bytes, flags)."},
+    {"witness_generate", (PyCFunction)(void (*)(void))Plan_witness_generate, METH_FASTCALL | METH_KEYWORDS,
+     "Generate 128-bit domain-separated sub-block witness tags across all K + R shards."},
+    {"scrub_extents", (PyCFunction)(void (*)(void))Plan_scrub_extents, METH_FASTCALL | METH_KEYWORDS,
+     "Scrub and heal sub-block silent bit-rot across all K + R shards (Mode A with tags or Mode B without)."},
     {NULL, NULL, 0, NULL}
 };
 
@@ -4025,6 +4366,20 @@ PyMODINIT_FUNC PyInit__cheetah_rs(void) {
     if (PyModule_AddIntMacro(mod, CHEETAH_CORRECT_DATA_ONLY) < 0) goto fail;
     if (PyModule_AddIntMacro(mod, CHEETAH_CORRECT_ALL) < 0) goto fail;
     if (PyModule_AddIntMacro(mod, CHEETAH_CORRECT_COLLABORATIVE_IRS) < 0) goto fail;
+
+    if (PyModule_AddIntMacro(mod, CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES) < 0) goto fail;
+    if (PyModule_AddIntMacro(mod, CHEETAH_SCRUB_MIN_BLOCK_BYTES) < 0) goto fail;
+    {
+        PyObject* max_blk_obj = PyLong_FromSize_t((size_t)CHEETAH_SCRUB_MAX_BLOCK_BYTES);
+        if (max_blk_obj == NULL) goto fail;
+        if (PyModule_AddObject(mod, "CHEETAH_SCRUB_MAX_BLOCK_BYTES", max_blk_obj) < 0) {
+            Py_DECREF(max_blk_obj);
+            goto fail;
+        }
+    }
+    if (PyModule_AddIntMacro(mod, CHEETAH_SCRUB_VERIFY_ONLY) < 0) goto fail;
+    if (PyModule_AddIntMacro(mod, CHEETAH_SCRUB_DATA_ONLY) < 0) goto fail;
+    if (PyModule_AddIntMacro(mod, CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION) < 0) goto fail;
 
     return mod;
 

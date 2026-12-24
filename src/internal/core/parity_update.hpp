@@ -34,13 +34,6 @@ bool layout_update_workspace_checked(const IErasureCodec* codec,
                                      uint32_t num_updates,
                                      size_t& out_bytes) noexcept;
 
-size_t layout_update_workspace(const IErasureCodec* codec,
-                               uint32_t K,
-                               uint32_t R,
-                               uint8_t granularity,
-                               size_t buffer_bytes,
-                               uint32_t num_updates) noexcept;
-
 CheetahResult execute_plan_update_parity_batch(const IErasureCodec* codec,
                                                overlap::ByteSpan plan_span,
                                                uint32_t K,

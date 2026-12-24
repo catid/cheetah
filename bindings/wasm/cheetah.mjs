@@ -71,6 +71,16 @@ export const CHEETAH_CORRECT_FLAGS = Object.freeze({
   PREVALIDATED: 1 << 7,
 });
 
+export const CHEETAH_SCRUB_FLAGS = Object.freeze({
+  NONE: 0,
+  VERIFY_ONLY: 1 << 0,
+  DATA_ONLY: 1 << 1,
+  ALLOW_UNVERIFIED_R_PROMOTION: 1 << 2,
+});
+
+export const CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES = 4096;
+export const CHEETAH_SCRUB_MIN_BLOCK_BYTES = 64;
+
 export const CHEETAH_ALIGNMENT = 64;
 const MAX_WASM_ALLOC_BYTES = 0x7fffff00;
 const MAX_WASM_SHARD_BYTES = 0x3fffffff;
@@ -259,6 +269,11 @@ export class CheetahStripeSession {
     this._allPtrsPtr = 0;
     this._updArrPtr = 0;
     this._erasedPtr = 0;
+    this._scrubReportPtr = 0;
+    this._scrubWsPtr = 0;
+    this._scrubWsBytes = 0;
+    this._tagsPtr = 0;
+    this._tagsCapBytes = 0;
 
     const totalShardsBytes = this.N * this.shardPitch;
     const totalUpdBytes = this.maxUpdates * 2 * this.shardPitch;
@@ -291,7 +306,8 @@ export class CheetahStripeSession {
     const allPtrsOff = recPtrsOff + Math.max(1, this.R) * 4;
     const updArrOff = allPtrsOff + this.N * 4;
     const erasedOff = updArrOff + this.maxUpdates * 12;
-    const metaBytes = alignUp64Safe(erasedOff + this.N);
+    const scrubRepOff = (erasedOff + this.N + 7) & ~7;
+    const metaBytes = alignUp64Safe(scrubRepOff + 64);
 
     try {
       this._metaPtr = wasm.allocAligned(metaBytes);
@@ -345,6 +361,7 @@ export class CheetahStripeSession {
       this._allPtrsPtr = this._metaPtr + allPtrsOff;
       this._updArrPtr = this._metaPtr + updArrOff;
       this._erasedPtr = this._metaPtr + erasedOff;
+      this._scrubReportPtr = this._metaPtr + scrubRepOff;
 
       // Populate stationary pointer arrays once (zero hot-path pointer marshaling!)
       const dv2 = wasm.dataView;
@@ -604,11 +621,161 @@ export class CheetahStripeSession {
     }
   }
 
+  _validateScrubBlockBytes(blockBytes) {
+    if (!Number.isSafeInteger(blockBytes) || blockBytes < 0) {
+      throw new RangeError(`blockBytes (${blockBytes}) must be 0 or >= 64`);
+    }
+    const effBlk = blockBytes === 0 ? CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES : blockBytes;
+    if (
+      effBlk < CHEETAH_SCRUB_MIN_BLOCK_BYTES ||
+      effBlk > MAX_WASM_SHARD_BYTES ||
+      effBlk % 64 !== 0 ||
+      this.shardBytes % effBlk !== 0
+    ) {
+      throw new RangeError(
+        `blockBytes (${effBlk}) must be a 64B multiple dividing shardBytes (${this.shardBytes})`
+      );
+    }
+    return effBlk;
+  }
+
+  _ensureTagsBuf(needBytes) {
+    if (needBytes > this._tagsCapBytes) {
+      const ptr = this.wasm.allocAligned(needBytes);
+      this.wasm.freeAligned(this._tagsPtr);
+      this._tagsPtr = ptr;
+      this._tagsCapBytes = needBytes;
+    }
+  }
+
+  _ensureScrubWs(needBytes) {
+    if (needBytes <= this.workspaceBytes) {
+      return { ptr: this._wsPtr, len: this.workspaceBytes };
+    }
+    if (needBytes > this._scrubWsBytes) {
+      const ptr = this.wasm.allocAligned(needBytes);
+      this.wasm.freeAligned(this._scrubWsPtr);
+      this._scrubWsPtr = ptr;
+      this._scrubWsBytes = needBytes;
+    }
+    return { ptr: this._scrubWsPtr, len: this._scrubWsBytes };
+  }
+
+  scrubScratchBytes(blockBytes = 0, flags = 0) {
+    this._assertAlive();
+    const effBlk = this._validateScrubBlockBytes(blockBytes);
+    const rc =
+      this.wasm.exports.cheetah_plan_scrub_scratch_bytes(
+        this._planPtr,
+        this.shardBytes,
+        effBlk,
+        flags >>> 0,
+        this._metaPtr + 36
+      ) | 0;
+    if (rc !== CHEETAH_RESULT.SUCCESS) {
+      throw new Error(
+        `cheetah_plan_scrub_scratch_bytes failed: ${this.wasm.resultString(rc)} (${rc})`
+      );
+    }
+    return this.wasm.dataView.getUint32(this._metaPtr + 36, true) >>> 0;
+  }
+
+  witnessGenerate(stripeId = 0n, blockBytes = 0) {
+    this._assertAlive();
+    const effBlk = this._validateScrubBlockBytes(blockBytes);
+    const numBlocks = this.shardBytes / effBlk;
+    const tagBytes = this.N * numBlocks * 16;
+    if (!Number.isSafeInteger(tagBytes) || tagBytes > MAX_WASM_ALLOC_BYTES) {
+      throw new RangeError(`witness tag buffer (${tagBytes} B) exceeds WASM allocation limit`);
+    }
+    this._ensureTagsBuf(tagBytes);
+    const rc =
+      this.wasm.exports.cheetah_plan_witness_generate(
+        this._planPtr,
+        BigInt(stripeId),
+        this.shardBytes,
+        effBlk,
+        this._allPtrsPtr,
+        this._tagsPtr,
+        0,
+        0
+      ) | 0;
+    if (rc !== CHEETAH_RESULT.SUCCESS) {
+      throw new Error(`cheetah_plan_witness_generate failed: ${this.wasm.resultString(rc)} (${rc})`);
+    }
+    const out = new Uint8Array(tagBytes);
+    out.set(this.wasm.view(this._tagsPtr, tagBytes));
+    return out;
+  }
+
+  scrubExtents(stripeId = 0n, tagsInOut = null, flags = 0, blockBytes = 0) {
+    this._assertAlive();
+    const effBlk = this._validateScrubBlockBytes(blockBytes);
+    const numBlocks = this.shardBytes / effBlk;
+    const tagBytes = this.N * numBlocks * 16;
+    let tagsPtr = 0;
+    if (tagsInOut !== null && tagsInOut !== undefined) {
+      if (!(tagsInOut instanceof Uint8Array)) {
+        throw new TypeError("tagsInOut must be a Uint8Array or null");
+      }
+      if (tagsInOut.byteLength !== tagBytes) {
+        throw new RangeError(
+          `tagsInOut.byteLength (${tagsInOut.byteLength}) !== expected ${tagBytes}`
+        );
+      }
+      this._ensureTagsBuf(tagBytes);
+      this.wasm.heapU8.set(tagsInOut, this._tagsPtr);
+      tagsPtr = this._tagsPtr;
+    }
+    const needWs = this.scrubScratchBytes(effBlk, flags >>> 0);
+    const ws = this._ensureScrubWs(needWs);
+    this.wasm.heapU8.fill(0, this._scrubReportPtr, this._scrubReportPtr + 48);
+    const rc =
+      this.wasm.exports.cheetah_plan_scrub_extents(
+        this._planPtr,
+        BigInt(stripeId),
+        this.shardBytes,
+        effBlk,
+        this._allPtrsPtr,
+        tagsPtr,
+        flags >>> 0,
+        this._scrubReportPtr,
+        ws.ptr,
+        ws.len
+      ) | 0;
+    const dv = this.wasm.dataView;
+    const report = {
+      status: rc,
+      blocksTotal: dv.getUint32(this._scrubReportPtr + 0, true) >>> 0,
+      blocksVerifiedClean: dv.getUint32(this._scrubReportPtr + 4, true) >>> 0,
+      blocksHealed: dv.getUint32(this._scrubReportPtr + 8, true) >>> 0,
+      tagsRegenerated: dv.getUint32(this._scrubReportPtr + 12, true) >>> 0,
+      uncorrectableBlocks: dv.getUint32(this._scrubReportPtr + 16, true) >>> 0,
+      bytesRewritten: dv.getBigUint64(this._scrubReportPtr + 24, true),
+      culpritShardMaskLo: dv.getBigUint64(this._scrubReportPtr + 32, true),
+      culpritShardCount: dv.getUint32(this._scrubReportPtr + 40, true) >>> 0,
+      witnessMode: dv.getUint32(this._scrubReportPtr + 44, true) >>> 0,
+    };
+    if (tagsPtr !== 0 && rc === CHEETAH_RESULT.SUCCESS) {
+      tagsInOut.set(this.wasm.view(this._tagsPtr, tagBytes));
+    }
+    if (rc !== CHEETAH_RESULT.SUCCESS && rc !== CHEETAH_RESULT.UNCORRECTABLE) {
+      throw new Error(`cheetah_plan_scrub_extents failed: ${this.wasm.resultString(rc)} (${rc})`);
+    }
+    return report;
+  }
+
   destroy() {
     if (this._planPtr) {
       this.wasm.exports.cheetah_plan_destroy(this._planPtr);
       this._planPtr = 0;
     }
+    this.wasm.freeAligned(this._tagsPtr);
+    this._tagsPtr = 0;
+    this._tagsCapBytes = 0;
+    this.wasm.freeAligned(this._scrubWsPtr);
+    this._scrubWsPtr = 0;
+    this._scrubWsBytes = 0;
     this.wasm.freeAligned(this._updBufPtr);
     this._updBufPtr = 0;
     this.wasm.freeAligned(this._shardsPtr);

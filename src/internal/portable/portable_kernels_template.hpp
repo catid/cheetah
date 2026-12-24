@@ -6,6 +6,7 @@
 // Everything lives inside an anonymous namespace so every leaf ISA TU gets
 // strictly internal linkage and emits ZERO COMDAT groups!
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1487,9 +1488,28 @@ struct PortableKernelImpl {
                             bool src_planar,
                             bool dst_planar,
                             bool xor_acc) noexcept {
+#ifndef NDEBUG
+        if (num_dst > 0u && len > 0u) {
+            for (uint32_t r = 0u; r < num_dst; ++r) {
+                const uintptr_t d_lo = reinterpret_cast<uintptr_t>(dsts[r] + dst_offset);
+                const uintptr_t d_hi = d_lo + len;
+                for (uint32_t j = 0u; j < num_src; ++j) {
+                    const uintptr_t s_lo = reinterpret_cast<uintptr_t>(srcs[j] + src_offset);
+                    const uintptr_t s_hi = s_lo + len;
+                    assert((d_hi <= s_lo || s_hi <= d_lo) &&
+                           "PortableKernelTable::gf16_matmul requires disjoint dsts and srcs");
+                }
+            }
+        }
+#endif
         if constexpr (Ops::kHasSimdGf16Matmul) {
-            Ops::gf16_matmul(dsts, num_dst, dst_offset, srcs, num_src, src_offset,
-                             row_major_tw, len, src_planar, dst_planar, xor_acc);
+            if ((len & size_t{63u}) == 0u) {
+                Ops::gf16_matmul(dsts, num_dst, dst_offset, srcs, num_src, src_offset,
+                                 row_major_tw, len, src_planar, dst_planar, xor_acc);
+                return;
+            }
+            gf16_matmul_simd_tail_cold(dsts, num_dst, dst_offset, srcs, num_src, src_offset,
+                                       row_major_tw, len, src_planar, dst_planar, xor_acc);
             return;
         }
         if (num_dst == 0u || len == 0u) return;
@@ -1499,60 +1519,69 @@ struct PortableKernelImpl {
             }
             return;
         }
-        constexpr uint32_t kSrcBatch = 8u;
-        constexpr size_t kTileBytes = 256u;
-        alignas(64) uint8_t src_pack[kSrcBatch][kTileBytes];
-        alignas(64) uint8_t dst_tmp[kTileBytes];
-        const uint8_t* s_ptrs[kSrcBatch];
+        const size_t bulk = len & ~size_t{63u};
+        const size_t tail = len & size_t{63u};
+        if (bulk > 0u) {
+            constexpr uint32_t kSrcBatch = 8u;
+            constexpr size_t kTileBytes = 256u;
+            alignas(64) uint8_t src_pack[kSrcBatch][kTileBytes];
+            alignas(64) uint8_t dst_tmp[kTileBytes];
+            const uint8_t* s_ptrs[kSrcBatch];
 
-        for (size_t pos = 0u; pos < len; pos += kTileBytes) {
-            const size_t tlen = pk_min_sz(kTileBytes, len - pos);
-            for (uint32_t cb = 0u; cb < num_src;) {
-                const uint32_t jb = pk_min_u32(kSrcBatch, num_src - cb);
-                const bool is_first_cb = (cb == 0u);
-                const bool is_last_cb = (cb + jb == num_src);
-                const bool load_dst = xor_acc || !is_first_cb;
+            for (size_t pos = 0u; pos < bulk; pos += kTileBytes) {
+                const size_t tlen = pk_min_sz(kTileBytes, bulk - pos);
+                for (uint32_t cb = 0u; cb < num_src;) {
+                    const uint32_t jb = pk_min_u32(kSrcBatch, num_src - cb);
+                    const bool is_first_cb = (cb == 0u);
+                    const bool is_last_cb = (cb + jb == num_src);
+                    const bool load_dst = xor_acc || !is_first_cb;
 
-                if (!src_planar) {
-                    for (uint32_t j = 0u; j < jb; ++j) {
-                        deinterleave_64B(src_pack[j], srcs[cb + j] + src_offset + pos, tlen);
-                        s_ptrs[j] = src_pack[j];
-                    }
-                } else {
-                    for (uint32_t j = 0u; j < jb; ++j) {
-                        s_ptrs[j] = srcs[cb + j] + src_offset + pos;
-                    }
-                }
-
-                for (uint32_t r = 0u; r < num_dst; ++r) {
-                    uint8_t* dp = dsts[r] + dst_offset + pos;
-                    const TowerTwiddle* trow = row_major_tw + static_cast<size_t>(r) * num_src + cb;
-                    uint8_t* acc = dp;
-                    if (!dst_planar) {
-                        if (load_dst) {
-                            if (is_first_cb) deinterleave_64B(dst_tmp, dp, tlen);
-                            else std::memcpy(dst_tmp, dp, tlen);
+                    if (!src_planar) {
+                        for (uint32_t j = 0u; j < jb; ++j) {
+                            deinterleave_64B(src_pack[j], srcs[cb + j] + src_offset + pos, tlen);
+                            s_ptrs[j] = src_pack[j];
                         }
-                        acc = dst_tmp;
-                    }
-                    bool initialized = load_dst;
-                    for (uint32_t j = 0u; j < jb; ++j) {
-                        if (trow[j].kind == TwiddleKind::Zero) continue;
-                        if (!initialized) {
-                            tower_scale_planar(acc, s_ptrs[j], trow[j], tlen);
-                            initialized = true;
-                        } else {
-                            tower_scale_xor_planar(acc, s_ptrs[j], trow[j], tlen);
+                    } else {
+                        for (uint32_t j = 0u; j < jb; ++j) {
+                            s_ptrs[j] = srcs[cb + j] + src_offset + pos;
                         }
                     }
-                    if (!initialized) std::memset(acc, 0, tlen);
-                    if (!dst_planar) {
-                        if (is_last_cb) interleave_64B(dp, acc, tlen);
-                        else std::memcpy(dp, acc, tlen);
+
+                    for (uint32_t r = 0u; r < num_dst; ++r) {
+                        uint8_t* dp = dsts[r] + dst_offset + pos;
+                        const TowerTwiddle* trow = row_major_tw + static_cast<size_t>(r) * num_src + cb;
+                        uint8_t* acc = dp;
+                        if (!dst_planar) {
+                            if (load_dst) {
+                                if (is_first_cb) deinterleave_64B(dst_tmp, dp, tlen);
+                                else std::memcpy(dst_tmp, dp, tlen);
+                            }
+                            acc = dst_tmp;
+                        }
+                        bool initialized = load_dst;
+                        for (uint32_t j = 0u; j < jb; ++j) {
+                            if (trow[j].kind == TwiddleKind::Zero) continue;
+                            if (!initialized) {
+                                tower_scale_planar(acc, s_ptrs[j], trow[j], tlen);
+                                initialized = true;
+                            } else {
+                                tower_scale_xor_planar(acc, s_ptrs[j], trow[j], tlen);
+                            }
+                        }
+                        if (!initialized) std::memset(acc, 0, tlen);
+                        if (!dst_planar) {
+                            if (is_last_cb) interleave_64B(dp, acc, tlen);
+                            else std::memcpy(dp, acc, tlen);
+                        }
                     }
+                    cb += jb;
                 }
-                cb += jb;
             }
+        }
+        if (tail >= 2u) {
+            gf16_matmul_tail_lt64_scalar(dsts, num_dst, dst_offset + bulk,
+                                         srcs, num_src, src_offset + bulk,
+                                         row_major_tw, tail, src_planar, dst_planar, xor_acc);
         }
     }
 
@@ -5843,6 +5872,47 @@ struct PortableKernelImpl {
         }
     }
 
+    static CHEETAH_NOINLINE void sec_r2_bfly_gf8(uint8_t* __restrict lo,
+                                                 uint8_t* __restrict hi,
+                                                 size_t len,
+                                                 uint8_t tw,
+                                                 bool inverse) noexcept {
+        if (len == 0u) return;
+        if (tw == 0u) {
+            Ops::xor_buf(hi, lo, len);
+            return;
+        }
+        if (!inverse) Ops::gf8_r2_fwd(lo, hi, len, tw);
+        else          Ops::gf8_r2_inv(lo, hi, len, tw);
+    }
+
+    static CHEETAH_NOINLINE void sec_r2_bfly_gf16(uint8_t* __restrict lo,
+                                                  uint8_t* __restrict hi,
+                                                  size_t len,
+                                                  uint16_t tw,
+                                                  uint8_t alpha,
+                                                  bool planar_altmap,
+                                                  bool inverse) noexcept {
+        if (len == 0u) return;
+        if ((tw >> 8u) == 0u) {
+            sec_r2_bfly_gf8(lo, hi, len, static_cast<uint8_t>(tw & 0xFFu), inverse);
+            return;
+        }
+        if (!planar_altmap) {
+            if (!inverse) {
+                sec_scale_gf16(lo, hi, len, tw, alpha, false, true);
+                Ops::xor_buf(hi, lo, len);
+            } else {
+                Ops::xor_buf(hi, lo, len);
+                sec_scale_gf16(lo, hi, len, tw, alpha, false, true);
+            }
+            return;
+        }
+        const TowerTwiddle ttw = pk_make_twiddle(tw, alpha);
+        if (!inverse) tower_r2_fwd_planar(lo, hi, ttw, len);
+        else          tower_r2_inv_planar(lo, hi, ttw, len);
+    }
+
     static constexpr cheetah_core::shard_ec::ShardECKernelTable kShardECTable = {
         Ops::kName,
         &Ops::xor_and_or_reduce,
@@ -5886,10 +5956,98 @@ struct PortableKernelImpl {
         &sec_scale4_gf8,
         &sec_scale4_gf16,
         &sec_scale4_gf32,
+        &sec_r2_bfly_gf8,
+        &sec_r2_bfly_gf16,
     };
 
     static const cheetah_core::shard_ec::ShardECKernelTable& shard_ec_table() noexcept {
         return kShardECTable;
+    }
+
+    static CHEETAH_NOINLINE_COLD void gf16_matmul_tail_lt64_scalar(
+        uint8_t* const* __restrict dsts,
+        uint32_t num_dst,
+        size_t dst_off,
+        const uint8_t* const* __restrict srcs,
+        uint32_t num_src,
+        size_t src_off,
+        const TowerTwiddle* __restrict row_major_tw,
+        size_t tail_bytes,
+        bool src_planar,
+        bool dst_planar,
+        bool xor_acc) noexcept {
+        const size_t h = tail_bytes >> 1u;
+        if (h == 0u) return;
+        for (uint32_t r = 0u; r < num_dst; ++r) {
+            const TowerTwiddle* mrow = row_major_tw + static_cast<size_t>(r) * num_src;
+            uint8_t* dp = dsts[r] + dst_off;
+            for (size_t s = 0u; s < h; ++s) {
+                uint8_t a0 = 0u, a1 = 0u, a2 = 0u;
+                for (uint32_t j = 0u; j < num_src; ++j) {
+                    const uint8_t* sp = srcs[j] + src_off;
+                    const uint8_t x0 = src_planar ? sp[s] : sp[2u * s];
+                    const uint8_t x1 = src_planar ? sp[h + s] : sp[2u * s + 1u];
+                    a0 ^= pk_gf256_mul(mrow[j].k0, x0);
+                    a1 ^= pk_gf256_mul(mrow[j].k1, x1);
+                    a2 ^= pk_gf256_mul(mrow[j].k2, static_cast<uint8_t>(x0 ^ x1));
+                }
+                const uint8_t y0 = static_cast<uint8_t>(a0 ^ a1);
+                const uint8_t y1 = static_cast<uint8_t>(a0 ^ a2);
+                if (dst_planar) {
+                    if (xor_acc) {
+                        dp[s] ^= y0;
+                        dp[h + s] ^= y1;
+                    } else {
+                        dp[s] = y0;
+                        dp[h + s] = y1;
+                    }
+                } else {
+                    if (xor_acc) {
+                        dp[2u * s] ^= y0;
+                        dp[2u * s + 1u] ^= y1;
+                    } else {
+                        dp[2u * s] = y0;
+                        dp[2u * s + 1u] = y1;
+                    }
+                }
+            }
+        }
+    }
+
+    static CHEETAH_NOINLINE_COLD void gf16_matmul_simd_tail_cold(
+        uint8_t* const* __restrict dsts,
+        uint32_t num_dst,
+        size_t dst_offset,
+        const uint8_t* const* __restrict srcs,
+        uint32_t num_src,
+        size_t src_offset,
+        const TowerTwiddle* __restrict row_major_tw,
+        size_t len,
+        bool src_planar,
+        bool dst_planar,
+        bool xor_acc) noexcept {
+        if constexpr (Ops::kHasSimdGf16Matmul) {
+            if (num_dst == 0u || len == 0u) return;
+            if (num_src == 0u) {
+                if (!xor_acc) {
+                    for (uint32_t r = 0u; r < num_dst; ++r) {
+                        std::memset(dsts[r] + dst_offset, 0, len);
+                    }
+                }
+                return;
+            }
+            const size_t bulk = len & ~size_t{63u};
+            const size_t tail = len & size_t{63u};
+            if (bulk > 0u) {
+                Ops::gf16_matmul(dsts, num_dst, dst_offset, srcs, num_src, src_offset,
+                                 row_major_tw, bulk, src_planar, dst_planar, xor_acc);
+            }
+            if (tail >= 2u) {
+                gf16_matmul_tail_lt64_scalar(dsts, num_dst, dst_offset + bulk,
+                                             srcs, num_src, src_offset + bulk,
+                                             row_major_tw, tail, src_planar, dst_planar, xor_acc);
+            }
+        }
     }
 };
 

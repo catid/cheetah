@@ -57,43 +57,6 @@ static inline constexpr uint16_t tower_add(uint16_t a, uint16_t b) noexcept {
     return static_cast<uint16_t>(a ^ b);
 }
 
-static inline constexpr uint16_t tower_sub(uint16_t a, uint16_t b) noexcept {
-    return static_cast<uint16_t>(a ^ b);
-}
-
-// 1-XOR Frobenius endomorphism phi_8(a) = a^{2^8}.
-// Since u^{2^8} = u + Tr_{GF(2^8)/F_2}(alpha) = u + 1 for EVERY valid alpha:
-//   phi_8(a0 + a1*u) = (a0 ^ a1) + a1*u.
-static inline constexpr uint16_t tower_frobenius(uint16_t a) noexcept {
-    const uint8_t a0 = tower_lo(a);
-    const uint8_t a1 = tower_hi(a);
-    return tower_pack(static_cast<uint8_t>(a0 ^ a1), a1);
-}
-
-static inline constexpr bool tower_is_subfield(uint16_t a) noexcept {
-    return tower_hi(a) == 0;
-}
-
-static inline constexpr bool tower_is_conjugate_pair(uint16_t a, uint16_t b) noexcept {
-    return a != b && tower_frobenius(a) == b;
-}
-
-// Canonical representative of the Frobenius orbit {a, phi_8(a)}.
-static inline constexpr uint16_t tower_canonical_orbit_rep(uint16_t a) noexcept {
-    const uint16_t c = tower_frobenius(a);
-    return (a < c) ? a : c;
-}
-
-// Relative trace Tr_{GF(2^16)/GF(2^8)}(a) = a + phi_8(a) = a1.
-static inline constexpr uint8_t tower_trace_rel(uint16_t a) noexcept {
-    return tower_hi(a);
-}
-
-// Absolute trace Tr_{GF(2^16)/F_2}(a) = Tr_{GF(2^8)/F_2}(a1).
-static inline constexpr uint8_t tower_trace_abs(uint16_t a) noexcept {
-    return gf256_trace(tower_hi(a));
-}
-
 // Relative norm N_{GF(2^16)/GF(2^8)}(a) = a * phi_8(a) = a0*(a0^a1) ^ alpha*a1^2 in GF(2^8).
 static inline constexpr uint8_t tower_norm(uint16_t a, uint8_t alpha) noexcept {
     const uint8_t a0 = tower_lo(a);
@@ -251,56 +214,6 @@ static inline constexpr TowerTwiddle make_tower_twiddle(uint16_t w, uint8_t alph
     return make_tower_twiddle(tower_lo(w), tower_hi(w), alpha);
 }
 
-constexpr uint8_t twiddle_mul_cost(TwiddleKind kind) noexcept {
-    switch (kind) {
-        case TwiddleKind::Zero:
-        case TwiddleKind::One:
-            return 0;
-        case TwiddleKind::ImaginaryUnitW1:
-        case TwiddleKind::ImaginaryUnitK1:
-        case TwiddleKind::DiagonalUnit:
-        case TwiddleKind::DiagonalUnitK1:
-        case TwiddleKind::UnitK0K1:
-        case TwiddleKind::UnitK1K2:
-            return 1;
-        case TwiddleKind::Subfield:
-        case TwiddleKind::Imaginary:
-        case TwiddleKind::Diagonal:
-        case TwiddleKind::UnitK0:
-        case TwiddleKind::UnitK1:
-        case TwiddleKind::UnitK2:
-            return 2;
-        case TwiddleKind::General:
-            return 3;
-    }
-    return 3;
-}
-
-constexpr uint8_t twiddle_xor_cost(TwiddleKind kind) noexcept {
-    switch (kind) {
-        case TwiddleKind::Zero:
-        case TwiddleKind::One:
-        case TwiddleKind::Subfield:
-            return 0;
-        case TwiddleKind::ImaginaryUnitW1:
-        case TwiddleKind::ImaginaryUnitK1:
-        case TwiddleKind::Imaginary:
-        case TwiddleKind::DiagonalUnit:
-        case TwiddleKind::DiagonalUnitK1:
-        case TwiddleKind::Diagonal:
-            return 1;
-        case TwiddleKind::UnitK0K1:
-        case TwiddleKind::UnitK1K2:
-            return 2;
-        case TwiddleKind::UnitK0:
-        case TwiddleKind::UnitK1:
-        case TwiddleKind::UnitK2:
-        case TwiddleKind::General:
-            return 3;
-    }
-    return 3;
-}
-
 // Exact scalar evaluation of a pre-folded TowerTwiddle via its specialized path.
 static inline constexpr uint16_t tower_mul_twiddle_scalar(uint16_t a, const TowerTwiddle& tw) noexcept {
     const uint8_t a0 = tower_lo(a);
@@ -395,12 +308,6 @@ static inline constexpr uint16_t tower32_lo16(uint32_t a) noexcept {
 
 static inline constexpr uint16_t tower32_hi16(uint32_t a) noexcept {
     return static_cast<uint16_t>(a >> 16);
-}
-
-static inline constexpr uint32_t tower32_frobenius16(uint32_t a) noexcept {
-    const uint16_t a0 = tower32_lo16(a);
-    const uint16_t a1 = tower32_hi16(a);
-    return tower32_pack(static_cast<uint16_t>(a0 ^ a1), a1);
 }
 
 static inline constexpr uint32_t tower32_mul(uint32_t a,
@@ -626,24 +533,9 @@ struct TowerTwiddleVec {
     TwiddleKind kind;
 };
 
-static CHEETAH_FORCE_INLINE TowerTwiddleVec tower_broadcast_twiddle(
-    const TowerTwiddle& tw) noexcept {
-    return TowerTwiddleVec{
-        gf256_mulmat_256(tw.k0),
-        gf256_mulmat_256(tw.k1),
-        gf256_mulmat_256(tw.k2),
-        tw.kind,
-    };
-}
-
 static CHEETAH_FORCE_INLINE PlanarVec32 tower_xor_vec(PlanarVec32 a,
                                                                 PlanarVec32 b) noexcept {
     return PlanarVec32{_mm256_xor_si256(a.lo, b.lo), _mm256_xor_si256(a.hi, b.hi)};
-}
-
-// 1-XOR SIMD Frobenius endomorphism phi_8(a0 + a1*u) = (a0 ^ a1) + a1*u.
-static CHEETAH_FORCE_INLINE PlanarVec32 tower_frobenius_vec(PlanarVec32 a) noexcept {
-    return PlanarVec32{_mm256_xor_si256(a.lo, a.hi), a.hi};
 }
 
 // General 3-vgf2p8affineqb constant twiddle multiply over 0x11D (3 muls, 3 XORs).
@@ -837,33 +729,6 @@ static CHEETAH_FORCE_INLINE __m256i tower_deinterleave_shuffle_mask() noexcept {
         0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
 }
 
-// Exact-order deinterleave (6 instructions):
-//   lo_in = syms[0..15] interleaved, hi_in = syms[16..31] interleaved
-//   -> PlanarVec32 { lo = a0[0..31], hi = a1[0..31] } in exact symbol order.
-static CHEETAH_FORCE_INLINE PlanarVec32 tower_deinterleave_64B(
-    __m256i lo_in, __m256i hi_in) noexcept {
-    const __m256i shuf = tower_deinterleave_shuffle_mask();
-    const __m256i t0 = _mm256_shuffle_epi8(lo_in, shuf);
-    const __m256i t1 = _mm256_shuffle_epi8(hi_in, shuf);
-    const __m256i u0 = _mm256_unpacklo_epi64(t0, t1);
-    const __m256i u1 = _mm256_unpackhi_epi64(t0, t1);
-    return PlanarVec32{
-        _mm256_permute4x64_epi64(u0, 0xD8),
-        _mm256_permute4x64_epi64(u1, 0xD8),
-    };
-}
-
-// Exact-order interleave (4 instructions, zero constants):
-//   PlanarVec32 { lo = a0[0..31], hi = a1[0..31] }
-//   -> lo_out = syms[0..15] interleaved, hi_out = syms[16..31] interleaved.
-static CHEETAH_FORCE_INLINE void tower_interleave_64B(
-    PlanarVec32 p, __m256i& lo_out, __m256i& hi_out) noexcept {
-    const __m256i q0 = _mm256_permute4x64_epi64(p.lo, 0xD8);
-    const __m256i q1 = _mm256_permute4x64_epi64(p.hi, 0xD8);
-    lo_out = _mm256_unpacklo_epi8(q0, q1);
-    hi_out = _mm256_unpackhi_epi8(q0, q1);
-}
-
 // Zero-cross-lane deinterleave (4 instructions) & matching interleave (2 instructions).
 // Preserves exact (a0[j], a1[j]) byte pairing in every lane for lane-independent
 // SIMD butterflies while omitting both cross-lane vpermq instructions.
@@ -882,21 +747,6 @@ static CHEETAH_FORCE_INLINE void tower_interleave_inlane_64B(
     PlanarVec32 p, __m256i& lo_out, __m256i& hi_out) noexcept {
     lo_out = _mm256_unpacklo_epi8(p.lo, p.hi);
     hi_out = _mm256_unpackhi_epi8(p.lo, p.hi);
-}
-
-static CHEETAH_FORCE_INLINE PlanarVec32 tower_load_planar_64B(
-    const void* ptr) noexcept {
-    const auto* p = reinterpret_cast<const __m256i*>(ptr);
-    return tower_deinterleave_64B(_mm256_loadu_si256(p), _mm256_loadu_si256(p + 1));
-}
-
-static CHEETAH_FORCE_INLINE void tower_store_planar_64B(
-    void* ptr, PlanarVec32 v) noexcept {
-    auto* p = reinterpret_cast<__m256i*>(ptr);
-    __m256i lo_out, hi_out;
-    tower_interleave_64B(v, lo_out, hi_out);
-    _mm256_storeu_si256(p, lo_out);
-    _mm256_storeu_si256(p + 1, hi_out);
 }
 
 #endif  // defined(CHEETAH_HAS_AVX2_GFNI_INTRINSICS)

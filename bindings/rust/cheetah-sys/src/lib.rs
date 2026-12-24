@@ -238,4 +238,65 @@ extern "C" {
         workspace: *mut c_void,
         workspace_bytes: usize,
     ) -> CheetahResult;
+
+    pub fn cheetah_plan_scrub_scratch_bytes(
+        plan: *const CheetahPlan,
+        shard_bytes: usize,
+        block_bytes: usize,
+        flags: u32,
+        out_bytes: *mut usize,
+    ) -> CheetahResult;
+    pub fn cheetah_plan_witness_generate(
+        plan: *const CheetahPlan,
+        stripe_id: u64,
+        shard_bytes: usize,
+        block_bytes: usize,
+        shards: *const *const c_void,
+        out_tags: *mut CheetahWitness128,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+    ) -> CheetahResult;
+    pub fn cheetah_plan_scrub_extents(
+        plan: *const CheetahPlan,
+        stripe_id: u64,
+        shard_bytes: usize,
+        block_bytes: usize,
+        shards: *const *mut c_void,
+        tags_inout: *mut CheetahWitness128,
+        flags: u32,
+        out_report: *mut CheetahScrubReport,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+    ) -> CheetahResult;
+}
+
+pub const CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES: usize = 4096;
+pub const CHEETAH_SCRUB_MIN_BLOCK_BYTES: usize = 64;
+#[cfg(target_pointer_width = "64")]
+pub const CHEETAH_SCRUB_MAX_BLOCK_BYTES: usize = 1usize << 31;
+#[cfg(not(target_pointer_width = "64"))]
+pub const CHEETAH_SCRUB_MAX_BLOCK_BYTES: usize = 1usize << 30;
+
+pub const CHEETAH_SCRUB_VERIFY_ONLY: u32 = 1 << 0;
+pub const CHEETAH_SCRUB_DATA_ONLY: u32 = 1 << 1;
+pub const CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION: u32 = 1 << 2;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheetahWitness128 {
+    pub bytes: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheetahScrubReport {
+    pub blocks_total: usize,
+    pub blocks_verified_clean: usize,
+    pub blocks_healed: usize,
+    pub tags_regenerated: usize,
+    pub uncorrectable_blocks: usize,
+    pub bytes_rewritten: u64,
+    pub culprit_shard_mask_lo: u64,
+    pub culprit_shard_count: u32,
+    pub witness_mode: u32,
 }

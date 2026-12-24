@@ -5,7 +5,7 @@
 // Generated from Level-2 hillclimb_state.json (2026-12-05T11:31:40Z)
 // Hardware profile: 128 logical CPUs / 64 physical cores / 8 CCDs | cache_mode=warm | objective=harmonic
 // Strictly AVX2 (16 YMM) + VEX GFNI — ZERO AVX-512 / EVEX assumptions.
-// Table provenance: count=618, table_sha256=21ab1087b7fe83c229da449bfcb4194060cdcc3b0e618b94f28c923af56b5486
+// Table provenance: count=618, table_sha256=e13197f2508eb9322848638bd9ef2381a2c35ec74d3b3cfa838b0228f57e854e
 // ============================================================================
 
 #include <algorithm>
@@ -30,10 +30,6 @@ struct OptimalDispatchEntry {
     uint8_t basis_rank = 0;
     PinningPolicy pinning_policy = PinningPolicy::PhysicalPackedByCcd;
     ScheduleConfig schedule{};
-    double encode_goodput_gbs = 0.0;
-    double decode_goodput_gbs = 0.0;
-    double encode_wire_gbs = 0.0;
-    double decode_wire_gbs = 0.0;
     double combined_score = 0.0;
     bool verified_all_5_patterns = false;
     bool is_overall_best = false;
@@ -93,10 +89,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 758.738061,
-        .decode_goodput_gbs = 174.297872,
-        .encode_wire_gbs = 758.738061,
-        .decode_wire_gbs = 174.297872,
         .combined_score = 758.738061,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -144,10 +136,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 858.406659,
-        .decode_goodput_gbs = 129.347368,
-        .encode_wire_gbs = 858.406659,
-        .decode_wire_gbs = 129.347368,
         .combined_score = 858.406659,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -195,10 +183,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 2668.132316,
-        .decode_goodput_gbs = 270.065934,
-        .encode_wire_gbs = 2668.132316,
-        .decode_wire_gbs = 270.065934,
         .combined_score = 2668.132316,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -246,10 +230,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 3119.338200,
-        .decode_goodput_gbs = 273.066667,
-        .encode_wire_gbs = 3119.338200,
-        .decode_wire_gbs = 273.066667,
         .combined_score = 3119.338200,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -297,10 +277,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 50786.598608,
-        .decode_goodput_gbs = 5242.880000,
-        .encode_wire_gbs = 50786.598608,
-        .decode_wire_gbs = 5242.880000,
         .combined_score = 50786.598608,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -348,10 +324,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 55831.001664,
-        .decode_goodput_gbs = 5242.880000,
-        .encode_wire_gbs = 55831.001664,
-        .decode_wire_gbs = 5242.880000,
         .combined_score = 55831.001664,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -399,10 +371,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 62.754778,
-        .decode_goodput_gbs = 42.226804,
-        .encode_wire_gbs = 125.509557,
-        .decode_wire_gbs = 84.453608,
         .combined_score = 50.483783,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -450,10 +418,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 5.850355,
-        .decode_goodput_gbs = 4.036794,
-        .encode_wire_gbs = 11.700710,
-        .decode_wire_gbs = 8.073587,
         .combined_score = 4.777247,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -501,10 +465,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 106.395137,
-        .decode_goodput_gbs = 37.236364,
-        .encode_wire_gbs = 212.790275,
-        .decode_wire_gbs = 74.472727,
         .combined_score = 55.165726,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -552,10 +512,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 20.551932,
-        .decode_goodput_gbs = 11.040431,
-        .encode_wire_gbs = 41.103864,
-        .decode_wire_gbs = 22.080863,
         .combined_score = 14.364370,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -603,10 +559,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 105.240292,
-        .decode_goodput_gbs = 96.234949,
-        .encode_wire_gbs = 210.480584,
-        .decode_wire_gbs = 192.469897,
         .combined_score = 100.536364,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -654,10 +606,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 38.319544,
-        .decode_goodput_gbs = 20.971520,
-        .encode_wire_gbs = 76.639088,
-        .decode_wire_gbs = 41.943040,
         .combined_score = 27.107595,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -705,10 +653,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 83.808027,
-        .decode_goodput_gbs = 27.215947,
-        .encode_wire_gbs = 167.616054,
-        .decode_wire_gbs = 54.431894,
         .combined_score = 41.088690,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -756,10 +700,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 7.949361,
-        .decode_goodput_gbs = 5.237852,
-        .encode_wire_gbs = 15.898722,
-        .decode_wire_gbs = 10.475703,
         .combined_score = 6.314841,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -807,10 +747,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 90.756851,
-        .decode_goodput_gbs = 53.075961,
-        .encode_wire_gbs = 181.513703,
-        .decode_wire_gbs = 106.151921,
         .combined_score = 66.980642,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -858,10 +794,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 22.471540,
-        .decode_goodput_gbs = 16.564496,
-        .encode_wire_gbs = 44.943081,
-        .decode_wire_gbs = 33.128992,
         .combined_score = 19.071083,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -909,10 +841,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 85.511482,
-        .decode_goodput_gbs = 80.313725,
-        .encode_wire_gbs = 171.022965,
-        .decode_wire_gbs = 160.627451,
         .combined_score = 82.831143,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -960,10 +888,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 224.726961,
-        .decode_goodput_gbs = 70.355341,
-        .encode_wire_gbs = 449.453922,
-        .decode_wire_gbs = 140.710682,
         .combined_score = 107.161574,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -1011,10 +935,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 136.818238,
-        .decode_goodput_gbs = 79.792208,
-        .encode_wire_gbs = 182.424318,
-        .decode_wire_gbs = 106.389610,
         .combined_score = 100.798733,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -1062,10 +982,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 7.220208,
-        .decode_goodput_gbs = 7.296912,
-        .encode_wire_gbs = 9.626944,
-        .decode_wire_gbs = 9.729216,
         .combined_score = 7.258357,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -1113,10 +1029,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 143.956068,
-        .decode_goodput_gbs = 108.149317,
-        .encode_wire_gbs = 191.941424,
-        .decode_wire_gbs = 144.199090,
         .combined_score = 123.509860,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -1164,10 +1076,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 9.753929,
-        .decode_goodput_gbs = 7.733589,
-        .encode_wire_gbs = 13.005239,
-        .decode_wire_gbs = 10.311452,
         .combined_score = 8.627054,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -1215,10 +1123,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 185.599310,
-        .decode_goodput_gbs = 157.035144,
-        .encode_wire_gbs = 247.465746,
-        .decode_wire_gbs = 209.380192,
         .combined_score = 170.126582,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -1266,10 +1170,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 77.672296,
-        .decode_goodput_gbs = 31.507692,
-        .encode_wire_gbs = 103.563062,
-        .decode_wire_gbs = 42.010256,
         .combined_score = 44.830098,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -1317,10 +1217,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 53.717436,
-        .decode_goodput_gbs = 17.782923,
-        .encode_wire_gbs = 107.434872,
-        .decode_wire_gbs = 35.565847,
         .combined_score = 26.720231,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -1368,10 +1264,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 17.588835,
-        .decode_goodput_gbs = 7.854130,
-        .encode_wire_gbs = 35.177670,
-        .decode_wire_gbs = 15.708259,
         .combined_score = 10.859190,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -1419,10 +1311,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 51.647114,
-        .decode_goodput_gbs = 30.427429,
-        .encode_wire_gbs = 103.294228,
-        .decode_wire_gbs = 60.854857,
         .combined_score = 38.294185,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -1470,10 +1358,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 39.301949,
-        .decode_goodput_gbs = 19.124719,
-        .encode_wire_gbs = 78.603898,
-        .decode_wire_gbs = 38.249439,
         .combined_score = 25.729304,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -1521,10 +1405,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 51.896857,
-        .decode_goodput_gbs = 40.083180,
-        .encode_wire_gbs = 103.793714,
-        .decode_wire_gbs = 80.166361,
         .combined_score = 45.231360,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -1572,10 +1452,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 140.710682,
-        .decode_goodput_gbs = 46.593254,
-        .encode_wire_gbs = 281.421363,
-        .decode_wire_gbs = 93.186508,
         .combined_score = 70.005667,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -1623,10 +1499,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 121.585421,
-        .decode_goodput_gbs = 38.320166,
-        .encode_wire_gbs = 162.113895,
-        .decode_wire_gbs = 51.093555,
         .combined_score = 58.274056,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -1674,10 +1546,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 14.684902,
-        .decode_goodput_gbs = 9.997337,
-        .encode_wire_gbs = 19.579870,
-        .decode_wire_gbs = 13.329783,
         .combined_score = 11.895997,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -1725,10 +1593,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 111.305923,
-        .decode_goodput_gbs = 75.582683,
-        .encode_wire_gbs = 148.407898,
-        .decode_wire_gbs = 100.776910,
         .combined_score = 90.030104,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -1776,10 +1640,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 66.463075,
-        .decode_goodput_gbs = 45.837590,
-        .encode_wire_gbs = 88.617433,
-        .decode_wire_gbs = 61.116786,
         .combined_score = 54.256262,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -1827,10 +1687,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 102.995442,
-        .decode_goodput_gbs = 80.941951,
-        .encode_wire_gbs = 137.327257,
-        .decode_wire_gbs = 107.922602,
         .combined_score = 90.646626,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -1878,10 +1734,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 287.123768,
-        .decode_goodput_gbs = 82.314423,
-        .encode_wire_gbs = 382.831690,
-        .decode_wire_gbs = 109.752564,
         .combined_score = 127.947938,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -1929,10 +1781,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 170.739841,
-        .decode_goodput_gbs = 116.466765,
-        .encode_wire_gbs = 195.131247,
-        .decode_wire_gbs = 133.104874,
         .combined_score = 138.475345,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -1980,10 +1828,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 45.110132,
-        .decode_goodput_gbs = 29.355175,
-        .encode_wire_gbs = 51.554437,
-        .decode_wire_gbs = 33.548771,
         .combined_score = 35.565980,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -2031,10 +1875,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 186.040133,
-        .decode_goodput_gbs = 118.554707,
-        .encode_wire_gbs = 212.617295,
-        .decode_wire_gbs = 135.491094,
         .combined_score = 144.821452,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -2082,10 +1922,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 11.649365,
-        .decode_goodput_gbs = 9.450231,
-        .encode_wire_gbs = 13.313560,
-        .decode_wire_gbs = 10.800264,
         .combined_score = 10.435194,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -2133,10 +1969,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 143.661432,
-        .decode_goodput_gbs = 131.598394,
-        .encode_wire_gbs = 164.184494,
-        .decode_wire_gbs = 150.398164,
         .combined_score = 137.365587,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -2184,10 +2016,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 425.953575,
-        .decode_goodput_gbs = 114.659335,
-        .encode_wire_gbs = 486.804085,
-        .decode_wire_gbs = 131.039240,
         .combined_score = 180.682158,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -2235,10 +2063,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 29.931893,
-        .decode_goodput_gbs = 12.982567,
-        .encode_wire_gbs = 59.863787,
-        .decode_wire_gbs = 25.965135,
         .combined_score = 18.110111,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -2286,10 +2110,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 3.525463,
-        .decode_goodput_gbs = 3.364434,
-        .encode_wire_gbs = 7.050925,
-        .decode_wire_gbs = 6.728867,
         .combined_score = 3.443066,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -2337,10 +2157,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 29.931948,
-        .decode_goodput_gbs = 15.816853,
-        .encode_wire_gbs = 59.863896,
-        .decode_wire_gbs = 31.633706,
         .combined_score = 20.696902,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -2388,10 +2204,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 48.545185,
-        .decode_goodput_gbs = 25.362229,
-        .encode_wire_gbs = 97.090370,
-        .decode_wire_gbs = 50.724458,
         .combined_score = 33.317743,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -2439,10 +2251,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 29.251158,
-        .decode_goodput_gbs = 15.701947,
-        .encode_wire_gbs = 58.502315,
-        .decode_wire_gbs = 31.403893,
         .combined_score = 20.434634,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -2490,10 +2298,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 105.745865,
-        .decode_goodput_gbs = 43.497646,
-        .encode_wire_gbs = 211.491731,
-        .decode_wire_gbs = 86.995292,
         .combined_score = 61.640150,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -2541,10 +2345,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 55.176080,
-        .decode_goodput_gbs = 19.928360,
-        .encode_wire_gbs = 73.568106,
-        .decode_wire_gbs = 26.571147,
         .combined_score = 29.281059,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -2592,10 +2392,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 27.747097,
-        .decode_goodput_gbs = 12.868187,
-        .encode_wire_gbs = 36.996129,
-        .decode_wire_gbs = 17.157583,
         .combined_score = 17.582289,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -2643,10 +2439,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 43.652973,
-        .decode_goodput_gbs = 32.167539,
-        .encode_wire_gbs = 58.203964,
-        .decode_wire_gbs = 42.890052,
         .combined_score = 37.040338,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -2694,10 +2486,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 72.710059,
-        .decode_goodput_gbs = 36.301329,
-        .encode_wire_gbs = 96.946746,
-        .decode_wire_gbs = 48.401773,
         .combined_score = 48.425616,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -2745,10 +2533,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 39.099385,
-        .decode_goodput_gbs = 35.612553,
-        .encode_wire_gbs = 52.132514,
-        .decode_wire_gbs = 47.483404,
         .combined_score = 37.274603,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -2796,10 +2580,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 176.053727,
-        .decode_goodput_gbs = 112.347429,
-        .encode_wire_gbs = 234.738303,
-        .decode_wire_gbs = 149.796571,
         .combined_score = 137.164385,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -2847,10 +2627,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 138.619639,
-        .decode_goodput_gbs = 51.017794,
-        .encode_wire_gbs = 158.422445,
-        .decode_wire_gbs = 58.306050,
         .combined_score = 74.585150,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -2898,10 +2674,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 63.276138,
-        .decode_goodput_gbs = 29.421611,
-        .encode_wire_gbs = 72.315586,
-        .decode_wire_gbs = 33.624699,
         .combined_score = 40.166799,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -2949,10 +2721,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 99.338253,
-        .decode_goodput_gbs = 84.560354,
-        .encode_wire_gbs = 113.529432,
-        .decode_wire_gbs = 96.640404,
         .combined_score = 91.355535,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -3000,10 +2768,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 132.863763,
-        .decode_goodput_gbs = 54.530240,
-        .encode_wire_gbs = 151.844300,
-        .decode_wire_gbs = 62.320274,
         .combined_score = 77.324703,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -3051,10 +2815,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 74.910516,
-        .decode_goodput_gbs = 63.609540,
-        .encode_wire_gbs = 85.612018,
-        .decode_wire_gbs = 72.696617,
         .combined_score = 68.799040,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -3102,10 +2862,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 214.796676,
-        .decode_goodput_gbs = 34.748016,
-        .encode_wire_gbs = 245.481915,
-        .decode_wire_gbs = 39.712019,
         .combined_score = 59.819012,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -3153,10 +2909,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 186.769555,
-        .decode_goodput_gbs = 108.202144,
-        .encode_wire_gbs = 199.220858,
-        .decode_wire_gbs = 115.415620,
         .combined_score = 137.022408,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -3204,10 +2956,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 51.840381,
-        .decode_goodput_gbs = 40.780330,
-        .encode_wire_gbs = 55.296407,
-        .decode_wire_gbs = 43.499019,
         .combined_score = 45.650003,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -3255,10 +3003,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 164.416901,
-        .decode_goodput_gbs = 116.584440,
-        .encode_wire_gbs = 175.378028,
-        .decode_wire_gbs = 124.356736,
         .combined_score = 136.429615,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -3306,10 +3050,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 170.396197,
-        .decode_goodput_gbs = 82.892607,
-        .encode_wire_gbs = 181.755943,
-        .decode_wire_gbs = 88.418780,
         .combined_score = 111.529485,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -3357,10 +3097,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 101.401826,
-        .decode_goodput_gbs = 118.538526,
-        .encode_wire_gbs = 108.161947,
-        .decode_wire_gbs = 126.441095,
         .combined_score = 109.302571,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -3408,10 +3144,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 278.087694,
-        .decode_goodput_gbs = 38.081661,
-        .encode_wire_gbs = 296.626874,
-        .decode_wire_gbs = 40.620439,
         .combined_score = 66.989676,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -3459,10 +3191,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 19.797687,
-        .decode_goodput_gbs = 9.503480,
-        .encode_wire_gbs = 39.595374,
-        .decode_wire_gbs = 19.006961,
         .combined_score = 12.842282,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -3510,10 +3238,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 23.796659,
-        .decode_goodput_gbs = 12.502098,
-        .encode_wire_gbs = 47.593319,
-        .decode_wire_gbs = 25.004197,
         .combined_score = 16.392196,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -3561,10 +3285,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 22.075019,
-        .decode_goodput_gbs = 11.663285,
-        .encode_wire_gbs = 44.150037,
-        .decode_wire_gbs = 23.326571,
         .combined_score = 15.262607,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -3612,10 +3332,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 49.951220,
-        .decode_goodput_gbs = 23.289268,
-        .encode_wire_gbs = 99.902439,
-        .decode_wire_gbs = 46.578536,
         .combined_score = 31.767329,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -3663,10 +3379,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 17.968299,
-        .decode_goodput_gbs = 11.088767,
-        .encode_wire_gbs = 35.936597,
-        .decode_wire_gbs = 22.177534,
         .combined_score = 13.714136,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -3714,10 +3426,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 83.097210,
-        .decode_goodput_gbs = 22.800583,
-        .encode_wire_gbs = 166.194421,
-        .decode_wire_gbs = 45.601165,
         .combined_score = 35.782895,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -3765,10 +3473,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 31.377544,
-        .decode_goodput_gbs = 14.491136,
-        .encode_wire_gbs = 41.836725,
-        .decode_wire_gbs = 19.321514,
         .combined_score = 19.826001,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -3816,10 +3520,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 29.574007,
-        .decode_goodput_gbs = 16.243941,
-        .encode_wire_gbs = 39.432010,
-        .decode_wire_gbs = 21.658588,
         .combined_score = 20.969880,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -3867,10 +3567,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 30.796115,
-        .decode_goodput_gbs = 15.597208,
-        .encode_wire_gbs = 41.061487,
-        .decode_wire_gbs = 20.796277,
         .combined_score = 20.707006,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -3918,10 +3614,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 71.493818,
-        .decode_goodput_gbs = 35.012703,
-        .encode_wire_gbs = 95.325091,
-        .decode_wire_gbs = 46.683604,
         .combined_score = 47.005419,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -3969,10 +3661,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 28.287395,
-        .decode_goodput_gbs = 16.137566,
-        .encode_wire_gbs = 37.716526,
-        .decode_wire_gbs = 21.516755,
         .combined_score = 20.551046,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -4020,10 +3708,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 100.355005,
-        .decode_goodput_gbs = 49.644567,
-        .encode_wire_gbs = 133.806674,
-        .decode_wire_gbs = 66.192756,
         .combined_score = 66.427933,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -4071,10 +3755,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 55.731601,
-        .decode_goodput_gbs = 29.515294,
-        .encode_wire_gbs = 63.693258,
-        .decode_wire_gbs = 33.731765,
         .combined_score = 38.592246,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -4122,10 +3802,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 19.299080,
-        .decode_goodput_gbs = 9.560976,
-        .encode_wire_gbs = 22.056092,
-        .decode_wire_gbs = 10.926829,
         .combined_score = 12.787088,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -4173,10 +3849,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 39.414146,
-        .decode_goodput_gbs = 39.479518,
-        .encode_wire_gbs = 45.044739,
-        .decode_wire_gbs = 45.119449,
         .combined_score = 39.446805,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -4224,10 +3896,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 103.167616,
-        .decode_goodput_gbs = 54.440506,
-        .encode_wire_gbs = 117.905847,
-        .decode_wire_gbs = 62.217722,
         .combined_score = 71.271673,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -4275,10 +3943,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 32.573721,
-        .decode_goodput_gbs = 27.557224,
-        .encode_wire_gbs = 37.227110,
-        .decode_wire_gbs = 31.493970,
         .combined_score = 29.856219,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -4326,10 +3990,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 83.778843,
-        .decode_goodput_gbs = 48.280790,
-        .encode_wire_gbs = 95.747249,
-        .decode_wire_gbs = 55.178046,
         .combined_score = 61.258822,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -4377,10 +4037,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 121.847877,
-        .decode_goodput_gbs = 58.657938,
-        .encode_wire_gbs = 129.971069,
-        .decode_wire_gbs = 62.568467,
         .combined_score = 79.192409,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -4428,10 +4084,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 95.875163,
-        .decode_goodput_gbs = 37.999647,
-        .encode_wire_gbs = 102.266840,
-        .decode_wire_gbs = 40.532956,
         .combined_score = 54.427301,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -4479,10 +4131,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 76.028402,
-        .decode_goodput_gbs = 83.905770,
-        .encode_wire_gbs = 81.096962,
-        .decode_wire_gbs = 89.499488,
         .combined_score = 79.773091,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -4530,10 +4178,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 214.183267,
-        .decode_goodput_gbs = 68.153078,
-        .encode_wire_gbs = 228.462151,
-        .decode_wire_gbs = 72.696617,
         .combined_score = 103.403258,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -4581,10 +4225,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 36.441957,
-        .decode_goodput_gbs = 31.244815,
-        .encode_wire_gbs = 38.871420,
-        .decode_wire_gbs = 33.327803,
         .combined_score = 33.643862,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -4632,10 +4272,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 390.560191,
-        .decode_goodput_gbs = 221.262133,
-        .encode_wire_gbs = 416.597537,
-        .decode_wire_gbs = 236.012942,
         .combined_score = 282.487832,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -4683,10 +4319,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 208.932537,
-        .decode_goodput_gbs = 98.890966,
-        .encode_wire_gbs = 215.672296,
-        .decode_wire_gbs = 102.080997,
         .combined_score = 134.242773,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -4734,10 +4366,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 18.113552,
-        .decode_goodput_gbs = 18.382528,
-        .encode_wire_gbs = 18.697860,
-        .decode_wire_gbs = 18.975513,
         .combined_score = 18.247049,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -4785,10 +4413,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 77.192888,
-        .decode_goodput_gbs = 116.065814,
-        .encode_wire_gbs = 79.682982,
-        .decode_wire_gbs = 119.809872,
         .combined_score = 92.719813,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -4836,10 +4460,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 208.242722,
-        .decode_goodput_gbs = 80.773537,
-        .encode_wire_gbs = 214.960230,
-        .decode_wire_gbs = 83.379135,
         .combined_score = 116.398304,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -4887,10 +4507,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 34.191353,
-        .decode_goodput_gbs = 8.188962,
-        .encode_wire_gbs = 35.294300,
-        .decode_wire_gbs = 8.453122,
         .combined_score = 13.213290,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -4938,10 +4554,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 305.047447,
-        .decode_goodput_gbs = 141.706872,
-        .encode_wire_gbs = 314.887688,
-        .decode_wire_gbs = 146.278062,
         .combined_score = 193.517187,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -4989,10 +4601,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 11.611190,
-        .decode_goodput_gbs = 9.254173,
-        .encode_wire_gbs = 34.833570,
-        .decode_wire_gbs = 27.762520,
         .combined_score = 10.299554,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -5040,10 +4648,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 14.225750,
-        .decode_goodput_gbs = 8.564558,
-        .encode_wire_gbs = 42.677251,
-        .decode_wire_gbs = 25.693675,
         .combined_score = 10.692024,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -5091,10 +4695,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 11.764305,
-        .decode_goodput_gbs = 10.289034,
-        .encode_wire_gbs = 35.292914,
-        .decode_wire_gbs = 30.867101,
         .combined_score = 10.977325,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -5142,10 +4742,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 12.775049,
-        .decode_goodput_gbs = 10.771861,
-        .encode_wire_gbs = 38.325146,
-        .decode_wire_gbs = 32.315582,
         .combined_score = 11.688247,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -5193,10 +4789,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 10.338743,
-        .decode_goodput_gbs = 9.435835,
-        .encode_wire_gbs = 31.016229,
-        .decode_wire_gbs = 28.307504,
         .combined_score = 9.866675,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -5244,10 +4836,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 65.072359,
-        .decode_goodput_gbs = 15.171687,
-        .encode_wire_gbs = 195.217078,
-        .decode_wire_gbs = 45.515062,
         .combined_score = 24.606373,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -5295,10 +4883,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 16.955982,
-        .decode_goodput_gbs = 7.941405,
-        .encode_wire_gbs = 33.911964,
-        .decode_wire_gbs = 15.882809,
         .combined_score = 10.816743,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -5346,10 +4930,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 9.502562,
-        .decode_goodput_gbs = 5.358918,
-        .encode_wire_gbs = 19.005123,
-        .decode_wire_gbs = 10.717837,
         .combined_score = 6.853080,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -5397,10 +4977,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 16.879845,
-        .decode_goodput_gbs = 8.787342,
-        .encode_wire_gbs = 33.759691,
-        .decode_wire_gbs = 17.574685,
         .combined_score = 11.557868,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -5448,10 +5024,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 20.578606,
-        .decode_goodput_gbs = 11.028046,
-        .encode_wire_gbs = 41.157212,
-        .decode_wire_gbs = 22.056092,
         .combined_score = 14.360383,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -5499,10 +5071,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 14.004790,
-        .decode_goodput_gbs = 8.655759,
-        .encode_wire_gbs = 28.009581,
-        .decode_wire_gbs = 17.311519,
         .combined_score = 10.698955,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -5550,10 +5118,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 85.259324,
-        .decode_goodput_gbs = 19.248874,
-        .encode_wire_gbs = 170.518647,
-        .decode_wire_gbs = 38.497748,
         .combined_score = 31.407029,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -5601,10 +5165,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 25.740770,
-        .decode_goodput_gbs = 10.036141,
-        .encode_wire_gbs = 38.611155,
-        .decode_wire_gbs = 15.054211,
         .combined_score = 14.441604,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -5652,10 +5212,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 9.810778,
-        .decode_goodput_gbs = 6.345469,
-        .encode_wire_gbs = 14.716168,
-        .decode_wire_gbs = 9.518203,
         .combined_score = 7.706491,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -5703,10 +5259,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 25.934951,
-        .decode_goodput_gbs = 12.894442,
-        .encode_wire_gbs = 38.902426,
-        .decode_wire_gbs = 19.341663,
         .combined_score = 17.224926,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -5754,10 +5306,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 31.922065,
-        .decode_goodput_gbs = 16.420947,
-        .encode_wire_gbs = 47.883098,
-        .decode_wire_gbs = 24.631421,
         .combined_score = 21.686300,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -5805,10 +5353,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 21.230962,
-        .decode_goodput_gbs = 12.494054,
-        .encode_wire_gbs = 31.846444,
-        .decode_wire_gbs = 18.741081,
         .combined_score = 15.730803,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -5856,10 +5400,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 133.845103,
-        .decode_goodput_gbs = 32.190581,
-        .encode_wire_gbs = 200.767655,
-        .decode_wire_gbs = 48.285872,
         .combined_score = 51.899105,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -5907,10 +5447,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 24.667520,
-        .decode_goodput_gbs = 11.329600,
-        .encode_wire_gbs = 32.890027,
-        .decode_wire_gbs = 15.106133,
         .combined_score = 15.527527,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -5958,10 +5494,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 11.225335,
-        .decode_goodput_gbs = 6.577689,
-        .encode_wire_gbs = 14.967113,
-        .decode_wire_gbs = 8.770252,
         .combined_score = 8.294856,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -6009,10 +5541,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 24.319831,
-        .decode_goodput_gbs = 12.254301,
-        .encode_wire_gbs = 32.426441,
-        .decode_wire_gbs = 16.339068,
         .combined_score = 16.296902,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -6060,10 +5588,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 32.393673,
-        .decode_goodput_gbs = 18.662954,
-        .encode_wire_gbs = 43.191564,
-        .decode_wire_gbs = 24.883939,
         .combined_score = 23.682004,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -6111,10 +5635,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 18.156112,
-        .decode_goodput_gbs = 11.998352,
-        .encode_wire_gbs = 24.208150,
-        .decode_wire_gbs = 15.997803,
         .combined_score = 14.448503,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -6162,10 +5682,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 128.449490,
-        .decode_goodput_gbs = 32.841894,
-        .encode_wire_gbs = 171.265986,
-        .decode_wire_gbs = 43.789192,
         .combined_score = 52.309360,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -6213,10 +5729,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 33.143181,
-        .decode_goodput_gbs = 15.215453,
-        .encode_wire_gbs = 39.771817,
-        .decode_wire_gbs = 18.258544,
         .combined_score = 20.856194,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -6264,10 +5776,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 49.648485,
-        .decode_goodput_gbs = 19.476938,
-        .encode_wire_gbs = 59.578182,
-        .decode_wire_gbs = 23.372325,
         .combined_score = 27.978142,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -6315,10 +5823,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 32.691409,
-        .decode_goodput_gbs = 16.848167,
-        .encode_wire_gbs = 39.229690,
-        .decode_wire_gbs = 20.217800,
         .combined_score = 22.236376,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -6366,10 +5870,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 44.142688,
-        .decode_goodput_gbs = 31.953194,
-        .encode_wire_gbs = 52.971225,
-        .decode_wire_gbs = 38.343832,
         .combined_score = 37.071648,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -6417,10 +5917,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 29.663694,
-        .decode_goodput_gbs = 18.100492,
-        .encode_wire_gbs = 35.596433,
-        .decode_wire_gbs = 21.720591,
         .combined_score = 22.482429,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -6468,10 +5964,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 230.011407,
-        .decode_goodput_gbs = 44.606589,
-        .encode_wire_gbs = 276.013688,
-        .decode_wire_gbs = 53.527906,
         .combined_score = 74.722155,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -6519,10 +6011,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 37.308421,
-        .decode_goodput_gbs = 22.962093,
-        .encode_wire_gbs = 42.638196,
-        .decode_wire_gbs = 26.242392,
         .combined_score = 28.427812,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -6570,10 +6058,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 60.909220,
-        .decode_goodput_gbs = 24.257191,
-        .encode_wire_gbs = 69.610537,
-        .decode_wire_gbs = 27.722504,
         .combined_score = 34.696462,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -6621,10 +6105,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 26.576858,
-        .decode_goodput_gbs = 24.313759,
-        .encode_wire_gbs = 30.373552,
-        .decode_wire_gbs = 27.787153,
         .combined_score = 25.394988,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -6672,10 +6152,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 75.670730,
-        .decode_goodput_gbs = 37.921746,
-        .encode_wire_gbs = 86.480834,
-        .decode_wire_gbs = 43.339138,
         .combined_score = 50.523878,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -6723,10 +6199,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 27.908018,
-        .decode_goodput_gbs = 19.613028,
-        .encode_wire_gbs = 31.894878,
-        .decode_wire_gbs = 22.414889,
         .combined_score = 23.036561,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -6774,10 +6246,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 71.238470,
-        .decode_goodput_gbs = 55.400370,
-        .encode_wire_gbs = 81.415394,
-        .decode_wire_gbs = 63.314709,
         .combined_score = 62.329023,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -6825,10 +6293,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 57.171069,
-        .decode_goodput_gbs = 33.573770,
-        .encode_wire_gbs = 62.368439,
-        .decode_wire_gbs = 36.625931,
         .combined_score = 42.304298,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -6876,10 +6340,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 96.410842,
-        .decode_goodput_gbs = 32.344580,
-        .encode_wire_gbs = 105.175464,
-        .decode_wire_gbs = 35.284996,
         .combined_score = 48.438631,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -6927,10 +6387,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 45.378614,
-        .decode_goodput_gbs = 44.488768,
-        .encode_wire_gbs = 49.503942,
-        .decode_wire_gbs = 48.533202,
         .combined_score = 44.929285,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -6978,10 +6434,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 108.296845,
-        .decode_goodput_gbs = 52.466958,
-        .encode_wire_gbs = 118.142013,
-        .decode_wire_gbs = 57.236681,
         .combined_score = 70.687629,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -7029,10 +6481,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 31.412617,
-        .decode_goodput_gbs = 28.847379,
-        .encode_wire_gbs = 34.268309,
-        .decode_wire_gbs = 31.469868,
         .combined_score = 30.075398,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -7080,10 +6528,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 78.550368,
-        .decode_goodput_gbs = 70.856694,
-        .encode_wire_gbs = 85.691310,
-        .decode_wire_gbs = 77.298211,
         .combined_score = 74.505439,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -7131,10 +6575,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 63.318066,
-        .decode_goodput_gbs = 37.708674,
-        .encode_wire_gbs = 67.539270,
-        .decode_wire_gbs = 40.222586,
         .combined_score = 47.267492,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -7182,10 +6622,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 101.997049,
-        .decode_goodput_gbs = 37.101449,
-        .encode_wire_gbs = 108.796852,
-        .decode_wire_gbs = 39.574879,
         .combined_score = 54.410916,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -7233,10 +6669,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 46.568974,
-        .decode_goodput_gbs = 56.280916,
-        .encode_wire_gbs = 49.673573,
-        .decode_wire_gbs = 60.032977,
         .combined_score = 50.966404,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -7284,10 +6716,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 115.895372,
-        .decode_goodput_gbs = 43.410268,
-        .encode_wire_gbs = 123.621730,
-        .decode_wire_gbs = 46.304286,
         .combined_score = 63.162223,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -7335,10 +6763,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 34.133728,
-        .decode_goodput_gbs = 28.994809,
-        .encode_wire_gbs = 36.409310,
-        .decode_wire_gbs = 30.927796,
         .combined_score = 31.355104,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -7386,10 +6810,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 218.939866,
-        .decode_goodput_gbs = 80.798915,
-        .encode_wire_gbs = 233.535857,
-        .decode_wire_gbs = 86.185509,
         .combined_score = 118.036802,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -7437,10 +6857,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 114.482194,
-        .decode_goodput_gbs = 60.312420,
-        .encode_wire_gbs = 119.459681,
-        .decode_wire_gbs = 62.934699,
         .combined_score = 79.003557,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -7488,10 +6904,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 123.957895,
-        .decode_goodput_gbs = 48.016310,
-        .encode_wire_gbs = 129.347368,
-        .decode_wire_gbs = 50.103976,
         .combined_score = 69.219691,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -7539,10 +6951,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 88.993010,
-        .decode_goodput_gbs = 97.246968,
-        .encode_wire_gbs = 92.862271,
-        .decode_wire_gbs = 101.475097,
         .combined_score = 92.937085,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -7590,10 +6998,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 215.004945,
-        .decode_goodput_gbs = 80.726650,
-        .encode_wire_gbs = 224.352986,
-        .decode_wire_gbs = 84.236504,
         .combined_score = 117.380957,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -7641,10 +7045,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 39.067154,
-        .decode_goodput_gbs = 34.389934,
-        .encode_wire_gbs = 40.765726,
-        .decode_wire_gbs = 35.885148,
         .combined_score = 36.579638,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -7692,10 +7092,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 164.488119,
-        .decode_goodput_gbs = 184.897176,
-        .encode_wire_gbs = 171.639776,
-        .decode_wire_gbs = 192.936183,
         .combined_score = 174.096558,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -7743,10 +7139,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 182.979089,
-        .decode_goodput_gbs = 104.626087,
-        .encode_wire_gbs = 186.872262,
-        .decode_wire_gbs = 106.852174,
         .combined_score = 133.129635,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -7794,10 +7186,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 34.328103,
-        .decode_goodput_gbs = 22.250578,
-        .encode_wire_gbs = 35.058488,
-        .decode_wire_gbs = 22.723994,
         .combined_score = 27.000281,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -7845,10 +7233,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 81.730399,
-        .decode_goodput_gbs = 132.996200,
-        .encode_wire_gbs = 83.469344,
-        .decode_wire_gbs = 135.825907,
         .combined_score = 101.243465,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -7896,10 +7280,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 245.175751,
-        .decode_goodput_gbs = 91.108377,
-        .encode_wire_gbs = 250.392257,
-        .decode_wire_gbs = 93.046853,
         .combined_score = 132.849355,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -7947,10 +7327,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 82.809764,
-        .decode_goodput_gbs = 93.452427,
-        .encode_wire_gbs = 84.571674,
-        .decode_wire_gbs = 95.440777,
         .combined_score = 87.809795,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -7998,10 +7374,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 436.566083,
-        .decode_goodput_gbs = 30.268290,
-        .encode_wire_gbs = 445.854723,
-        .decode_wire_gbs = 30.912296,
         .combined_score = 56.611550,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -8049,10 +7421,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 19.151373,
-        .decode_goodput_gbs = 9.348930,
-        .encode_wire_gbs = 38.302747,
-        .decode_wire_gbs = 18.697860,
         .combined_score = 12.564417,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -8100,10 +7468,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 33.642710,
-        .decode_goodput_gbs = 13.861252,
-        .encode_wire_gbs = 67.285421,
-        .decode_wire_gbs = 27.722504,
         .combined_score = 19.633313,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -8151,10 +7515,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 21.560259,
-        .decode_goodput_gbs = 11.581868,
-        .encode_wire_gbs = 43.120518,
-        .decode_wire_gbs = 23.163736,
         .combined_score = 15.068923,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -8202,10 +7562,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 35.739761,
-        .decode_goodput_gbs = 22.032611,
-        .encode_wire_gbs = 71.479522,
-        .decode_wire_gbs = 44.065221,
         .combined_score = 27.260097,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -8253,10 +7609,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 20.401304,
-        .decode_goodput_gbs = 11.072959,
-        .encode_wire_gbs = 40.802607,
-        .decode_wire_gbs = 22.145918,
         .combined_score = 14.354764,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -8304,10 +7656,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 81.477602,
-        .decode_goodput_gbs = 23.077072,
-        .encode_wire_gbs = 162.955204,
-        .decode_wire_gbs = 46.154144,
         .combined_score = 35.967105,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -8355,10 +7703,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 24.616001,
-        .decode_goodput_gbs = 11.349255,
-        .encode_wire_gbs = 32.821335,
-        .decode_wire_gbs = 15.132339,
         .combined_score = 15.535731,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -8406,10 +7750,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 26.834577,
-        .decode_goodput_gbs = 10.599957,
-        .encode_wire_gbs = 35.779436,
-        .decode_wire_gbs = 14.133276,
         .combined_score = 15.196949,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -8457,10 +7797,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 27.316784,
-        .decode_goodput_gbs = 13.651437,
-        .encode_wire_gbs = 36.422379,
-        .decode_wire_gbs = 18.201916,
         .combined_score = 18.205006,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -8508,10 +7844,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 46.353413,
-        .decode_goodput_gbs = 18.877388,
-        .encode_wire_gbs = 61.804550,
-        .decode_wire_gbs = 25.169851,
         .combined_score = 26.828779,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -8559,10 +7891,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 25.253504,
-        .decode_goodput_gbs = 13.451272,
-        .encode_wire_gbs = 33.671339,
-        .decode_wire_gbs = 17.935030,
         .combined_score = 17.552963,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -8610,10 +7938,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 160.414482,
-        .decode_goodput_gbs = 33.436379,
-        .encode_wire_gbs = 213.885977,
-        .decode_wire_gbs = 44.581839,
         .combined_score = 55.338206,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -8661,10 +7985,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 34.267616,
-        .decode_goodput_gbs = 17.924801,
-        .encode_wire_gbs = 39.162990,
-        .decode_wire_gbs = 20.485487,
         .combined_score = 23.537527,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -8712,10 +8032,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 67.384254,
-        .decode_goodput_gbs = 24.474605,
-        .encode_wire_gbs = 77.010576,
-        .decode_wire_gbs = 27.970977,
         .combined_score = 35.907326,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -8763,10 +8079,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 39.171629,
-        .decode_goodput_gbs = 22.170501,
-        .encode_wire_gbs = 44.767576,
-        .decode_wire_gbs = 25.337715,
         .combined_score = 28.315112,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -8814,10 +8126,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 68.985263,
-        .decode_goodput_gbs = 24.867303,
-        .encode_wire_gbs = 78.840301,
-        .decode_wire_gbs = 28.419775,
         .combined_score = 36.556857,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -8865,10 +8173,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 35.720003,
-        .decode_goodput_gbs = 21.273112,
-        .encode_wire_gbs = 40.822861,
-        .decode_wire_gbs = 24.312128,
         .combined_score = 26.665524,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -8916,10 +8220,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 288.772996,
-        .decode_goodput_gbs = 34.764474,
-        .encode_wire_gbs = 330.026281,
-        .decode_wire_gbs = 39.730828,
         .combined_score = 62.057983,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -8967,10 +8267,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 42.326803,
-        .decode_goodput_gbs = 27.811692,
-        .encode_wire_gbs = 45.148590,
-        .decode_wire_gbs = 29.665804,
         .combined_score = 33.567301,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -9018,10 +8314,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 81.323627,
-        .decode_goodput_gbs = 37.491991,
-        .encode_wire_gbs = 86.745202,
-        .decode_wire_gbs = 39.991457,
         .combined_score = 51.322961,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -9069,10 +8361,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 44.214693,
-        .decode_goodput_gbs = 47.883098,
-        .encode_wire_gbs = 47.162339,
-        .decode_wire_gbs = 51.075304,
         .combined_score = 45.975836,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -9120,10 +8408,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 92.367828,
-        .decode_goodput_gbs = 49.628433,
-        .encode_wire_gbs = 98.525683,
-        .decode_wire_gbs = 52.936995,
         .combined_score = 64.566074,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -9171,10 +8455,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 40.792580,
-        .decode_goodput_gbs = 33.999637,
-        .encode_wire_gbs = 43.512086,
-        .decode_wire_gbs = 36.266279,
         .combined_score = 37.087627,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -9222,10 +8502,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 101.219110,
-        .decode_goodput_gbs = 73.857250,
-        .encode_wire_gbs = 107.967051,
-        .decode_wire_gbs = 78.781067,
         .combined_score = 85.400052,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -9273,10 +8549,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 109.671061,
-        .decode_goodput_gbs = 66.384002,
-        .encode_wire_gbs = 113.208837,
-        .decode_wire_gbs = 68.525422,
         .combined_score = 82.705988,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -9324,10 +8596,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 145.748393,
-        .decode_goodput_gbs = 55.158992,
-        .encode_wire_gbs = 150.449954,
-        .decode_wire_gbs = 56.938315,
         .combined_score = 80.030253,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -9375,10 +8643,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 82.573173,
-        .decode_goodput_gbs = 96.048411,
-        .encode_wire_gbs = 85.236824,
-        .decode_wire_gbs = 99.146747,
         .combined_score = 88.802506,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -9426,10 +8690,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 132.421849,
-        .decode_goodput_gbs = 90.713342,
-        .encode_wire_gbs = 136.693521,
-        .decode_wire_gbs = 93.639578,
         .combined_score = 107.669511,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -9477,10 +8737,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 39.531756,
-        .decode_goodput_gbs = 35.913628,
-        .encode_wire_gbs = 40.806974,
-        .decode_wire_gbs = 37.072133,
         .combined_score = 37.635935,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -9528,10 +8784,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 99.220590,
-        .decode_goodput_gbs = 101.453983,
-        .encode_wire_gbs = 102.421254,
-        .decode_wire_gbs = 104.726692,
         .combined_score = 100.324858,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -9579,10 +8831,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 156.225641,
-        .decode_goodput_gbs = 114.003976,
-        .encode_wire_gbs = 158.705413,
-        .decode_wire_gbs = 115.813563,
         .combined_score = 131.816375,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -9630,10 +8878,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 26.782356,
-        .decode_goodput_gbs = 21.786008,
-        .encode_wire_gbs = 27.207473,
-        .decode_wire_gbs = 22.131817,
         .combined_score = 24.027189,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -9681,10 +8925,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 84.234124,
-        .decode_goodput_gbs = 123.556620,
-        .encode_wire_gbs = 85.571174,
-        .decode_wire_gbs = 125.517836,
         .combined_score = 100.174661,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -9732,10 +8972,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 160.278261,
-        .decode_goodput_gbs = 47.715976,
-        .encode_wire_gbs = 162.822360,
-        .decode_wire_gbs = 48.473373,
         .combined_score = 73.538900,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -9783,10 +9019,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 79.647517,
-        .decode_goodput_gbs = 84.013674,
-        .encode_wire_gbs = 80.911764,
-        .decode_wire_gbs = 85.347224,
         .combined_score = 81.772355,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -9834,10 +9066,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 569.406703,
-        .decode_goodput_gbs = 36.264662,
-        .encode_wire_gbs = 578.444904,
-        .decode_wire_gbs = 36.840291,
         .combined_score = 68.186620,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -9885,10 +9113,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 16.307124,
-        .decode_goodput_gbs = 8.509511,
-        .encode_wire_gbs = 32.614247,
-        .decode_wire_gbs = 17.019022,
         .combined_score = 11.183277,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -9936,10 +9160,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 16.078508,
-        .decode_goodput_gbs = 11.089002,
-        .encode_wire_gbs = 32.157017,
-        .decode_wire_gbs = 22.178003,
         .combined_score = 13.125576,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -9987,10 +9207,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 14.623267,
-        .decode_goodput_gbs = 8.846055,
-        .encode_wire_gbs = 29.246534,
-        .decode_wire_gbs = 17.692110,
         .combined_score = 11.023602,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -10038,10 +9254,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 34.924594,
-        .decode_goodput_gbs = 17.438290,
-        .encode_wire_gbs = 69.849187,
-        .decode_wire_gbs = 34.876580,
         .combined_score = 23.261713,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -10089,10 +9301,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 14.020786,
-        .decode_goodput_gbs = 9.782108,
-        .encode_wire_gbs = 28.041571,
-        .decode_wire_gbs = 19.564217,
         .combined_score = 11.524048,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -10140,10 +9348,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 107.883739,
-        .decode_goodput_gbs = 25.855175,
-        .encode_wire_gbs = 215.767478,
-        .decode_wire_gbs = 51.710349,
         .combined_score = 41.713408,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -10191,10 +9395,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 23.725279,
-        .decode_goodput_gbs = 10.434930,
-        .encode_wire_gbs = 31.633706,
-        .decode_wire_gbs = 13.913240,
         .combined_score = 14.494738,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -10242,10 +9442,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 32.400791,
-        .decode_goodput_gbs = 14.082659,
-        .encode_wire_gbs = 43.201055,
-        .decode_wire_gbs = 18.776878,
         .combined_score = 19.632333,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -10293,10 +9489,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 22.827552,
-        .decode_goodput_gbs = 10.846141,
-        .encode_wire_gbs = 30.436736,
-        .decode_wire_gbs = 14.461521,
         .combined_score = 14.705298,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -10344,10 +9536,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 61.826415,
-        .decode_goodput_gbs = 19.115065,
-        .encode_wire_gbs = 82.435220,
-        .decode_wire_gbs = 25.486753,
         .combined_score = 29.201738,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -10395,10 +9583,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 24.849735,
-        .decode_goodput_gbs = 12.081505,
-        .encode_wire_gbs = 33.132980,
-        .decode_wire_gbs = 16.108674,
         .combined_score = 16.258442,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -10446,10 +9630,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 170.662037,
-        .decode_goodput_gbs = 34.809043,
-        .encode_wire_gbs = 227.549383,
-        .decode_wire_gbs = 46.412057,
         .combined_score = 57.824022,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -10497,10 +9677,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 26.265430,
-        .decode_goodput_gbs = 13.027793,
-        .encode_wire_gbs = 30.017634,
-        .decode_wire_gbs = 14.888906,
         .combined_score = 17.416773,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -10548,10 +9724,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 29.899759,
-        .decode_goodput_gbs = 12.287122,
-        .encode_wire_gbs = 34.171153,
-        .decode_wire_gbs = 14.042426,
         .combined_score = 17.416883,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -10599,10 +9771,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 26.254908,
-        .decode_goodput_gbs = 15.849641,
-        .encode_wire_gbs = 30.005609,
-        .decode_wire_gbs = 18.113875,
         .combined_score = 19.766551,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -10650,10 +9818,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 77.636148,
-        .decode_goodput_gbs = 24.146748,
-        .encode_wire_gbs = 88.727027,
-        .decode_wire_gbs = 27.596284,
         .combined_score = 36.836455,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -10701,10 +9865,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 27.769807,
-        .decode_goodput_gbs = 15.752528,
-        .encode_wire_gbs = 31.736922,
-        .decode_wire_gbs = 18.002889,
         .combined_score = 20.102076,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -10752,10 +9912,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 178.977152,
-        .decode_goodput_gbs = 41.503107,
-        .encode_wire_gbs = 204.545317,
-        .decode_wire_gbs = 47.432122,
         .combined_score = 67.381161,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -10803,10 +9959,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 39.453261,
-        .decode_goodput_gbs = 25.211325,
-        .encode_wire_gbs = 42.083479,
-        .decode_wire_gbs = 26.892080,
         .combined_score = 30.763948,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -10854,10 +10006,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 85.321483,
-        .decode_goodput_gbs = 33.569185,
-        .encode_wire_gbs = 91.009582,
-        .decode_wire_gbs = 35.807130,
         .combined_score = 48.181622,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -10905,10 +10053,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 35.031003,
-        .decode_goodput_gbs = 24.429423,
-        .encode_wire_gbs = 37.366403,
-        .decode_wire_gbs = 26.058052,
         .combined_score = 28.785101,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -10956,10 +10100,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 59.295480,
-        .decode_goodput_gbs = 42.826523,
-        .encode_wire_gbs = 63.248512,
-        .decode_wire_gbs = 45.681624,
         .combined_score = 49.733048,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -11007,10 +10147,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 36.601555,
-        .decode_goodput_gbs = 18.074617,
-        .encode_wire_gbs = 39.041659,
-        .decode_wire_gbs = 19.279591,
         .combined_score = 24.199173,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -11058,10 +10194,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 228.136459,
-        .decode_goodput_gbs = 46.939394,
-        .encode_wire_gbs = 243.345556,
-        .decode_wire_gbs = 50.068687,
         .combined_score = 77.859158,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -11109,10 +10241,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 58.791102,
-        .decode_goodput_gbs = 42.760061,
-        .encode_wire_gbs = 60.687589,
-        .decode_wire_gbs = 44.139417,
         .combined_score = 49.510237,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -11160,10 +10288,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 190.297490,
-        .decode_goodput_gbs = 69.036836,
-        .encode_wire_gbs = 196.436118,
-        .decode_wire_gbs = 71.263830,
         .combined_score = 101.317375,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -11211,10 +10335,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 43.524431,
-        .decode_goodput_gbs = 47.574372,
-        .encode_wire_gbs = 44.928445,
-        .decode_wire_gbs = 49.109030,
         .combined_score = 45.459379,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -11262,10 +10382,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 132.416095,
-        .decode_goodput_gbs = 70.837378,
-        .encode_wire_gbs = 136.687581,
-        .decode_wire_gbs = 73.122455,
         .combined_score = 92.298634,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -11313,10 +10429,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 40.363499,
-        .decode_goodput_gbs = 36.491616,
-        .encode_wire_gbs = 41.665547,
-        .decode_wire_gbs = 37.668765,
         .combined_score = 38.330027,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -11364,10 +10476,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 161.540651,
-        .decode_goodput_gbs = 213.309814,
-        .encode_wire_gbs = 166.751640,
-        .decode_wire_gbs = 220.190776,
         .combined_score = 183.850412,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -11415,10 +10523,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 108.555803,
-        .decode_goodput_gbs = 69.172497,
-        .encode_wire_gbs = 110.278911,
-        .decode_wire_gbs = 70.270473,
         .combined_score = 84.500622,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -11466,10 +10570,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 231.087761,
-        .decode_goodput_gbs = 78.686256,
-        .encode_wire_gbs = 234.755821,
-        .decode_wire_gbs = 79.935244,
         .combined_score = 117.398037,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -11517,10 +10617,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 83.959004,
-        .decode_goodput_gbs = 88.236622,
-        .encode_wire_gbs = 85.291687,
-        .decode_wire_gbs = 89.637203,
         .combined_score = 86.044682,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -11568,10 +10664,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 223.128405,
-        .decode_goodput_gbs = 97.597579,
-        .encode_wire_gbs = 226.670125,
-        .decode_wire_gbs = 99.146747,
         .combined_score = 135.796869,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -11619,10 +10711,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 42.480970,
-        .decode_goodput_gbs = 38.952846,
-        .encode_wire_gbs = 43.155272,
-        .decode_wire_gbs = 39.571146,
         .combined_score = 40.640480,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -11670,10 +10758,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 298.192113,
-        .decode_goodput_gbs = 228.968944,
-        .encode_wire_gbs = 302.925321,
-        .decode_wire_gbs = 232.603372,
         .combined_score = 259.035573,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -11721,10 +10805,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 122.067816,
-        .decode_goodput_gbs = 117.770432,
-        .encode_wire_gbs = 123.028980,
-        .decode_wire_gbs = 118.697759,
         .combined_score = 119.880625,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -11772,10 +10852,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 294.670695,
-        .decode_goodput_gbs = 150.352988,
-        .encode_wire_gbs = 296.990937,
-        .decode_wire_gbs = 151.536869,
         .combined_score = 199.111288,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -11823,10 +10899,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 84.167410,
-        .decode_goodput_gbs = 109.123558,
-        .encode_wire_gbs = 84.830145,
-        .decode_wire_gbs = 109.982798,
         .combined_score = 95.034417,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -11874,10 +10946,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 295.116490,
-        .decode_goodput_gbs = 138.066194,
-        .encode_wire_gbs = 297.440242,
-        .decode_wire_gbs = 139.153330,
         .combined_score = 188.122065,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -11925,10 +10993,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 51.091882,
-        .decode_goodput_gbs = 5.962795,
-        .encode_wire_gbs = 51.494181,
-        .decode_wire_gbs = 6.009746,
         .combined_score = 10.679244,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -11976,10 +11040,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 380.692128,
-        .decode_goodput_gbs = 250.846052,
-        .encode_wire_gbs = 383.689704,
-        .decode_wire_gbs = 252.821218,
         .combined_score = 302.420726,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -12027,10 +11087,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 11.516747,
-        .decode_goodput_gbs = 5.920444,
-        .encode_wire_gbs = 23.033493,
-        .decode_wire_gbs = 11.840888,
         .combined_score = 7.820555,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -12078,10 +11134,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 22.994012,
-        .decode_goodput_gbs = 10.049857,
-        .encode_wire_gbs = 45.988024,
-        .decode_wire_gbs = 20.099713,
         .combined_score = 13.986651,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -12129,10 +11181,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 11.524069,
-        .decode_goodput_gbs = 6.071566,
-        .encode_wire_gbs = 23.048139,
-        .decode_wire_gbs = 12.143132,
         .combined_score = 7.953012,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -12180,10 +11228,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 35.319479,
-        .decode_goodput_gbs = 14.078665,
-        .encode_wire_gbs = 70.638958,
-        .decode_wire_gbs = 28.157331,
         .combined_score = 20.132381,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -12231,10 +11275,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 10.100129,
-        .decode_goodput_gbs = 6.272360,
-        .encode_wire_gbs = 20.200258,
-        .decode_wire_gbs = 12.544720,
         .combined_score = 7.738792,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -12282,10 +11322,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 98.093100,
-        .decode_goodput_gbs = 25.368414,
-        .encode_wire_gbs = 196.186200,
-        .decode_wire_gbs = 50.736828,
         .combined_score = 40.311613,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -12333,10 +11369,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 17.784365,
-        .decode_goodput_gbs = 7.789047,
-        .encode_wire_gbs = 23.712486,
-        .decode_wire_gbs = 10.385396,
         .combined_score = 10.833380,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -12384,10 +11416,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 26.750261,
-        .decode_goodput_gbs = 13.232254,
-        .encode_wire_gbs = 35.667015,
-        .decode_wire_gbs = 17.643005,
         .combined_score = 17.706052,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -12435,10 +11463,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 18.166228,
-        .decode_goodput_gbs = 8.975633,
-        .encode_wire_gbs = 24.221637,
-        .decode_wire_gbs = 11.967510,
         .combined_score = 12.014901,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -12486,10 +11510,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 48.727100,
-        .decode_goodput_gbs = 21.758685,
-        .encode_wire_gbs = 64.969466,
-        .decode_wire_gbs = 29.011581,
         .combined_score = 30.083729,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -12537,10 +11557,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 17.181268,
-        .decode_goodput_gbs = 7.912727,
-        .encode_wire_gbs = 22.908357,
-        .decode_wire_gbs = 10.550303,
         .combined_score = 10.835316,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -12588,10 +11604,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 124.216884,
-        .decode_goodput_gbs = 35.393489,
-        .encode_wire_gbs = 165.622512,
-        .decode_wire_gbs = 47.191319,
         .combined_score = 55.090015,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -12639,10 +11651,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 23.538619,
-        .decode_goodput_gbs = 10.596692,
-        .encode_wire_gbs = 28.022166,
-        .decode_wire_gbs = 12.615110,
         .combined_score = 14.614280,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -12690,10 +11698,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 63.503876,
-        .decode_goodput_gbs = 23.676844,
-        .encode_wire_gbs = 75.599852,
-        .decode_wire_gbs = 28.186719,
         .combined_score = 34.493208,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -12741,10 +11745,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 25.336082,
-        .decode_goodput_gbs = 12.804764,
-        .encode_wire_gbs = 30.162003,
-        .decode_wire_gbs = 15.243766,
         .combined_score = 17.011817,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -12792,10 +11792,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 64.274986,
-        .decode_goodput_gbs = 24.939855,
-        .encode_wire_gbs = 76.517840,
-        .decode_wire_gbs = 29.690303,
         .combined_score = 35.935923,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -12843,10 +11839,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 22.980257,
-        .decode_goodput_gbs = 9.445747,
-        .encode_wire_gbs = 27.357449,
-        .decode_wire_gbs = 11.244937,
         .combined_score = 13.388372,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -12894,10 +11886,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 203.810518,
-        .decode_goodput_gbs = 43.718772,
-        .encode_wire_gbs = 242.631569,
-        .decode_wire_gbs = 52.046157,
         .combined_score = 71.994272,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -12945,10 +11933,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 23.865490,
-        .decode_goodput_gbs = 11.249922,
-        .encode_wire_gbs = 27.274846,
-        .decode_wire_gbs = 12.857053,
         .combined_score = 15.291570,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -12996,10 +11980,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 33.718013,
-        .decode_goodput_gbs = 14.305957,
-        .encode_wire_gbs = 38.534872,
-        .decode_wire_gbs = 16.349666,
         .combined_score = 20.088654,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -13047,10 +12027,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 26.419962,
-        .decode_goodput_gbs = 13.445883,
-        .encode_wire_gbs = 30.194243,
-        .decode_wire_gbs = 15.366723,
         .combined_score = 17.821758,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -13098,10 +12074,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 66.703890,
-        .decode_goodput_gbs = 29.539273,
-        .encode_wire_gbs = 76.233017,
-        .decode_wire_gbs = 33.759169,
         .combined_score = 40.945961,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -13149,10 +12121,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 20.932975,
-        .decode_goodput_gbs = 9.709588,
-        .encode_wire_gbs = 23.923400,
-        .decode_wire_gbs = 11.096672,
         .combined_score = 13.265898,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -13200,10 +12168,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 261.928470,
-        .decode_goodput_gbs = 47.870640,
-        .encode_wire_gbs = 299.346823,
-        .decode_wire_gbs = 54.709303,
         .combined_score = 80.947188,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -13251,10 +12215,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 27.147324,
-        .decode_goodput_gbs = 15.736741,
-        .encode_wire_gbs = 29.507961,
-        .decode_wire_gbs = 17.105153,
         .combined_score = 19.923970,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -13302,10 +12262,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 39.599832,
-        .decode_goodput_gbs = 28.038095,
-        .encode_wire_gbs = 43.043296,
-        .decode_wire_gbs = 30.476190,
         .combined_score = 32.830807,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -13353,10 +12309,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 30.853727,
-        .decode_goodput_gbs = 19.158189,
-        .encode_wire_gbs = 33.536660,
-        .decode_wire_gbs = 20.824119,
         .combined_score = 23.638428,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -13404,10 +12356,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 107.054545,
-        .decode_goodput_gbs = 22.022792,
-        .encode_wire_gbs = 116.363636,
-        .decode_wire_gbs = 23.937818,
         .combined_score = 36.530658,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -13455,10 +12403,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 27.488554,
-        .decode_goodput_gbs = 11.176165,
-        .encode_wire_gbs = 29.878863,
-        .decode_wire_gbs = 12.148006,
         .combined_score = 15.891315,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -13506,10 +12450,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 205.785590,
-        .decode_goodput_gbs = 47.789291,
-        .encode_wire_gbs = 223.679989,
-        .decode_wire_gbs = 51.944881,
         .combined_score = 77.565628,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -13557,10 +12497,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 32.063957,
-        .decode_goodput_gbs = 18.809184,
-        .encode_wire_gbs = 34.110593,
-        .decode_wire_gbs = 20.009770,
         .combined_score = 23.709834,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -13608,10 +12544,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 53.352760,
-        .decode_goodput_gbs = 23.552573,
-        .encode_wire_gbs = 56.758255,
-        .decode_wire_gbs = 25.055928,
         .combined_score = 32.679002,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -13659,10 +12591,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 30.915690,
-        .decode_goodput_gbs = 20.117248,
-        .encode_wire_gbs = 32.889032,
-        .decode_wire_gbs = 21.401327,
         .combined_score = 24.374007,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -13710,10 +12638,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 69.706527,
-        .decode_goodput_gbs = 28.851555,
-        .encode_wire_gbs = 74.155879,
-        .decode_wire_gbs = 30.693143,
         .combined_score = 40.811299,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -13761,10 +12685,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 27.943192,
-        .decode_goodput_gbs = 19.822905,
-        .encode_wire_gbs = 29.726800,
-        .decode_wire_gbs = 21.088197,
         .combined_score = 23.192820,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -13812,10 +12732,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 190.703298,
-        .decode_goodput_gbs = 45.558905,
-        .encode_wire_gbs = 202.875849,
-        .decode_wire_gbs = 48.466920,
         .combined_score = 73.547383,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -13863,10 +12779,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 35.295131,
-        .decode_goodput_gbs = 22.423358,
-        .encode_wire_gbs = 36.765762,
-        .decode_wire_gbs = 23.357664,
         .combined_score = 27.423980,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -13914,10 +12826,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 82.133890,
-        .decode_goodput_gbs = 36.694289,
-        .encode_wire_gbs = 85.556136,
-        .decode_wire_gbs = 38.223218,
         .combined_score = 50.726094,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -13965,10 +12873,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 39.065720,
-        .decode_goodput_gbs = 28.440330,
-        .encode_wire_gbs = 40.693458,
-        .decode_wire_gbs = 29.625344,
         .combined_score = 32.916811,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -14016,10 +12920,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 78.447082,
-        .decode_goodput_gbs = 47.218973,
-        .encode_wire_gbs = 81.715711,
-        .decode_wire_gbs = 49.186431,
         .combined_score = 58.952924,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -14067,10 +12967,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 37.319635,
-        .decode_goodput_gbs = 29.575676,
-        .encode_wire_gbs = 38.874620,
-        .decode_wire_gbs = 30.807995,
         .combined_score = 32.999426,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -14118,10 +13014,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 155.958801,
-        .decode_goodput_gbs = 82.338662,
-        .encode_wire_gbs = 162.457084,
-        .decode_wire_gbs = 85.769440,
         .combined_score = 107.776548,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -14169,10 +13061,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 58.597264,
-        .decode_goodput_gbs = 43.946573,
-        .encode_wire_gbs = 59.793126,
-        .decode_wire_gbs = 44.843442,
         .combined_score = 50.225328,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -14220,10 +13108,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 184.567525,
-        .decode_goodput_gbs = 65.457903,
-        .encode_wire_gbs = 188.334209,
-        .decode_wire_gbs = 66.793778,
         .combined_score = 96.641395,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -14271,10 +13155,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 41.562945,
-        .decode_goodput_gbs = 45.650859,
-        .encode_wire_gbs = 42.411169,
-        .decode_wire_gbs = 46.582509,
         .combined_score = 43.511097,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -14322,10 +13202,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 135.412572,
-        .decode_goodput_gbs = 82.390805,
-        .encode_wire_gbs = 138.176094,
-        .decode_wire_gbs = 84.072250,
         .combined_score = 102.447914,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -14373,10 +13249,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 19.694995,
-        .decode_goodput_gbs = 33.009339,
-        .encode_wire_gbs = 20.096934,
-        .decode_wire_gbs = 33.682999,
         .combined_score = 24.670410,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -14424,10 +13296,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 154.787685,
-        .decode_goodput_gbs = 90.024502,
-        .encode_wire_gbs = 157.946617,
-        .decode_wire_gbs = 91.861736,
         .combined_score = 113.839792,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -14475,10 +13343,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 108.149929,
-        .decode_goodput_gbs = 70.302358,
-        .encode_wire_gbs = 109.242353,
-        .decode_wire_gbs = 71.012483,
         .combined_score = 85.212638,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -14526,10 +13390,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 215.372849,
-        .decode_goodput_gbs = 95.303787,
-        .encode_wire_gbs = 217.548332,
-        .decode_wire_gbs = 96.266452,
         .combined_score = 132.136413,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -14577,10 +13437,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 70.452595,
-        .decode_goodput_gbs = 66.481515,
-        .encode_wire_gbs = 71.164237,
-        .decode_wire_gbs = 67.153045,
         .combined_score = 68.409474,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -14628,10 +13484,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 218.267157,
-        .decode_goodput_gbs = 105.848081,
-        .encode_wire_gbs = 220.471876,
-        .decode_wire_gbs = 106.917254,
         .combined_score = 142.561392,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -14679,10 +13531,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 36.336908,
-        .decode_goodput_gbs = 37.615454,
-        .encode_wire_gbs = 36.703948,
-        .decode_wire_gbs = 37.995408,
         .combined_score = 36.965129,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -14730,10 +13578,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 269.813237,
-        .decode_goodput_gbs = 207.538353,
-        .encode_wire_gbs = 272.538623,
-        .decode_wire_gbs = 209.634700,
         .combined_score = 234.613631,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -14781,10 +13625,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 122.572030,
-        .decode_goodput_gbs = 116.277318,
-        .encode_wire_gbs = 123.187970,
-        .decode_wire_gbs = 116.861626,
         .combined_score = 119.341728,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -14832,10 +13672,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 309.622748,
-        .decode_goodput_gbs = 143.938067,
-        .encode_wire_gbs = 311.178641,
-        .decode_wire_gbs = 144.661374,
         .combined_score = 196.518298,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -14883,10 +13719,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 83.963535,
-        .decode_goodput_gbs = 84.694929,
-        .encode_wire_gbs = 84.385462,
-        .decode_wire_gbs = 85.120532,
         .combined_score = 84.327646,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -14934,10 +13766,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 359.314084,
-        .decode_goodput_gbs = 162.993634,
-        .encode_wire_gbs = 361.119683,
-        .decode_wire_gbs = 163.812698,
         .combined_score = 224.258254,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -14985,10 +13813,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 51.544004,
-        .decode_goodput_gbs = 3.561570,
-        .encode_wire_gbs = 51.803020,
-        .decode_wire_gbs = 3.579467,
         .combined_score = 6.662759,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -15036,10 +13860,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 281.981924,
-        .decode_goodput_gbs = 216.887529,
-        .encode_wire_gbs = 283.398919,
-        .decode_wire_gbs = 217.977416,
         .combined_score = 245.187844,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -15087,10 +13907,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 9.383958,
-        .decode_goodput_gbs = 5.268803,
-        .encode_wire_gbs = 18.767916,
-        .decode_wire_gbs = 10.537605,
         .combined_score = 6.748520,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -15138,10 +13954,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 37.914955,
-        .decode_goodput_gbs = 17.151531,
-        .encode_wire_gbs = 75.829910,
-        .decode_wire_gbs = 34.303062,
         .combined_score = 23.618704,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -15189,10 +14001,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 11.687726,
-        .decode_goodput_gbs = 8.075038,
-        .encode_wire_gbs = 23.375451,
-        .decode_wire_gbs = 16.150076,
         .combined_score = 9.551177,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -15240,10 +14048,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 35.085860,
-        .decode_goodput_gbs = 11.405251,
-        .encode_wire_gbs = 70.171719,
-        .decode_wire_gbs = 22.810503,
         .combined_score = 17.214605,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -15291,10 +14095,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 8.743142,
-        .decode_goodput_gbs = 6.813929,
-        .encode_wire_gbs = 17.486285,
-        .decode_wire_gbs = 13.627859,
         .combined_score = 7.658916,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -15342,10 +14142,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 154.739961,
-        .decode_goodput_gbs = 28.743072,
-        .encode_wire_gbs = 309.479921,
-        .decode_wire_gbs = 57.486143,
         .combined_score = 48.480797,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -15393,10 +14189,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 21.291748,
-        .decode_goodput_gbs = 9.212258,
-        .encode_wire_gbs = 28.388997,
-        .decode_wire_gbs = 12.283010,
         .combined_score = 12.860283,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -15444,10 +14236,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 35.247042,
-        .decode_goodput_gbs = 16.636787,
-        .encode_wire_gbs = 46.996056,
-        .decode_wire_gbs = 22.182382,
         .combined_score = 22.604250,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -15495,10 +14283,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 20.175787,
-        .decode_goodput_gbs = 10.687977,
-        .encode_wire_gbs = 26.901049,
-        .decode_wire_gbs = 14.250635,
         .combined_score = 13.973561,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -15546,10 +14330,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 49.139715,
-        .decode_goodput_gbs = 14.274627,
-        .encode_wire_gbs = 65.519620,
-        .decode_wire_gbs = 19.032835,
         .combined_score = 22.122790,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -15597,10 +14377,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 19.953050,
-        .decode_goodput_gbs = 8.768439,
-        .encode_wire_gbs = 26.604066,
-        .decode_wire_gbs = 11.691252,
         .combined_score = 12.183011,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -15648,10 +14424,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 168.418889,
-        .decode_goodput_gbs = 34.557427,
-        .encode_wire_gbs = 224.558518,
-        .decode_wire_gbs = 46.076569,
         .combined_score = 57.347808,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -15699,10 +14471,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 25.869474,
-        .decode_goodput_gbs = 11.714811,
-        .encode_wire_gbs = 29.565113,
-        .decode_wire_gbs = 13.388355,
         .combined_score = 16.126740,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -15750,10 +14518,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 36.355030,
-        .decode_goodput_gbs = 15.961033,
-        .encode_wire_gbs = 41.548605,
-        .decode_wire_gbs = 18.241180,
         .combined_score = 22.183008,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -15801,10 +14565,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 27.096187,
-        .decode_goodput_gbs = 13.859577,
-        .encode_wire_gbs = 30.967071,
-        .decode_wire_gbs = 15.839517,
         .combined_score = 18.338893,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -15852,10 +14612,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 79.665191,
-        .decode_goodput_gbs = 15.907623,
-        .encode_wire_gbs = 91.045932,
-        .decode_wire_gbs = 18.180141,
         .combined_score = 26.519756,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -15903,10 +14659,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 27.202482,
-        .decode_goodput_gbs = 9.868672,
-        .encode_wire_gbs = 31.088550,
-        .decode_wire_gbs = 11.278482,
         .combined_score = 14.483087,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -15954,10 +14706,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 243.365727,
-        .decode_goodput_gbs = 46.161256,
-        .encode_wire_gbs = 278.132259,
-        .decode_wire_gbs = 52.755721,
         .combined_score = 77.602905,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -16005,10 +14753,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 28.130795,
-        .decode_goodput_gbs = 15.954298,
-        .encode_wire_gbs = 30.006181,
-        .decode_wire_gbs = 17.017917,
         .combined_score = 20.360945,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -16056,10 +14800,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 75.587451,
-        .decode_goodput_gbs = 22.806236,
-        .encode_wire_gbs = 80.626615,
-        .decode_wire_gbs = 24.326652,
         .combined_score = 35.040160,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -16107,10 +14847,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 30.531089,
-        .decode_goodput_gbs = 19.658834,
-        .encode_wire_gbs = 32.566495,
-        .decode_wire_gbs = 20.969423,
         .combined_score = 23.917375,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -16158,10 +14894,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 89.273941,
-        .decode_goodput_gbs = 43.598947,
-        .encode_wire_gbs = 95.225537,
-        .decode_wire_gbs = 46.505544,
         .combined_score = 58.586065,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -16209,10 +14941,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 29.249145,
-        .decode_goodput_gbs = 13.391980,
-        .encode_wire_gbs = 31.199088,
-        .decode_wire_gbs = 14.284779,
         .combined_score = 18.372122,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -16260,10 +14988,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 189.789801,
-        .decode_goodput_gbs = 48.195766,
-        .encode_wire_gbs = 202.442455,
-        .decode_wire_gbs = 51.408817,
         .combined_score = 76.870753,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -16311,10 +15035,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 36.813174,
-        .decode_goodput_gbs = 24.858262,
-        .encode_wire_gbs = 38.000696,
-        .decode_wire_gbs = 25.660141,
         .combined_score = 29.676997,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -16362,10 +15082,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 65.350489,
-        .decode_goodput_gbs = 38.848401,
-        .encode_wire_gbs = 67.458569,
-        .decode_wire_gbs = 40.101576,
         .combined_score = 48.729157,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -16413,10 +15129,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 38.726954,
-        .decode_goodput_gbs = 29.416425,
-        .encode_wire_gbs = 39.976210,
-        .decode_wire_gbs = 30.365342,
         .combined_score = 33.435634,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -16464,10 +15176,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 110.974818,
-        .decode_goodput_gbs = 40.337053,
-        .encode_wire_gbs = 114.554651,
-        .decode_wire_gbs = 41.638248,
         .combined_score = 59.167824,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -16515,10 +15223,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 18.153956,
-        .decode_goodput_gbs = 24.307660,
-        .encode_wire_gbs = 18.739567,
-        .decode_wire_gbs = 25.091778,
         .combined_score = 20.784898,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -16566,10 +15270,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 104.828519,
-        .decode_goodput_gbs = 85.471999,
-        .encode_wire_gbs = 108.210084,
-        .decode_wire_gbs = 88.229160,
         .combined_score = 94.165829,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -16617,10 +15317,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 59.010602,
-        .decode_goodput_gbs = 44.967849,
-        .encode_wire_gbs = 59.947279,
-        .decode_wire_gbs = 45.681624,
         .combined_score = 51.040957,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -16668,10 +15364,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 226.795570,
-        .decode_goodput_gbs = 76.969899,
-        .encode_wire_gbs = 230.395500,
-        .decode_wire_gbs = 78.191643,
         .combined_score = 114.933617,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -16719,10 +15411,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 36.651509,
-        .decode_goodput_gbs = 43.141018,
-        .encode_wire_gbs = 37.233278,
-        .decode_wire_gbs = 43.825796,
         .combined_score = 39.632368,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -16770,10 +15458,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 136.777579,
-        .decode_goodput_gbs = 108.252963,
-        .encode_wire_gbs = 138.948652,
-        .decode_wire_gbs = 109.971264,
         .combined_score = 120.854960,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -16821,10 +15505,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 42.008119,
-        .decode_goodput_gbs = 35.063326,
-        .encode_wire_gbs = 42.674915,
-        .decode_wire_gbs = 35.619887,
         .combined_score = 38.222830,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -16872,10 +15552,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 499.699607,
-        .decode_goodput_gbs = 59.415924,
-        .encode_wire_gbs = 507.631346,
-        .decode_wire_gbs = 60.359034,
         .combined_score = 106.203860,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -16923,10 +15599,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 123.026275,
-        .decode_goodput_gbs = 76.724484,
-        .encode_wire_gbs = 123.994986,
-        .decode_wire_gbs = 77.328614,
         .combined_score = 94.509052,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -16974,10 +15646,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 307.351256,
-        .decode_goodput_gbs = 72.794850,
-        .encode_wire_gbs = 309.771344,
-        .decode_wire_gbs = 73.368038,
         .combined_score = 117.710471,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -17025,10 +15693,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 76.436999,
-        .decode_goodput_gbs = 85.925339,
-        .encode_wire_gbs = 77.038866,
-        .decode_wire_gbs = 86.601916,
         .combined_score = 80.903923,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -17076,10 +15740,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 146.625890,
-        .decode_goodput_gbs = 147.551269,
-        .encode_wire_gbs = 147.780424,
-        .decode_wire_gbs = 148.713090,
         .combined_score = 147.087124,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -17127,10 +15787,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 11.110332,
-        .decode_goodput_gbs = 34.133893,
-        .encode_wire_gbs = 11.197815,
-        .decode_wire_gbs = 34.402664,
         .combined_score = 16.764079,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -17178,10 +15834,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 111.103915,
-        .decode_goodput_gbs = 34.428711,
-        .encode_wire_gbs = 111.978749,
-        .decode_wire_gbs = 34.699803,
         .combined_score = 52.567794,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -17229,10 +15881,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 123.431813,
-        .decode_goodput_gbs = 112.140863,
-        .encode_wire_gbs = 123.915859,
-        .decode_wire_gbs = 112.580631,
         .combined_score = 117.515752,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -17280,10 +15928,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 125.137380,
-        .decode_goodput_gbs = 49.384397,
-        .encode_wire_gbs = 125.628115,
-        .decode_wire_gbs = 49.578061,
         .combined_score = 70.820206,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -17331,10 +15975,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 77.309714,
-        .decode_goodput_gbs = 91.806276,
-        .encode_wire_gbs = 77.612889,
-        .decode_wire_gbs = 92.166300,
         .combined_score = 83.936675,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -17382,10 +16022,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 189.974536,
-        .decode_goodput_gbs = 39.639462,
-        .encode_wire_gbs = 190.719534,
-        .decode_wire_gbs = 39.794911,
         .combined_score = 65.592590,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -17433,10 +16069,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 38.253648,
-        .decode_goodput_gbs = 4.849391,
-        .encode_wire_gbs = 38.403662,
-        .decode_wire_gbs = 4.868408,
         .combined_score = 8.607602,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -17484,10 +16116,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 96.226637,
-        .decode_goodput_gbs = 44.129306,
-        .encode_wire_gbs = 96.603996,
-        .decode_wire_gbs = 44.302362,
         .combined_score = 60.509226,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -17535,10 +16163,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 26.532794,
-        .decode_goodput_gbs = 12.356977,
-        .encode_wire_gbs = 33.165992,
-        .decode_wire_gbs = 15.446221,
         .combined_score = 16.861252,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -17586,10 +16210,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 168.911103,
-        .decode_goodput_gbs = 36.950965,
-        .encode_wire_gbs = 211.138879,
-        .decode_wire_gbs = 46.188706,
         .combined_score = 60.636991,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -17637,10 +16257,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 13.977391,
-        .decode_goodput_gbs = 8.283249,
-        .encode_wire_gbs = 17.471739,
-        .decode_wire_gbs = 10.354062,
         .combined_score = 10.402056,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -17688,10 +16304,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 380.125430,
-        .decode_goodput_gbs = 102.484445,
-        .encode_wire_gbs = 475.156788,
-        .decode_wire_gbs = 128.105556,
         .combined_score = 161.442795,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -17739,10 +16351,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 14.841420,
-        .decode_goodput_gbs = 6.842258,
-        .encode_wire_gbs = 29.682840,
-        .decode_wire_gbs = 13.684515,
         .combined_score = 9.366384,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -17790,10 +16398,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 21.279649,
-        .decode_goodput_gbs = 9.008849,
-        .encode_wire_gbs = 42.559299,
-        .decode_wire_gbs = 18.017699,
         .combined_score = 12.658610,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -17841,10 +16445,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 13.706159,
-        .decode_goodput_gbs = 13.959980,
-        .encode_wire_gbs = 27.412318,
-        .decode_wire_gbs = 27.919961,
         .combined_score = 13.831905,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -17892,10 +16492,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 64.669696,
-        .decode_goodput_gbs = 27.005666,
-        .encode_wire_gbs = 129.339391,
-        .decode_wire_gbs = 54.011332,
         .combined_score = 38.100710,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -17943,10 +16539,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 8.049842,
-        .decode_goodput_gbs = 7.028605,
-        .encode_wire_gbs = 16.099685,
-        .decode_wire_gbs = 14.057209,
         .combined_score = 7.504640,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -17994,10 +16586,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 210.771693,
-        .decode_goodput_gbs = 66.250261,
-        .encode_wire_gbs = 421.543386,
-        .decode_wire_gbs = 132.500521,
         .combined_score = 100.812801,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -18045,10 +16633,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 19.170981,
-        .decode_goodput_gbs = 7.777831,
-        .encode_wire_gbs = 25.561309,
-        .decode_wire_gbs = 10.370441,
         .combined_score = 11.066064,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -18096,10 +16680,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 36.970290,
-        .decode_goodput_gbs = 9.815676,
-        .encode_wire_gbs = 49.293719,
-        .decode_wire_gbs = 13.087569,
         .combined_score = 15.512703,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -18147,10 +16727,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 17.650021,
-        .decode_goodput_gbs = 9.481424,
-        .encode_wire_gbs = 23.533362,
-        .decode_wire_gbs = 12.641899,
         .combined_score = 12.336043,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -18198,10 +16774,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 142.741084,
-        .decode_goodput_gbs = 32.434867,
-        .encode_wire_gbs = 190.321445,
-        .decode_wire_gbs = 43.246489,
         .combined_score = 52.858718,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -18249,10 +16821,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 7.933293,
-        .decode_goodput_gbs = 5.911707,
-        .encode_wire_gbs = 10.577723,
-        .decode_wire_gbs = 7.882276,
         .combined_score = 6.774908,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -18300,10 +16868,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 289.092877,
-        .decode_goodput_gbs = 78.530313,
-        .encode_wire_gbs = 385.457169,
-        .decode_wire_gbs = 104.707084,
         .combined_score = 123.509913,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -18351,10 +16915,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 24.382248,
-        .decode_goodput_gbs = 10.158820,
-        .encode_wire_gbs = 27.865427,
-        .decode_wire_gbs = 11.610080,
         .combined_score = 14.342051,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -18402,10 +16962,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 41.119706,
-        .decode_goodput_gbs = 14.738073,
-        .encode_wire_gbs = 46.993950,
-        .decode_wire_gbs = 16.843512,
         .combined_score = 21.698866,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -18453,10 +17009,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 21.833377,
-        .decode_goodput_gbs = 11.028355,
-        .encode_wire_gbs = 24.952431,
-        .decode_wire_gbs = 12.603834,
         .combined_score = 14.654507,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -18504,10 +17056,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 79.630620,
-        .decode_goodput_gbs = 30.436358,
-        .encode_wire_gbs = 91.006422,
-        .decode_wire_gbs = 34.784409,
         .combined_score = 44.039840,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -18555,10 +17103,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 28.616674,
-        .decode_goodput_gbs = 13.187733,
-        .encode_wire_gbs = 30.524453,
-        .decode_wire_gbs = 14.066915,
         .combined_score = 18.054989,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -18606,10 +17150,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 56.891084,
-        .decode_goodput_gbs = 21.653817,
-        .encode_wire_gbs = 60.683823,
-        .decode_wire_gbs = 23.097405,
         .combined_score = 31.368278,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -18657,10 +17197,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 26.248698,
-        .decode_goodput_gbs = 14.894771,
-        .encode_wire_gbs = 27.998612,
-        .decode_wire_gbs = 15.887756,
         .combined_score = 19.005123,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -18708,10 +17244,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 107.096634,
-        .decode_goodput_gbs = 32.437676,
-        .encode_wire_gbs = 114.236409,
-        .decode_wire_gbs = 34.600188,
         .combined_score = 49.793717,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -18759,10 +17291,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 15.623176,
-        .decode_goodput_gbs = 9.810840,
-        .encode_wire_gbs = 16.664721,
-        .decode_wire_gbs = 10.464896,
         .combined_score = 12.052872,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -18810,10 +17338,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 250.779509,
-        .decode_goodput_gbs = 83.581842,
-        .encode_wire_gbs = 267.498143,
-        .decode_wire_gbs = 89.153965,
         .combined_score = 125.377011,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -18861,10 +17385,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 26.786773,
-        .decode_goodput_gbs = 18.907372,
-        .encode_wire_gbs = 27.650862,
-        .decode_wire_gbs = 19.517287,
         .combined_score = 22.167719,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -18912,10 +17432,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 70.916504,
-        .decode_goodput_gbs = 43.475626,
-        .encode_wire_gbs = 73.204133,
-        .decode_wire_gbs = 44.878065,
         .combined_score = 53.904747,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -18963,10 +17479,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 34.155358,
-        .decode_goodput_gbs = 29.723040,
-        .encode_wire_gbs = 34.697507,
-        .decode_wire_gbs = 30.194834,
         .combined_score = 31.785427,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -19014,10 +17526,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 94.040816,
-        .decode_goodput_gbs = 76.204651,
-        .encode_wire_gbs = 95.533528,
-        .decode_wire_gbs = 77.414249,
         .combined_score = 84.188410,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -19065,10 +17573,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 38.432390,
-        .decode_goodput_gbs = 35.048055,
-        .encode_wire_gbs = 38.735007,
-        .decode_wire_gbs = 35.324024,
         .combined_score = 36.662285,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -19116,10 +17620,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 89.093042,
-        .decode_goodput_gbs = 57.078495,
-        .encode_wire_gbs = 89.794562,
-        .decode_wire_gbs = 57.527932,
         .combined_score = 69.579849,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -19167,10 +17667,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 36.741887,
-        .decode_goodput_gbs = 35.353371,
-        .encode_wire_gbs = 36.885973,
-        .decode_wire_gbs = 35.492012,
         .combined_score = 36.034258,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -19218,10 +17714,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 146.173116,
-        .decode_goodput_gbs = 33.208171,
-        .encode_wire_gbs = 146.746344,
-        .decode_wire_gbs = 33.338399,
         .combined_score = 54.120939,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -19269,10 +17761,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 48.016334,
-        .decode_goodput_gbs = 63.842853,
-        .encode_wire_gbs = 48.110299,
-        .decode_wire_gbs = 63.967790,
         .combined_score = 54.809977,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -19320,10 +17808,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 183.328020,
-        .decode_goodput_gbs = 34.015179,
-        .encode_wire_gbs = 183.686783,
-        .decode_wire_gbs = 34.081745,
         .combined_score = 57.383304,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -19371,10 +17855,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 10.397176,
-        .decode_goodput_gbs = 5.461106,
-        .encode_wire_gbs = 20.794352,
-        .decode_wire_gbs = 10.922212,
         .combined_score = 7.160937,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -19422,10 +17902,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 19.784453,
-        .decode_goodput_gbs = 10.147444,
-        .encode_wire_gbs = 39.568906,
-        .decode_wire_gbs = 20.294888,
         .combined_score = 13.414561,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -19473,10 +17949,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 8.533056,
-        .decode_goodput_gbs = 10.292518,
-        .encode_wire_gbs = 17.066111,
-        .decode_wire_gbs = 20.585036,
         .combined_score = 9.330566,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -19524,10 +17996,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 54.206782,
-        .decode_goodput_gbs = 26.519708,
-        .encode_wire_gbs = 108.413565,
-        .decode_wire_gbs = 53.039416,
         .combined_score = 35.615274,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -19575,10 +18043,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 4.627023,
-        .decode_goodput_gbs = 4.866541,
-        .encode_wire_gbs = 9.254045,
-        .decode_wire_gbs = 9.733081,
         .combined_score = 4.743760,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -19626,10 +18090,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 170.183662,
-        .decode_goodput_gbs = 69.099055,
-        .encode_wire_gbs = 340.367325,
-        .decode_wire_gbs = 138.198110,
         .combined_score = 98.289842,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -19677,10 +18137,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 16.750415,
-        .decode_goodput_gbs = 7.192274,
-        .encode_wire_gbs = 22.333887,
-        .decode_wire_gbs = 9.589699,
         .combined_score = 10.063496,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -19728,10 +18184,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 40.167118,
-        .decode_goodput_gbs = 12.436854,
-        .encode_wire_gbs = 53.556157,
-        .decode_wire_gbs = 16.582471,
         .combined_score = 18.992960,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -19779,10 +18231,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 17.094861,
-        .decode_goodput_gbs = 8.688824,
-        .encode_wire_gbs = 22.793148,
-        .decode_wire_gbs = 11.585099,
         .combined_score = 11.521568,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -19830,10 +18278,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 119.791622,
-        .decode_goodput_gbs = 30.509946,
-        .encode_wire_gbs = 159.722163,
-        .decode_wire_gbs = 40.679928,
         .combined_score = 48.633371,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -19881,10 +18325,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 9.864454,
-        .decode_goodput_gbs = 6.282394,
-        .encode_wire_gbs = 13.152605,
-        .decode_wire_gbs = 8.376525,
         .combined_score = 7.676097,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -19932,10 +18372,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 252.075425,
-        .decode_goodput_gbs = 77.371883,
-        .encode_wire_gbs = 336.100566,
-        .decode_wire_gbs = 103.162511,
         .combined_score = 118.401637,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -19983,10 +18419,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 20.385354,
-        .decode_goodput_gbs = 8.988704,
-        .encode_wire_gbs = 23.297547,
-        .decode_wire_gbs = 10.272805,
         .combined_score = 12.476173,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -20034,10 +18466,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 32.591077,
-        .decode_goodput_gbs = 13.269467,
-        .encode_wire_gbs = 37.246945,
-        .decode_wire_gbs = 15.165105,
         .combined_score = 18.860056,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -20085,10 +18513,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 19.998452,
-        .decode_goodput_gbs = 9.576911,
-        .encode_wire_gbs = 22.855374,
-        .decode_wire_gbs = 10.945041,
         .combined_score = 12.951550,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -20136,10 +18560,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 101.283731,
-        .decode_goodput_gbs = 27.190742,
-        .encode_wire_gbs = 115.752836,
-        .decode_wire_gbs = 31.075134,
         .combined_score = 42.872015,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -20187,10 +18607,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 19.873848,
-        .decode_goodput_gbs = 10.600071,
-        .encode_wire_gbs = 21.198771,
-        .decode_wire_gbs = 11.306743,
         .combined_score = 13.825869,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -20238,10 +18654,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 52.253229,
-        .decode_goodput_gbs = 12.055628,
-        .encode_wire_gbs = 55.736778,
-        .decode_wire_gbs = 12.859336,
         .combined_score = 19.591251,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -20289,10 +18701,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 19.843559,
-        .decode_goodput_gbs = 11.252618,
-        .encode_wire_gbs = 21.166463,
-        .decode_wire_gbs = 12.002793,
         .combined_score = 14.361379,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -20340,10 +18748,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 100.261608,
-        .decode_goodput_gbs = 29.474031,
-        .encode_wire_gbs = 106.945715,
-        .decode_wire_gbs = 31.438967,
         .combined_score = 45.555929,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -20391,10 +18795,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 12.550754,
-        .decode_goodput_gbs = 8.615144,
-        .encode_wire_gbs = 13.387471,
-        .decode_wire_gbs = 9.189487,
         .combined_score = 10.217053,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -20442,10 +18842,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 237.128879,
-        .decode_goodput_gbs = 61.389761,
-        .encode_wire_gbs = 252.937471,
-        .decode_wire_gbs = 65.482412,
         .combined_score = 97.530159,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -20493,10 +18889,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 15.526101,
-        .decode_goodput_gbs = 7.863769,
-        .encode_wire_gbs = 19.407626,
-        .decode_wire_gbs = 9.829711,
         .combined_score = 10.439876,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -20544,10 +18936,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 62.873984,
-        .decode_goodput_gbs = 17.538615,
-        .encode_wire_gbs = 78.592480,
-        .decode_wire_gbs = 21.923269,
         .combined_score = 27.426612,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -20595,10 +18983,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 14.917763,
-        .decode_goodput_gbs = 8.515734,
-        .encode_wire_gbs = 18.647204,
-        .decode_wire_gbs = 10.644668,
         .combined_score = 10.842232,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -20646,10 +19030,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 132.380983,
-        .decode_goodput_gbs = 34.839708,
-        .encode_wire_gbs = 165.476229,
-        .decode_wire_gbs = 43.549636,
         .combined_score = 55.162011,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -20697,10 +19077,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 17.887531,
-        .decode_goodput_gbs = 8.980783,
-        .encode_wire_gbs = 22.359414,
-        .decode_wire_gbs = 11.225979,
         .combined_score = 11.957880,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -20748,10 +19124,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 175.380151,
-        .decode_goodput_gbs = 34.680293,
-        .encode_wire_gbs = 219.225189,
-        .decode_wire_gbs = 43.350366,
         .combined_score = 57.909380,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -20799,10 +19171,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 8.643406,
-        .decode_goodput_gbs = 4.869961,
-        .encode_wire_gbs = 10.804257,
-        .decode_wire_gbs = 6.087451,
         .combined_score = 6.229839,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -20850,10 +19218,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 313.796644,
-        .decode_goodput_gbs = 99.779895,
-        .encode_wire_gbs = 392.245805,
-        .decode_wire_gbs = 124.724868,
         .combined_score = 151.413792,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -20901,10 +19265,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 10.128723,
-        .decode_goodput_gbs = 5.390527,
-        .encode_wire_gbs = 20.257445,
-        .decode_wire_gbs = 10.781053,
         .combined_score = 7.036313,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -20952,10 +19312,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 40.069395,
-        .decode_goodput_gbs = 9.079130,
-        .encode_wire_gbs = 80.138790,
-        .decode_wire_gbs = 18.158261,
         .combined_score = 14.803914,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -21003,10 +19359,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 6.378908,
-        .decode_goodput_gbs = 7.477117,
-        .encode_wire_gbs = 12.757815,
-        .decode_wire_gbs = 14.954235,
         .combined_score = 6.884491,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -21054,10 +19406,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 72.936807,
-        .decode_goodput_gbs = 31.720001,
-        .encode_wire_gbs = 145.873613,
-        .decode_wire_gbs = 63.440002,
         .combined_score = 44.212233,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -21105,10 +19453,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 5.469564,
-        .decode_goodput_gbs = 5.283002,
-        .encode_wire_gbs = 10.939128,
-        .decode_wire_gbs = 10.566005,
         .combined_score = 5.374665,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -21156,10 +19500,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 203.098013,
-        .decode_goodput_gbs = 63.613132,
-        .encode_wire_gbs = 406.196026,
-        .decode_wire_gbs = 127.226263,
         .combined_score = 96.881596,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -21207,10 +19547,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 12.060361,
-        .decode_goodput_gbs = 5.159689,
-        .encode_wire_gbs = 16.080481,
-        .decode_wire_gbs = 6.879585,
         .combined_score = 7.227355,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -21258,10 +19594,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 43.492534,
-        .decode_goodput_gbs = 13.813896,
-        .encode_wire_gbs = 57.990045,
-        .decode_wire_gbs = 18.418528,
         .combined_score = 20.968025,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -21309,10 +19641,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 4.478963,
-        .decode_goodput_gbs = 6.775986,
-        .encode_wire_gbs = 5.971951,
-        .decode_wire_gbs = 9.034649,
         .combined_score = 5.393075,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -21360,10 +19688,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 118.933364,
-        .decode_goodput_gbs = 31.788356,
-        .encode_wire_gbs = 158.577818,
-        .decode_wire_gbs = 42.384474,
         .combined_score = 50.167900,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -21411,10 +19735,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 6.444061,
-        .decode_goodput_gbs = 4.693806,
-        .encode_wire_gbs = 8.592081,
-        .decode_wire_gbs = 6.258408,
         .combined_score = 5.431412,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -21462,10 +19782,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 228.317874,
-        .decode_goodput_gbs = 71.708894,
-        .encode_wire_gbs = 304.423833,
-        .decode_wire_gbs = 95.611859,
         .combined_score = 109.139743,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -21513,10 +19829,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 17.809733,
-        .decode_goodput_gbs = 8.105875,
-        .encode_wire_gbs = 20.353980,
-        .decode_wire_gbs = 9.263857,
         .combined_score = 11.141044,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -21564,10 +19876,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 44.732290,
-        .decode_goodput_gbs = 16.262179,
-        .encode_wire_gbs = 51.122617,
-        .decode_wire_gbs = 18.585347,
         .combined_score = 23.852802,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -21615,10 +19923,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 17.183694,
-        .decode_goodput_gbs = 8.507578,
-        .encode_wire_gbs = 19.638507,
-        .decode_wire_gbs = 9.722946,
         .combined_score = 11.380644,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -21666,10 +19970,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 83.398082,
-        .decode_goodput_gbs = 31.355464,
-        .encode_wire_gbs = 95.312094,
-        .decode_wire_gbs = 35.834816,
         .combined_score = 45.575682,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -21717,10 +20017,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 20.054469,
-        .decode_goodput_gbs = 9.422274,
-        .encode_wire_gbs = 21.391434,
-        .decode_wire_gbs = 10.050426,
         .combined_score = 12.820867,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -21768,10 +20064,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 33.870484,
-        .decode_goodput_gbs = 22.587976,
-        .encode_wire_gbs = 36.128517,
-        .decode_wire_gbs = 24.093841,
         .combined_score = 27.101897,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -21819,10 +20111,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 19.871739,
-        .decode_goodput_gbs = 10.028513,
-        .encode_wire_gbs = 21.196521,
-        .decode_wire_gbs = 10.697081,
         .combined_score = 13.329921,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -21870,10 +20158,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 114.084777,
-        .decode_goodput_gbs = 45.126957,
-        .encode_wire_gbs = 121.690429,
-        .decode_wire_gbs = 48.135421,
         .combined_score = 64.672355,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -21921,10 +20205,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 12.733800,
-        .decode_goodput_gbs = 7.639108,
-        .encode_wire_gbs = 13.582720,
-        .decode_wire_gbs = 8.148382,
         .combined_score = 9.549434,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -21972,10 +20252,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 233.688527,
-        .decode_goodput_gbs = 72.852307,
-        .encode_wire_gbs = 249.267762,
-        .decode_wire_gbs = 77.709127,
         .combined_score = 111.076544,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -22023,10 +20299,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 17.379822,
-        .decode_goodput_gbs = 17.985612,
-        .encode_wire_gbs = 17.655693,
-        .decode_wire_gbs = 18.271097,
         .combined_score = 17.677529,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -22074,10 +20346,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 66.504003,
-        .decode_goodput_gbs = 39.499725,
-        .encode_wire_gbs = 67.559622,
-        .decode_wire_gbs = 40.126705,
         .combined_score = 49.562216,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -22125,10 +20393,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 23.653289,
-        .decode_goodput_gbs = 22.472013,
-        .encode_wire_gbs = 23.839535,
-        .decode_wire_gbs = 22.648958,
         .combined_score = 23.047525,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -22176,10 +20440,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 66.315072,
-        .decode_goodput_gbs = 38.211306,
-        .encode_wire_gbs = 66.837237,
-        .decode_wire_gbs = 38.512182,
         .combined_score = 48.485091,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -22227,10 +20487,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 25.986776,
-        .decode_goodput_gbs = 26.495943,
-        .encode_wire_gbs = 26.088685,
-        .decode_wire_gbs = 26.599848,
         .combined_score = 26.238890,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -22278,10 +20534,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 51.245531,
-        .decode_goodput_gbs = 38.874678,
-        .encode_wire_gbs = 51.446494,
-        .decode_wire_gbs = 39.027128,
         .combined_score = 44.211028,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -22329,10 +20581,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 35.464405,
-        .decode_goodput_gbs = 33.493451,
-        .encode_wire_gbs = 35.533807,
-        .decode_wire_gbs = 33.558996,
         .combined_score = 34.450761,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -22380,10 +20628,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 133.307178,
-        .decode_goodput_gbs = 47.460511,
-        .encode_wire_gbs = 133.568053,
-        .decode_wire_gbs = 47.553389,
         .combined_score = 69.999532,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -22431,10 +20675,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 36.307778,
-        .decode_goodput_gbs = 34.333725,
-        .encode_wire_gbs = 36.343269,
-        .decode_wire_gbs = 34.367287,
         .combined_score = 35.293169,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -22482,10 +20722,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 93.141606,
-        .decode_goodput_gbs = 40.099027,
-        .encode_wire_gbs = 93.232654,
-        .decode_wire_gbs = 40.138225,
         .combined_score = 56.062294,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -22533,10 +20769,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 53.745494,
-        .decode_goodput_gbs = 52.980020,
-        .encode_wire_gbs = 53.771749,
-        .decode_wire_gbs = 53.005902,
         .combined_score = 53.360012,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -22584,10 +20816,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 223.016066,
-        .decode_goodput_gbs = 48.671044,
-        .encode_wire_gbs = 223.125013,
-        .decode_wire_gbs = 48.694820,
         .combined_score = 79.903862,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -22635,10 +20863,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 8.579906,
-        .decode_goodput_gbs = 4.594745,
-        .encode_wire_gbs = 17.159811,
-        .decode_wire_gbs = 9.189490,
         .combined_score = 5.984596,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -22686,10 +20910,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 57.197654,
-        .decode_goodput_gbs = 10.622471,
-        .encode_wire_gbs = 114.395309,
-        .decode_wire_gbs = 21.244942,
         .combined_score = 17.917408,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -22737,10 +20957,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 51.534990,
-        .decode_goodput_gbs = 39.405521,
-        .encode_wire_gbs = 103.069980,
-        .decode_wire_gbs = 78.811043,
         .combined_score = 44.661353,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -22788,10 +21004,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 72.151884,
-        .decode_goodput_gbs = 53.274956,
-        .encode_wire_gbs = 144.303768,
-        .decode_wire_gbs = 106.549912,
         .combined_score = 61.292917,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -22839,10 +21051,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 12.819927,
-        .decode_goodput_gbs = 4.632618,
-        .encode_wire_gbs = 17.093236,
-        .decode_wire_gbs = 6.176823,
         .combined_score = 6.805864,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -22890,10 +21098,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 46.137221,
-        .decode_goodput_gbs = 9.891076,
-        .encode_wire_gbs = 61.516295,
-        .decode_wire_gbs = 13.188101,
         .combined_score = 16.289867,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -22941,10 +21145,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 8.537380,
-        .decode_goodput_gbs = 4.387113,
-        .encode_wire_gbs = 11.383174,
-        .decode_wire_gbs = 5.849484,
         .combined_score = 5.795887,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -22992,10 +21192,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 106.007784,
-        .decode_goodput_gbs = 33.361735,
-        .encode_wire_gbs = 141.343713,
-        .decode_wire_gbs = 44.482313,
         .combined_score = 50.751464,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -23043,10 +21239,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 6.606627,
-        .decode_goodput_gbs = 3.537028,
-        .encode_wire_gbs = 8.808836,
-        .decode_wire_gbs = 4.716038,
         .combined_score = 4.607378,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -23094,10 +21286,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 201.030675,
-        .decode_goodput_gbs = 76.593632,
-        .encode_wire_gbs = 268.040900,
-        .decode_wire_gbs = 102.124843,
         .combined_score = 110.924506,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -23145,10 +21333,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 14.990181,
-        .decode_goodput_gbs = 5.664811,
-        .encode_wire_gbs = 17.131635,
-        .decode_wire_gbs = 6.474070,
         .combined_score = 8.222375,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -23196,10 +21380,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 55.971816,
-        .decode_goodput_gbs = 11.813382,
-        .encode_wire_gbs = 63.967790,
-        .decode_wire_gbs = 13.501008,
         .combined_score = 19.509168,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -23247,10 +21427,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 10.802592,
-        .decode_goodput_gbs = 5.334405,
-        .encode_wire_gbs = 12.345820,
-        .decode_wire_gbs = 6.096463,
         .combined_score = 7.142023,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -23298,10 +21474,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 85.196648,
-        .decode_goodput_gbs = 22.976085,
-        .encode_wire_gbs = 97.367598,
-        .decode_wire_gbs = 26.258383,
         .combined_score = 36.191846,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -23349,10 +21521,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 16.072791,
-        .decode_goodput_gbs = 6.680837,
-        .encode_wire_gbs = 17.144310,
-        .decode_wire_gbs = 7.126226,
         .combined_score = 9.438468,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -23400,10 +21568,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 48.466801,
-        .decode_goodput_gbs = 13.142290,
-        .encode_wire_gbs = 51.697921,
-        .decode_wire_gbs = 14.018443,
         .combined_score = 20.677622,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -23451,10 +21615,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 16.103613,
-        .decode_goodput_gbs = 7.030575,
-        .encode_wire_gbs = 17.177187,
-        .decode_wire_gbs = 7.499280,
         .combined_score = 9.787908,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -23502,10 +21662,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 87.464425,
-        .decode_goodput_gbs = 24.859594,
-        .encode_wire_gbs = 93.295386,
-        .decode_wire_gbs = 26.516900,
         .combined_score = 38.715318,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -23553,10 +21709,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 10.627353,
-        .decode_goodput_gbs = 6.593735,
-        .encode_wire_gbs = 11.335843,
-        .decode_wire_gbs = 7.033318,
         .combined_score = 8.138156,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -23604,10 +21756,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 169.638637,
-        .decode_goodput_gbs = 83.589976,
-        .encode_wire_gbs = 180.947880,
-        .decode_wire_gbs = 89.162642,
         .combined_score = 111.994371,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -23655,10 +21803,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 20.353616,
-        .decode_goodput_gbs = 17.037565,
-        .encode_wire_gbs = 20.513881,
-        .decode_wire_gbs = 17.171719,
         .combined_score = 18.548548,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -23706,10 +21850,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 85.228039,
-        .decode_goodput_gbs = 15.802151,
-        .encode_wire_gbs = 85.899126,
-        .decode_wire_gbs = 15.926577,
         .combined_score = 26.661067,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -23757,10 +21897,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 24.217896,
-        .decode_goodput_gbs = 20.416998,
-        .encode_wire_gbs = 24.312868,
-        .decode_wire_gbs = 20.497064,
         .combined_score = 22.155613,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -23808,10 +21944,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 22.545207,
-        .decode_goodput_gbs = 41.561728,
-        .encode_wire_gbs = 22.633620,
-        .decode_wire_gbs = 41.724715,
         .combined_score = 29.232961,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -23859,10 +21991,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 16.173788,
-        .decode_goodput_gbs = 18.527415,
-        .encode_wire_gbs = 16.205439,
-        .decode_wire_gbs = 18.563672,
         .combined_score = 17.270784,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -23910,10 +22038,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 105.351412,
-        .decode_goodput_gbs = 16.658026,
-        .encode_wire_gbs = 105.557579,
-        .decode_wire_gbs = 16.690625,
         .combined_score = 28.767390,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -23961,10 +22085,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 26.524585,
-        .decode_goodput_gbs = 19.456941,
-        .encode_wire_gbs = 26.550513,
-        .decode_wire_gbs = 19.475961,
         .combined_score = 22.447593,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -24012,10 +22132,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 36.318792,
-        .decode_goodput_gbs = 41.419849,
-        .encode_wire_gbs = 36.354294,
-        .decode_wire_gbs = 41.460338,
         .combined_score = 38.701960,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -24063,10 +22179,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 36.088261,
-        .decode_goodput_gbs = 13.204829,
-        .encode_wire_gbs = 36.105891,
-        .decode_wire_gbs = 13.211280,
         .combined_score = 19.334934,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -24114,10 +22226,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 26.212249,
-        .decode_goodput_gbs = 79.531717,
-        .encode_wire_gbs = 26.225054,
-        .decode_wire_gbs = 79.570570,
         .combined_score = 39.429298,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -24165,10 +22273,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 52.293274,
-        .decode_goodput_gbs = 45.389924,
-        .encode_wire_gbs = 52.306044,
-        .decode_wire_gbs = 45.401008,
         .combined_score = 48.597666,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -24216,10 +22320,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 112.887208,
-        .decode_goodput_gbs = 87.534156,
-        .encode_wire_gbs = 112.914775,
-        .decode_wire_gbs = 87.555532,
         .combined_score = 98.607118,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -24267,10 +22367,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 9.397900,
-        .decode_goodput_gbs = 4.758456,
-        .encode_wire_gbs = 11.747375,
-        .decode_wire_gbs = 5.948070,
         .combined_score = 6.317938,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -24318,10 +22414,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 131.110924,
-        .decode_goodput_gbs = 35.892391,
-        .encode_wire_gbs = 163.888654,
-        .decode_wire_gbs = 44.865488,
         .combined_score = 56.356779,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -24369,10 +22461,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 7.309177,
-        .decode_goodput_gbs = 4.751998,
-        .encode_wire_gbs = 9.136471,
-        .decode_wire_gbs = 5.939998,
         .combined_score = 5.759504,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -24420,10 +22508,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 117.976805,
-        .decode_goodput_gbs = 70.000351,
-        .encode_wire_gbs = 147.471006,
-        .decode_wire_gbs = 87.500439,
         .combined_score = 87.866185,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -24471,10 +22555,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 5.355787,
-        .decode_goodput_gbs = 2.775081,
-        .encode_wire_gbs = 10.711573,
-        .decode_wire_gbs = 5.550161,
         .combined_score = 3.655881,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -24522,10 +22602,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 58.344981,
-        .decode_goodput_gbs = 11.863061,
-        .encode_wire_gbs = 116.689962,
-        .decode_wire_gbs = 23.726123,
         .combined_score = 19.717117,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -24573,10 +22649,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 2.664574,
-        .decode_goodput_gbs = 2.596874,
-        .encode_wire_gbs = 5.329148,
-        .decode_wire_gbs = 5.193748,
         .combined_score = 2.630288,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -24624,10 +22696,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 50.891711,
-        .decode_goodput_gbs = 40.044051,
-        .encode_wire_gbs = 101.783423,
-        .decode_wire_gbs = 80.088102,
         .combined_score = 44.820876,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -24675,10 +22743,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 3.711936,
-        .decode_goodput_gbs = 4.080580,
-        .encode_wire_gbs = 7.423871,
-        .decode_wire_gbs = 8.161160,
         .combined_score = 3.887538,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -24726,10 +22790,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 44.450308,
-        .decode_goodput_gbs = 45.140292,
-        .encode_wire_gbs = 88.900617,
-        .decode_wire_gbs = 90.280583,
         .combined_score = 44.792643,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -24777,10 +22837,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 11.043939,
-        .decode_goodput_gbs = 3.668781,
-        .encode_wire_gbs = 14.725252,
-        .decode_wire_gbs = 4.891707,
         .combined_score = 5.507858,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -24828,10 +22884,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 84.085643,
-        .decode_goodput_gbs = 8.761644,
-        .encode_wire_gbs = 112.114191,
-        .decode_wire_gbs = 11.682192,
         .combined_score = 15.869682,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -24879,10 +22931,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 3.788032,
-        .decode_goodput_gbs = 3.319300,
-        .encode_wire_gbs = 5.050710,
-        .decode_wire_gbs = 4.425734,
         .combined_score = 3.538210,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -24930,10 +22978,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 101.918525,
-        .decode_goodput_gbs = 31.235934,
-        .encode_wire_gbs = 135.891366,
-        .decode_wire_gbs = 41.647912,
         .combined_score = 47.816954,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -24981,10 +23025,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 5.681599,
-        .decode_goodput_gbs = 4.038814,
-        .encode_wire_gbs = 7.575466,
-        .decode_wire_gbs = 5.385086,
         .combined_score = 4.721389,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -25032,10 +23072,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 74.894148,
-        .decode_goodput_gbs = 58.243335,
-        .encode_wire_gbs = 99.858864,
-        .decode_wire_gbs = 77.657780,
         .combined_score = 65.527526,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -25083,10 +23119,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 13.261100,
-        .decode_goodput_gbs = 4.919035,
-        .encode_wire_gbs = 15.155543,
-        .decode_wire_gbs = 5.621755,
         .combined_score = 7.176164,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -25134,10 +23166,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 73.466440,
-        .decode_goodput_gbs = 11.516558,
-        .encode_wire_gbs = 83.961645,
-        .decode_wire_gbs = 13.161780,
         .combined_score = 19.911759,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -25185,10 +23213,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 7.517136,
-        .decode_goodput_gbs = 4.334588,
-        .encode_wire_gbs = 8.591012,
-        .decode_wire_gbs = 4.953815,
         .combined_score = 5.498556,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -25236,10 +23260,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 114.395309,
-        .decode_goodput_gbs = 23.682870,
-        .encode_wire_gbs = 130.737496,
-        .decode_wire_gbs = 27.066138,
         .combined_score = 39.241671,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -25287,10 +23307,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 15.407064,
-        .decode_goodput_gbs = 5.811861,
-        .encode_wire_gbs = 16.434201,
-        .decode_wire_gbs = 6.199319,
         .combined_score = 8.439986,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -25338,10 +23354,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 73.801802,
-        .decode_goodput_gbs = 12.401121,
-        .encode_wire_gbs = 78.721922,
-        .decode_wire_gbs = 13.227863,
         .combined_score = 21.234201,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -25389,10 +23401,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 9.746933,
-        .decode_goodput_gbs = 5.413021,
-        .encode_wire_gbs = 10.396728,
-        .decode_wire_gbs = 5.773889,
         .combined_score = 6.960490,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -25440,10 +23448,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 155.472810,
-        .decode_goodput_gbs = 29.816677,
-        .encode_wire_gbs = 165.837664,
-        .decode_wire_gbs = 31.804455,
         .combined_score = 50.037189,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -25491,10 +23495,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 11.069452,
-        .decode_goodput_gbs = 6.257710,
-        .encode_wire_gbs = 11.807416,
-        .decode_wire_gbs = 6.674891,
         .combined_score = 7.995472,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -25542,10 +23542,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 135.752528,
-        .decode_goodput_gbs = 92.715637,
-        .encode_wire_gbs = 144.802697,
-        .decode_wire_gbs = 98.896680,
         .combined_score = 110.180621,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -25593,10 +23589,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 5.622358,
-        .decode_goodput_gbs = 2.670338,
-        .encode_wire_gbs = 11.244715,
-        .decode_wire_gbs = 5.340676,
         .combined_score = 3.620920,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -25644,10 +23636,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 73.300082,
-        .decode_goodput_gbs = 13.046351,
-        .encode_wire_gbs = 146.600164,
-        .decode_wire_gbs = 26.092702,
         .combined_score = 22.150275,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -25695,10 +23683,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 3.080258,
-        .decode_goodput_gbs = 3.115213,
-        .encode_wire_gbs = 6.160516,
-        .decode_wire_gbs = 6.230426,
         .combined_score = 3.097637,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -25746,10 +23730,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 44.048966,
-        .decode_goodput_gbs = 45.285629,
-        .encode_wire_gbs = 88.097932,
-        .decode_wire_gbs = 90.571258,
         .combined_score = 44.658738,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -25797,10 +23777,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 3.559535,
-        .decode_goodput_gbs = 3.533042,
-        .encode_wire_gbs = 7.119069,
-        .decode_wire_gbs = 7.066084,
         .combined_score = 3.546239,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -25848,10 +23824,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 37.467336,
-        .decode_goodput_gbs = 41.089081,
-        .encode_wire_gbs = 74.934671,
-        .decode_wire_gbs = 82.178161,
         .combined_score = 39.194720,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -25899,10 +23871,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 8.141492,
-        .decode_goodput_gbs = 2.871135,
-        .encode_wire_gbs = 10.855323,
-        .decode_wire_gbs = 3.828181,
         .combined_score = 4.245186,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -25950,10 +23918,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 71.160254,
-        .decode_goodput_gbs = 8.894076,
-        .encode_wire_gbs = 94.880339,
-        .decode_wire_gbs = 11.858768,
         .combined_score = 15.811880,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -26001,10 +23965,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 4.869922,
-        .decode_goodput_gbs = 3.299874,
-        .encode_wire_gbs = 6.493229,
-        .decode_wire_gbs = 4.399833,
         .combined_score = 3.934035,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -26052,10 +24012,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 127.175913,
-        .decode_goodput_gbs = 33.062593,
-        .encode_wire_gbs = 169.567884,
-        .decode_wire_gbs = 44.083457,
         .combined_score = 52.481336,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -26103,10 +24059,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 5.771393,
-        .decode_goodput_gbs = 3.723239,
-        .encode_wire_gbs = 7.695191,
-        .decode_wire_gbs = 4.964319,
         .combined_score = 4.526406,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -26154,10 +24106,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 75.315188,
-        .decode_goodput_gbs = 60.302352,
-        .encode_wire_gbs = 100.420251,
-        .decode_wire_gbs = 80.403136,
         .combined_score = 66.977811,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -26205,10 +24153,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 9.468529,
-        .decode_goodput_gbs = 3.480281,
-        .encode_wire_gbs = 10.821176,
-        .decode_wire_gbs = 3.977465,
         .combined_score = 5.089756,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -26256,10 +24200,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 72.831506,
-        .decode_goodput_gbs = 8.084337,
-        .encode_wire_gbs = 83.236007,
-        .decode_wire_gbs = 9.239242,
         .combined_score = 14.553254,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -26307,10 +24247,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 7.423972,
-        .decode_goodput_gbs = 3.913956,
-        .encode_wire_gbs = 8.484540,
-        .decode_wire_gbs = 4.473092,
         .combined_score = 5.125645,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -26358,10 +24294,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 111.644170,
-        .decode_goodput_gbs = 22.265233,
-        .encode_wire_gbs = 127.593337,
-        .decode_wire_gbs = 25.445981,
         .combined_score = 37.126347,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -26409,10 +24341,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 11.549695,
-        .decode_goodput_gbs = 4.564292,
-        .encode_wire_gbs = 12.319674,
-        .decode_wire_gbs = 4.868578,
         .combined_score = 6.542909,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -26460,10 +24388,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 93.554918,
-        .decode_goodput_gbs = 9.067887,
-        .encode_wire_gbs = 99.791913,
-        .decode_wire_gbs = 9.672413,
         .combined_score = 16.533273,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -26511,10 +24435,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 7.935426,
-        .decode_goodput_gbs = 4.445028,
-        .encode_wire_gbs = 8.464455,
-        .decode_wire_gbs = 4.741364,
         .combined_score = 5.698207,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -26562,10 +24482,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 166.419942,
-        .decode_goodput_gbs = 25.274768,
-        .encode_wire_gbs = 177.514605,
-        .decode_wire_gbs = 26.959753,
         .combined_score = 43.884628,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -26613,10 +24529,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 9.430338,
-        .decode_goodput_gbs = 4.902915,
-        .encode_wire_gbs = 10.059027,
-        .decode_wire_gbs = 5.229776,
         .combined_score = 6.451591,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -26664,10 +24576,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 111.108826,
-        .decode_goodput_gbs = 75.530823,
-        .encode_wire_gbs = 118.516081,
-        .decode_wire_gbs = 80.566211,
         .combined_score = 89.928813,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -26715,10 +24623,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 11.506822,
-        .decode_goodput_gbs = 9.976267,
-        .encode_wire_gbs = 11.529340,
-        .decode_wire_gbs = 9.995790,
         .combined_score = 10.687022,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -26766,10 +24670,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 84.449562,
-        .decode_goodput_gbs = 29.264634,
-        .encode_wire_gbs = 84.614825,
-        .decode_wire_gbs = 29.321903,
         .combined_score = 43.466614,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -26817,10 +24717,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 11.664164,
-        .decode_goodput_gbs = 11.277187,
-        .encode_wire_gbs = 11.675566,
-        .decode_wire_gbs = 11.288211,
         .combined_score = 11.467412,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -26868,10 +24764,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 140.379592,
-        .decode_goodput_gbs = 35.955549,
-        .encode_wire_gbs = 140.516816,
-        .decode_wire_gbs = 35.990696,
         .combined_score = 57.248093,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -26919,10 +24811,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 11.225212,
-        .decode_goodput_gbs = 10.920415,
-        .encode_wire_gbs = 11.230696,
-        .decode_wire_gbs = 10.925750,
         .combined_score = 11.070716,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -26970,10 +24858,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 92.261693,
-        .decode_goodput_gbs = 30.935263,
-        .encode_wire_gbs = 92.306765,
-        .decode_wire_gbs = 30.950376,
         .combined_score = 46.334582,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -27021,10 +24905,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 11.196148,
-        .decode_goodput_gbs = 10.018368,
-        .encode_wire_gbs = 11.198882,
-        .decode_wire_gbs = 10.020815,
         .combined_score = 10.574564,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -27072,10 +24952,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 109.469040,
-        .decode_goodput_gbs = 59.911489,
-        .encode_wire_gbs = 109.495772,
-        .decode_wire_gbs = 59.926119,
         .combined_score = 77.440462,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -27123,10 +24999,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 10.781722,
-        .decode_goodput_gbs = 7.635066,
-        .encode_wire_gbs = 10.783038,
-        .decode_wire_gbs = 7.635998,
         .combined_score = 8.939578,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -27174,10 +25046,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 119.246837,
-        .decode_goodput_gbs = 57.580438,
-        .encode_wire_gbs = 119.261395,
-        .decode_wire_gbs = 57.587467,
         .combined_score = 77.660927,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -27225,10 +25093,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 21.649702,
-        .decode_goodput_gbs = 19.766154,
-        .encode_wire_gbs = 21.651024,
-        .decode_wire_gbs = 19.767360,
         .combined_score = 20.665097,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -27276,10 +25140,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 251.498268,
-        .decode_goodput_gbs = 62.213020,
-        .encode_wire_gbs = 251.513620,
-        .decode_wire_gbs = 62.216818,
         .combined_score = 99.750742,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -27327,10 +25187,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 2.541116,
-        .decode_goodput_gbs = 2.324319,
-        .encode_wire_gbs = 5.082232,
-        .decode_wire_gbs = 4.648638,
         .combined_score = 2.427887,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -27378,10 +25234,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 43.280268,
-        .decode_goodput_gbs = 23.590315,
-        .encode_wire_gbs = 86.560536,
-        .decode_wire_gbs = 47.180630,
         .combined_score = 30.536452,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -27429,10 +25281,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 2.966636,
-        .decode_goodput_gbs = 2.837535,
-        .encode_wire_gbs = 5.933273,
-        .decode_wire_gbs = 5.675070,
         .combined_score = 2.900650,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -27480,10 +25328,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 28.853478,
-        .decode_goodput_gbs = 28.754325,
-        .encode_wire_gbs = 57.706955,
-        .decode_wire_gbs = 57.508650,
         .combined_score = 28.803816,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -27531,10 +25375,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 4.154890,
-        .decode_goodput_gbs = 2.944653,
-        .encode_wire_gbs = 5.539854,
-        .decode_wire_gbs = 3.926204,
         .combined_score = 3.446619,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -27582,10 +25422,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 73.417648,
-        .decode_goodput_gbs = 30.764488,
-        .encode_wire_gbs = 97.890198,
-        .decode_wire_gbs = 41.019317,
         .combined_score = 43.359763,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -27633,10 +25469,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 4.479841,
-        .decode_goodput_gbs = 3.144370,
-        .encode_wire_gbs = 5.973122,
-        .decode_wire_gbs = 4.192494,
         .combined_score = 3.695144,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -27684,10 +25516,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 42.031071,
-        .decode_goodput_gbs = 42.444641,
-        .encode_wire_gbs = 56.041428,
-        .decode_wire_gbs = 56.592855,
         .combined_score = 42.236844,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -27735,10 +25563,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 6.897653,
-        .decode_goodput_gbs = 3.771217,
-        .encode_wire_gbs = 7.883032,
-        .decode_wire_gbs = 4.309962,
         .combined_score = 4.876345,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -27786,10 +25610,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 115.341375,
-        .decode_goodput_gbs = 26.486440,
-        .encode_wire_gbs = 131.818714,
-        .decode_wire_gbs = 30.270217,
         .combined_score = 43.080159,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -27837,10 +25657,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 7.599435,
-        .decode_goodput_gbs = 4.386724,
-        .encode_wire_gbs = 8.106064,
-        .decode_wire_gbs = 4.679172,
         .combined_score = 5.562520,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -27888,10 +25704,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 148.688541,
-        .decode_goodput_gbs = 30.249166,
-        .encode_wire_gbs = 158.601110,
-        .decode_wire_gbs = 32.265777,
         .combined_score = 50.271174,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -27939,10 +25751,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 11.487256,
-        .decode_goodput_gbs = 10.314000,
-        .encode_wire_gbs = 11.498529,
-        .decode_wire_gbs = 10.324122,
         .combined_score = 10.869058,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -27990,10 +25798,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 106.171501,
-        .decode_goodput_gbs = 38.271050,
-        .encode_wire_gbs = 106.275693,
-        .decode_wire_gbs = 38.308608,
         .combined_score = 56.261743,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -28041,10 +25845,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 11.499231,
-        .decode_goodput_gbs = 10.075849,
-        .encode_wire_gbs = 11.504870,
-        .decode_wire_gbs = 10.080791,
         .combined_score = 10.740587,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -28092,10 +25892,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 129.730035,
-        .decode_goodput_gbs = 53.785752,
-        .encode_wire_gbs = 129.793660,
-        .decode_wire_gbs = 53.812131,
         .combined_score = 76.043894,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -28143,10 +25939,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 11.210483,
-        .decode_goodput_gbs = 10.952768,
-        .encode_wire_gbs = 11.213231,
-        .decode_wire_gbs = 10.955453,
         .combined_score = 11.080127,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -28194,10 +25986,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 67.217712,
-        .decode_goodput_gbs = 37.817364,
-        .encode_wire_gbs = 67.234191,
-        .decode_wire_gbs = 37.826636,
         .combined_score = 48.402815,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -28245,10 +26033,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 10.142175,
-        .decode_goodput_gbs = 8.956904,
-        .encode_wire_gbs = 10.143418,
-        .decode_wire_gbs = 8.958001,
         .combined_score = 9.512761,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -28296,10 +26080,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 103.401988,
-        .decode_goodput_gbs = 71.854666,
-        .encode_wire_gbs = 103.414661,
-        .decode_wire_gbs = 71.863473,
         .combined_score = 84.788967,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -28347,10 +26127,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 11.234230,
-        .decode_goodput_gbs = 11.074745,
-        .encode_wire_gbs = 11.234918,
-        .decode_wire_gbs = 11.075423,
         .combined_score = 11.153917,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -28398,10 +26174,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 114.881847,
-        .decode_goodput_gbs = 75.715367,
-        .encode_wire_gbs = 114.888887,
-        .decode_wire_gbs = 75.720007,
         .combined_score = 91.274379,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -28449,10 +26221,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 20.786360,
-        .decode_goodput_gbs = 19.159517,
-        .encode_wire_gbs = 20.786997,
-        .decode_wire_gbs = 19.160104,
         .combined_score = 19.939811,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -28500,10 +26268,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 288.425065,
-        .decode_goodput_gbs = 83.730890,
-        .encode_wire_gbs = 288.433902,
-        .decode_wire_gbs = 83.733455,
         .combined_score = 129.784769,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -28551,10 +26315,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 2.728766,
-        .decode_goodput_gbs = 2.109802,
-        .encode_wire_gbs = 5.457532,
-        .decode_wire_gbs = 4.219604,
         .combined_score = 2.379694,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -28602,10 +26362,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 58.425441,
-        .decode_goodput_gbs = 33.700896,
-        .encode_wire_gbs = 116.850882,
-        .decode_wire_gbs = 67.401792,
         .combined_score = 42.745425,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -28653,10 +26409,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 3.442047,
-        .decode_goodput_gbs = 3.421543,
-        .encode_wire_gbs = 6.884095,
-        .decode_wire_gbs = 6.843086,
         .combined_score = 3.431764,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -28704,10 +26456,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 31.315900,
-        .decode_goodput_gbs = 31.711451,
-        .encode_wire_gbs = 62.631800,
-        .decode_wire_gbs = 63.422901,
         .combined_score = 31.512434,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -28755,10 +26503,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 3.901360,
-        .decode_goodput_gbs = 2.811026,
-        .encode_wire_gbs = 5.201814,
-        .decode_wire_gbs = 3.748034,
         .combined_score = 3.267638,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -28806,10 +26550,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 73.633208,
-        .decode_goodput_gbs = 32.122189,
-        .encode_wire_gbs = 98.177611,
-        .decode_wire_gbs = 42.829586,
         .combined_score = 44.730764,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -28857,10 +26597,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 4.476696,
-        .decode_goodput_gbs = 3.082564,
-        .encode_wire_gbs = 5.968928,
-        .decode_wire_gbs = 4.110085,
         .combined_score = 3.651072,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -28908,10 +26644,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 62.675302,
-        .decode_goodput_gbs = 38.341984,
-        .encode_wire_gbs = 83.567069,
-        .decode_wire_gbs = 51.122645,
         .combined_score = 47.577905,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -28959,10 +26691,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 6.943445,
-        .decode_goodput_gbs = 3.775558,
-        .encode_wire_gbs = 7.935366,
-        .decode_wire_gbs = 4.314924,
         .combined_score = 4.891384,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -29010,10 +26738,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 121.010815,
-        .decode_goodput_gbs = 27.320839,
-        .encode_wire_gbs = 138.298074,
-        .decode_wire_gbs = 31.223816,
         .combined_score = 44.577363,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -29061,10 +26785,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 6.995743,
-        .decode_goodput_gbs = 4.180005,
-        .encode_wire_gbs = 7.462126,
-        .decode_wire_gbs = 4.458672,
         .combined_score = 5.233160,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -29112,10 +26832,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 147.181816,
-        .decode_goodput_gbs = 30.233402,
-        .encode_wire_gbs = 156.993937,
-        .decode_wire_gbs = 32.248962,
         .combined_score = 50.162630,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -29163,10 +26879,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 2.672202,
-        .decode_goodput_gbs = 1.837383,
-        .encode_wire_gbs = 5.344403,
-        .decode_wire_gbs = 3.674766,
         .combined_score = 2.177521,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -29214,10 +26926,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 36.775612,
-        .decode_goodput_gbs = 21.629925,
-        .encode_wire_gbs = 73.551223,
-        .decode_wire_gbs = 43.259850,
         .combined_score = 27.238983,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -29265,10 +26973,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 2.655586,
-        .decode_goodput_gbs = 2.056636,
-        .encode_wire_gbs = 5.311173,
-        .decode_wire_gbs = 4.113271,
         .combined_score = 2.318046,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -29316,10 +27020,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 21.954261,
-        .decode_goodput_gbs = 23.261810,
-        .encode_wire_gbs = 43.908522,
-        .decode_wire_gbs = 46.523620,
         .combined_score = 22.589130,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -29367,10 +27067,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 3.685754,
-        .decode_goodput_gbs = 2.425404,
-        .encode_wire_gbs = 4.914339,
-        .decode_wire_gbs = 3.233872,
         .combined_score = 2.925613,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -29418,10 +27114,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 51.520725,
-        .decode_goodput_gbs = 27.015885,
-        .encode_wire_gbs = 68.694301,
-        .decode_wire_gbs = 36.021180,
         .combined_score = 35.445329,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -29469,10 +27161,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 4.117995,
-        .decode_goodput_gbs = 2.575165,
-        .encode_wire_gbs = 5.490660,
-        .decode_wire_gbs = 3.433554,
         .combined_score = 3.168763,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -29520,10 +27208,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 36.293305,
-        .decode_goodput_gbs = 29.891231,
-        .encode_wire_gbs = 48.391073,
-        .decode_wire_gbs = 39.854974,
         .combined_score = 32.782629,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -29571,10 +27255,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 6.075840,
-        .decode_goodput_gbs = 2.613945,
-        .encode_wire_gbs = 6.943817,
-        .decode_wire_gbs = 2.987365,
         .combined_score = 3.655306,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -29622,10 +27302,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 107.460938,
-        .decode_goodput_gbs = 20.357121,
-        .encode_wire_gbs = 122.812501,
-        .decode_wire_gbs = 23.265281,
         .combined_score = 34.229832,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -29673,10 +27349,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 6.993387,
-        .decode_goodput_gbs = 3.889451,
-        .encode_wire_gbs = 7.459612,
-        .decode_wire_gbs = 4.148747,
         .combined_score = 4.998776,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -29724,10 +27396,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 126.234674,
-        .decode_goodput_gbs = 22.556081,
-        .encode_wire_gbs = 134.650319,
-        .decode_wire_gbs = 24.059820,
         .combined_score = 38.273339,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -29775,10 +27443,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 2.864191,
-        .decode_goodput_gbs = 2.186465,
-        .encode_wire_gbs = 5.728381,
-        .decode_wire_gbs = 4.372930,
         .combined_score = 2.479857,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -29826,10 +27490,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 30.297592,
-        .decode_goodput_gbs = 22.288610,
-        .encode_wire_gbs = 60.595185,
-        .decode_wire_gbs = 44.577219,
         .combined_score = 25.683209,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -29877,10 +27537,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 2.427363,
-        .decode_goodput_gbs = 2.097666,
-        .encode_wire_gbs = 4.854727,
-        .decode_wire_gbs = 4.195332,
         .combined_score = 2.250504,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -29928,10 +27584,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 27.065568,
-        .decode_goodput_gbs = 22.421529,
-        .encode_wire_gbs = 54.131136,
-        .decode_wire_gbs = 44.843057,
         .combined_score = 24.525642,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -29979,10 +27631,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 3.640536,
-        .decode_goodput_gbs = 2.268700,
-        .encode_wire_gbs = 4.854048,
-        .decode_wire_gbs = 3.024933,
         .combined_score = 2.795381,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -30030,10 +27678,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 51.254746,
-        .decode_goodput_gbs = 29.935870,
-        .encode_wire_gbs = 68.339661,
-        .decode_wire_gbs = 39.914494,
         .combined_score = 37.796374,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -30081,10 +27725,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 4.215933,
-        .decode_goodput_gbs = 2.733872,
-        .encode_wire_gbs = 5.621243,
-        .decode_wire_gbs = 3.645162,
         .combined_score = 3.316876,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -30132,10 +27772,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 38.145392,
-        .decode_goodput_gbs = 29.776181,
-        .encode_wire_gbs = 50.860523,
-        .decode_wire_gbs = 39.701574,
         .combined_score = 33.445165,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -30183,10 +27819,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 5.914890,
-        .decode_goodput_gbs = 3.086209,
-        .encode_wire_gbs = 6.759874,
-        .decode_wire_gbs = 3.527096,
         .combined_score = 4.056079,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -30234,10 +27866,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 86.010414,
-        .decode_goodput_gbs = 24.175585,
-        .encode_wire_gbs = 98.297616,
-        .decode_wire_gbs = 27.629240,
         .combined_score = 37.742583,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -30285,10 +27913,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 5.119262,
-        .decode_goodput_gbs = 2.867602,
-        .encode_wire_gbs = 5.460546,
-        .decode_wire_gbs = 3.058776,
         .combined_score = 3.676038,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -30336,10 +27960,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 109.294280,
-        .decode_goodput_gbs = 27.971835,
-        .encode_wire_gbs = 116.580565,
-        .decode_wire_gbs = 29.836624,
         .combined_score = 44.543573,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -30387,10 +28007,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 2.803308,
-        .decode_goodput_gbs = 2.811557,
-        .encode_wire_gbs = 5.606615,
-        .decode_wire_gbs = 5.623114,
         .combined_score = 2.807426,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -30438,10 +28054,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 25.168761,
-        .decode_goodput_gbs = 34.273962,
-        .encode_wire_gbs = 50.337522,
-        .decode_wire_gbs = 68.547925,
         .combined_score = 29.024012,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -30489,10 +28101,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 2.873233,
-        .decode_goodput_gbs = 2.926397,
-        .encode_wire_gbs = 5.746467,
-        .decode_wire_gbs = 5.852793,
         .combined_score = 2.899571,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -30540,10 +28148,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 27.243298,
-        .decode_goodput_gbs = 27.416106,
-        .encode_wire_gbs = 54.486595,
-        .decode_wire_gbs = 54.832213,
         .combined_score = 27.329429,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -30591,10 +28195,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 3.940185,
-        .decode_goodput_gbs = 2.657472,
-        .encode_wire_gbs = 5.253580,
-        .decode_wire_gbs = 3.543296,
         .combined_score = 3.174136,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -30642,10 +28242,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 55.288952,
-        .decode_goodput_gbs = 33.817578,
-        .encode_wire_gbs = 73.718603,
-        .decode_wire_gbs = 45.090104,
         .combined_score = 41.966362,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -30693,10 +28289,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 4.413115,
-        .decode_goodput_gbs = 2.962474,
-        .encode_wire_gbs = 5.884154,
-        .decode_wire_gbs = 3.949966,
         .combined_score = 3.545138,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -30744,10 +28336,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 38.196659,
-        .decode_goodput_gbs = 33.401091,
-        .encode_wire_gbs = 50.928879,
-        .decode_wire_gbs = 44.534789,
         .combined_score = 35.638273,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -30795,10 +28383,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 6.118212,
-        .decode_goodput_gbs = 3.600490,
-        .encode_wire_gbs = 6.992242,
-        .decode_wire_gbs = 4.114845,
         .combined_score = 4.533231,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -30846,10 +28430,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 84.316425,
-        .decode_goodput_gbs = 27.254323,
-        .encode_wire_gbs = 96.361629,
-        .decode_wire_gbs = 31.147797,
         .combined_score = 41.193361,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -30897,10 +28477,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 7.046874,
-        .decode_goodput_gbs = 3.999191,
-        .encode_wire_gbs = 7.516665,
-        .decode_wire_gbs = 4.265803,
         .combined_score = 5.102594,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -30948,10 +28524,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 105.703581,
-        .decode_goodput_gbs = 31.028666,
-        .encode_wire_gbs = 112.750486,
-        .decode_wire_gbs = 33.097243,
         .combined_score = 47.974653,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -30999,10 +28571,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 12.550053,
-        .decode_goodput_gbs = 10.879660,
-        .encode_wire_gbs = 12.556184,
-        .decode_wire_gbs = 10.884975,
         .combined_score = 11.655312,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -31050,10 +28618,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 70.947656,
-        .decode_goodput_gbs = 40.783614,
-        .encode_wire_gbs = 70.982316,
-        .decode_wire_gbs = 40.803537,
         .combined_score = 51.793948,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -31101,10 +28665,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 11.461609,
-        .decode_goodput_gbs = 10.735692,
-        .encode_wire_gbs = 11.464408,
-        .decode_wire_gbs = 10.738313,
         .combined_score = 11.086781,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -31152,10 +28712,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 85.395378,
-        .decode_goodput_gbs = 55.415631,
-        .encode_wire_gbs = 85.416232,
-        .decode_wire_gbs = 55.429163,
         .combined_score = 67.214045,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -31203,10 +28759,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 10.980789,
-        .decode_goodput_gbs = 10.360514,
-        .encode_wire_gbs = 10.982130,
-        .decode_wire_gbs = 10.361779,
         .combined_score = 10.661638,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -31254,10 +28806,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 53.833101,
-        .decode_goodput_gbs = 48.473189,
-        .encode_wire_gbs = 53.839673,
-        .decode_wire_gbs = 48.479107,
         .combined_score = 51.012740,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -31305,10 +28853,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 8.881910,
-        .decode_goodput_gbs = 9.284363,
-        .encode_wire_gbs = 8.882452,
-        .decode_wire_gbs = 9.284930,
         .combined_score = 9.078679,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -31356,10 +28900,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 110.192298,
-        .decode_goodput_gbs = 81.048101,
-        .encode_wire_gbs = 110.199024,
-        .decode_wire_gbs = 81.053048,
         .combined_score = 93.399476,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -31407,10 +28947,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 9.668963,
-        .decode_goodput_gbs = 11.593092,
-        .encode_wire_gbs = 9.669258,
-        .decode_wire_gbs = 11.593446,
         .combined_score = 10.543965,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -31458,10 +28994,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 101.871360,
-        .decode_goodput_gbs = 71.000069,
-        .encode_wire_gbs = 101.874469,
-        .decode_wire_gbs = 71.002236,
         .combined_score = 83.679225,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -31509,10 +29041,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = true
             }
         },
-        .encode_goodput_gbs = 21.089355,
-        .decode_goodput_gbs = 19.715714,
-        .encode_wire_gbs = 21.089677,
-        .decode_wire_gbs = 19.716015,
         .combined_score = 20.379414,
         .verified_all_5_patterns = true,
         .is_overall_best = false
@@ -31560,10 +29088,6 @@ inline constexpr std::array<OptimalDispatchEntry, 618> kOptimalDispatchTable = {
                 .is_standard_cantor = false
             }
         },
-        .encode_goodput_gbs = 121.087058,
-        .decode_goodput_gbs = 101.166543,
-        .encode_wire_gbs = 121.088906,
-        .decode_wire_gbs = 101.168087,
         .combined_score = 110.234066,
         .verified_all_5_patterns = true,
         .is_overall_best = true
@@ -31719,7 +29243,7 @@ constexpr bool validate_dispatch_table() noexcept {
                 }
             }
         }
-        if (e.encode_goodput_gbs < 0.0 || e.decode_goodput_gbs < 0.0) return false;
+        if (e.combined_score < 0.0) return false;
     }
     return true;
 }

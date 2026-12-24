@@ -677,3 +677,67 @@ func TestIsaAndResultEnumParity(t *testing.T) {
 		t.Fatalf("NewPlan(CpuIsaWasmSIMD128) = %v, want ErrPlatformUnsupported", err)
 	}
 }
+
+
+func TestVersionParityAndSubBlockScrub(t *testing.T) {
+	if cheetah.VersionMajor != 3 || cheetah.VersionMinor < 1 {
+		t.Fatalf("unexpected Go VersionMajor.VersionMinor = %d.%d (expected 3.1+ matching cheetah.h)",
+			cheetah.VersionMajor, cheetah.VersionMinor)
+	}
+	p, err := cheetah.NewPlan(6, 3, nil)
+	if err != nil {
+		t.Fatalf("NewPlan: %v", err)
+	}
+	defer p.Close()
+
+	const s = 512
+	const blk = 128
+	const numBlocks = s / blk
+	sc := cheetah.NewEmptyScratch()
+	defer sc.Close()
+
+	shards := make([][]byte, 9)
+	orig := make([][]byte, 9)
+	for i := range shards {
+		shards[i] = make([]byte, s)
+		if i < 6 {
+			for b := 0; b < s; b++ {
+				shards[i][b] = byte((i*43 + b*19 + 11) & 0xFF)
+			}
+		}
+	}
+	if err := p.EncodeBytes(shards[:6], shards[6:], sc); err != nil {
+		t.Fatalf("EncodeBytes: %v", err)
+	}
+	for i := range shards {
+		orig[i] = append([]byte(nil), shards[i]...)
+	}
+	tags := make([]cheetah.Witness128, 9*numBlocks)
+	if err := p.WitnessGenerateBytes(0xABCDEF0123456789, blk, shards, tags, sc); err != nil {
+		t.Fatalf("WitnessGenerateBytes: %v", err)
+	}
+	origTags := append([]cheetah.Witness128(nil), tags...)
+
+	// Corrupt 2 data shards + 1 tag on block 3 (3 == R culprits > floor(R/2) = 1)
+	shards[1][3*blk+15] ^= 0xCC
+	shards[5][3*blk+93] ^= 0x33
+	tags[6*numBlocks+3][0] ^= 0x01
+
+	rep, err := p.ScrubExtentsBytes(0xABCDEF0123456789, blk, shards, tags, cheetah.ScrubNone, sc)
+	if err != nil {
+		t.Fatalf("ScrubExtentsBytes: %v", err)
+	}
+	if rep.BlocksTotal != numBlocks || rep.BlocksHealed != 1 || rep.UncorrectableBlocks != 0 || rep.TagsRegenerated != 1 || rep.WitnessMode != 1 {
+		t.Fatalf("unexpected ScrubReport: %+v", rep)
+	}
+	for i := range shards {
+		if !bytes.Equal(shards[i], orig[i]) {
+			t.Fatalf("shard %d mismatch after scrub", i)
+		}
+	}
+	for i := range tags {
+		if tags[i] != origTags[i] {
+			t.Fatalf("tag %d mismatch after scrub", i)
+		}
+	}
+}

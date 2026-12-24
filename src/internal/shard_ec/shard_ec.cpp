@@ -1308,6 +1308,20 @@ void lch_fft_inplace_specialized(const FastCantorCtx& ctx,
                 } else if (tw == 1u) {
                     kt->mem_xor(lo, hi, half_bytes);
                     kt->mem_xor(hi, lo, half_bytes);
+                } else if constexpr (Bits == 8u) {
+                    if (kt->r2_bfly_gf8 != nullptr) {
+                        kt->r2_bfly_gf8(lo, hi, half_bytes, static_cast<uint8_t>(tw), false);
+                    } else {
+                        scale_interleaved_simd<Bits>(ff, *kt, lo, hi, half_bytes, tw, true);
+                        kt->mem_xor(hi, lo, half_bytes);
+                    }
+                } else if constexpr (Bits == 16u) {
+                    if (kt->r2_bfly_gf16 != nullptr) {
+                        kt->r2_bfly_gf16(lo, hi, half_bytes, static_cast<uint16_t>(tw), ff.alpha, false, false);
+                    } else {
+                        scale_interleaved_simd<Bits>(ff, *kt, lo, hi, half_bytes, tw, true);
+                        kt->mem_xor(hi, lo, half_bytes);
+                    }
                 } else {
                     scale_interleaved_simd<Bits>(ff, *kt, lo, hi, half_bytes, tw, true);
                     kt->mem_xor(hi, lo, half_bytes);
@@ -1348,6 +1362,20 @@ void lch_fft_inplace_specialized(const FastCantorCtx& ctx,
                         } else if (tw == 1u) {
                             kt->mem_xor(lo, hi, chunk);
                             kt->mem_xor(hi, lo, chunk);
+                        } else if constexpr (Bits == 8u) {
+                            if (kt->r2_bfly_gf8 != nullptr) {
+                                kt->r2_bfly_gf8(lo, hi, chunk, static_cast<uint8_t>(tw), false);
+                            } else {
+                                scale_interleaved_simd<Bits>(ff, *kt, lo, hi, chunk, tw, true);
+                                kt->mem_xor(hi, lo, chunk);
+                            }
+                        } else if constexpr (Bits == 16u) {
+                            if (kt->r2_bfly_gf16 != nullptr) {
+                                kt->r2_bfly_gf16(lo, hi, chunk, static_cast<uint16_t>(tw), ff.alpha, false, false);
+                            } else {
+                                scale_interleaved_simd<Bits>(ff, *kt, lo, hi, chunk, tw, true);
+                                kt->mem_xor(hi, lo, chunk);
+                            }
                         } else {
                             scale_interleaved_simd<Bits>(ff, *kt, lo, hi, chunk, tw, true);
                             kt->mem_xor(hi, lo, chunk);
@@ -1399,11 +1427,9 @@ void lch_fft_inplace_specialized(const FastCantorCtx& ctx,
                             tw ^= ctx.tw_diff[st][static_cast<uint32_t>(std::countr_zero(blk_i + g + 1u))];
                         }
                     }
-                    if constexpr (Bits == 8u) {
-                        kt->pointwise_mul_gf8(hi_buf, tw_buf, pairs);
-                    } else if constexpr (Bits == 16u) {
+                    if constexpr (Bits == 16u) {
                         kt->pointwise_mul_gf16(hi_buf, tw_buf, pairs, ff.alpha);
-                    } else {
+                    } else if constexpr (Bits == 32u) {
                         kt->pointwise_mul_gf32(hi_buf, tw_buf, pairs, ff.alpha, ff.beta);
                     }
                     p = 0u;
@@ -1492,6 +1518,20 @@ void lch_ifft_inplace_specialized(const FastCantorCtx& ctx,
                 } else if (tw == 1u) {
                     kt->mem_xor(hi, lo, half_bytes);
                     kt->mem_xor(lo, hi, half_bytes);
+                } else if constexpr (Bits == 8u) {
+                    if (kt->r2_bfly_gf8 != nullptr) {
+                        kt->r2_bfly_gf8(lo, hi, half_bytes, static_cast<uint8_t>(tw), true);
+                    } else {
+                        kt->mem_xor(hi, lo, half_bytes);
+                        scale_interleaved_simd<Bits>(ff, *kt, lo, hi, half_bytes, tw, true);
+                    }
+                } else if constexpr (Bits == 16u) {
+                    if (kt->r2_bfly_gf16 != nullptr) {
+                        kt->r2_bfly_gf16(lo, hi, half_bytes, static_cast<uint16_t>(tw), ff.alpha, false, true);
+                    } else {
+                        kt->mem_xor(hi, lo, half_bytes);
+                        scale_interleaved_simd<Bits>(ff, *kt, lo, hi, half_bytes, tw, true);
+                    }
                 } else {
                     kt->mem_xor(hi, lo, half_bytes);
                     scale_interleaved_simd<Bits>(ff, *kt, lo, hi, half_bytes, tw, true);
@@ -1528,6 +1568,20 @@ void lch_ifft_inplace_specialized(const FastCantorCtx& ctx,
                     } else if (tw == 1u) {
                         kt->mem_xor(hi, lo, chunk);
                         kt->mem_xor(lo, hi, chunk);
+                    } else if constexpr (Bits == 8u) {
+                        if (kt->r2_bfly_gf8 != nullptr) {
+                            kt->r2_bfly_gf8(lo, hi, chunk, static_cast<uint8_t>(tw), true);
+                        } else {
+                            kt->mem_xor(hi, lo, chunk);
+                            scale_interleaved_simd<Bits>(ff, *kt, lo, hi, chunk, tw, true);
+                        }
+                    } else if constexpr (Bits == 16u) {
+                        if (kt->r2_bfly_gf16 != nullptr) {
+                            kt->r2_bfly_gf16(lo, hi, chunk, static_cast<uint16_t>(tw), ff.alpha, false, true);
+                        } else {
+                            kt->mem_xor(hi, lo, chunk);
+                            scale_interleaved_simd<Bits>(ff, *kt, lo, hi, chunk, tw, true);
+                        }
                     } else {
                         kt->mem_xor(hi, lo, chunk);
                         scale_interleaved_simd<Bits>(ff, *kt, lo, hi, chunk, tw, true);
@@ -1576,11 +1630,9 @@ void lch_ifft_inplace_specialized(const FastCantorCtx& ctx,
                             tw ^= ctx.tw_diff[st][static_cast<uint32_t>(std::countr_zero(blk_i + g + 1u))];
                         }
                     }
-                    if constexpr (Bits == 8u) {
-                        kt->pointwise_mul_gf8(hi_buf, tw_buf, pairs);
-                    } else if constexpr (Bits == 16u) {
+                    if constexpr (Bits == 16u) {
                         kt->pointwise_mul_gf16(hi_buf, tw_buf, pairs, ff.alpha);
-                    } else {
+                    } else if constexpr (Bits == 32u) {
                         kt->pointwise_mul_gf32(hi_buf, tw_buf, pairs, ff.alpha, ff.beta);
                     }
                     p = 0u;
@@ -17580,745 +17632,6 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     }
     return finish_mode1_phase2_from_blob(codec, kt, pool, *ctx);
 }
-
-// ============================================================================
-// Strictly Internal Incremental Parity-Delta Updater (CH-5B, 0 ABI exports)
-// ============================================================================
-
-static CHEETAH_NOINLINE CheetahResult validate_update_parity_delta_args(
-    size_t gran,
-    overlap::ByteSpan codec_span,
-    uint32_t K,
-    uint32_t R,
-    uint32_t shard_index,
-    size_t buffer_bytes,
-    const void* old_data,
-    const void* new_data,
-    void* const* recovery_data) noexcept {
-    if (K == 0u || R == 0u || shard_index >= K ||
-        old_data == nullptr || new_data == nullptr || recovery_data == nullptr) {
-        return CHEETAH_INVALID_ARGUMENT;
-    }
-    if (!is_valid_buffer_size(buffer_bytes, gran)) {
-        return CHEETAH_INVALID_SIZE;
-    }
-    if (!overlap::span_valid(old_data, buffer_bytes) ||
-        !overlap::span_valid(new_data, buffer_bytes)) {
-        return CHEETAH_INVALID_ARGUMENT;
-    }
-
-    overlap::ByteSpan rec_arr{};
-    if (!overlap::ptr_array_span(recovery_data, R, rec_arr)) {
-        return CHEETAH_INVALID_ARGUMENT;
-    }
-    const overlap::ByteSpan old_span = overlap::make_span(old_data, buffer_bytes);
-    const overlap::ByteSpan new_span = overlap::make_span(new_data, buffer_bytes);
-
-    bool mono_asc = true;
-    bool mono_desc = true;
-    bool overlap_fail = false;
-    uintptr_t prev_addr = 0u;
-    for (uint32_t r = 0u; r < R; ++r) {
-        const void* rp = recovery_data[r];
-        if (rp == nullptr || !overlap::span_valid(rp, buffer_bytes)) {
-            return CHEETAH_INVALID_ARGUMENT;
-        }
-        const overlap::ByteSpan rs = overlap::make_span(rp, buffer_bytes);
-        if (overlap::spans_overlap(rs, old_span) ||
-            overlap::spans_overlap(rs, new_span) ||
-            overlap::spans_overlap(rs, rec_arr) ||
-            overlap::spans_overlap(rs, codec_span)) {
-            overlap_fail = true;
-        }
-        if (r > 0u) {
-            if (rs.lo <= prev_addr || (rs.lo - prev_addr) < buffer_bytes) mono_asc = false;
-            if (prev_addr <= rs.lo || (prev_addr - rs.lo) < buffer_bytes) mono_desc = false;
-        }
-        prev_addr = rs.lo;
-    }
-    if (overlap_fail) {
-        return CHEETAH_INVALID_ARGUMENT;
-    }
-    if (!mono_asc && !mono_desc && R > 1u) {
-        constexpr uint32_t kChunk = 128u;
-        uintptr_t w_chunk[kChunk];
-        for (uint32_t base = 0u; base < R; base += kChunk) {
-            const uint32_t cnt = std::min<uint32_t>(kChunk, R - base);
-            for (uint32_t k = 0u; k < cnt; ++k) {
-                w_chunk[k] = reinterpret_cast<uintptr_t>(recovery_data[base + k]);
-            }
-            overlap::heapsort_uptr(w_chunk, cnt);
-            for (uint32_t k = 1u; k < cnt; ++k) {
-                if ((w_chunk[k] - w_chunk[k - 1u]) < buffer_bytes) {
-                    return CHEETAH_INVALID_ARGUMENT;
-                }
-            }
-            for (uint32_t j = base + cnt; j < R; ++j) {
-                if (overlap::sorted_overlaps_point(w_chunk, cnt, buffer_bytes,
-                                                   reinterpret_cast<uintptr_t>(recovery_data[j]))) {
-                    return CHEETAH_INVALID_ARGUMENT;
-                }
-            }
-        }
-    }
-    return CHEETAH_SUCCESS;
-}
-
-static constexpr uint8_t kUpdDirect   = 1u << 0;
-static constexpr uint8_t kUpdRaid5    = 1u << 1;
-static constexpr uint8_t kUpdRaid6    = 1u << 2;
-static constexpr uint8_t kUpdHighRate = 1u << 3;
-static constexpr uint8_t kUpdSpill    = 1u << 4;
-static constexpr uint8_t kUpdHaveMini = 1u << 5;
-static constexpr uint8_t kUpdMini16Tw = 1u << 6;
-
-struct UpdateParityTinyMeta {
-    uint8_t     bits = 8u;
-    uint8_t     alpha = 0x20u;
-    uint8_t     t_dim = 0u;
-    uint8_t     flags = 0u;
-    bool        planar_altmap = true;
-    uint8_t     pad8 = 0u;
-    uint16_t    beta = 0x2000u;
-    uint32_t    shard_index = 0u;
-    uint32_t    K = 0u;
-    uint32_t    R = 0u;
-    uint32_t    bulk_r = 0u;
-    uint32_t    ad = 0u;
-    uint32_t    tf = 0u;
-    const void* mat_or_mini = nullptr;
-    size_t      buffer_bytes = 0u;
-
-    constexpr uint32_t T_val() const noexcept { return uint32_t{1u} << t_dim; }
-    constexpr uint8_t sym_bytes_val() const noexcept { return static_cast<uint8_t>(bits >> 3u); }
-    constexpr uint16_t pkt_val() const noexcept { return (bits == 32u) ? uint16_t{128u} : uint16_t{64u}; }
-};
-static_assert(sizeof(UpdateParityTinyMeta) == 32u + sizeof(void*) + sizeof(size_t),
-              "UpdateParityTinyMeta must stay 48 B (64-bit) / 40 B (32-bit)");
-
-static inline uint32_t upd_mini_inv_at(const UpdateParityTinyMeta& meta, uint32_t idx) noexcept {
-    if (meta.bits == 8u) {
-        return static_cast<const uint8_t*>(meta.mat_or_mini)[idx];
-    }
-    if (meta.bits == 16u) {
-        if ((meta.flags & kUpdMini16Tw) != 0u) {
-            const TowerTwiddle& tw = static_cast<const TowerTwiddle*>(meta.mat_or_mini)[idx];
-            return tower_pack(tw.k0, static_cast<uint8_t>(tw.k0 ^ tw.k2));
-        }
-        return static_cast<const uint16_t*>(meta.mat_or_mini)[idx];
-    }
-    return static_cast<const uint32_t*>(meta.mat_or_mini)[idx];
-}
-
-// Pure scalar generator-window evaluator (ind == 0, zero codec calls, zero ShardECModel!).
-static CHEETAH_NOINLINE void eval_update_g_window_pure(const UpdateParityTinyMeta& meta,
-                                                       uint32_t shard_index,
-                                                       uint32_t r0,
-                                                       uint32_t cnt,
-                                                       uint32_t* out_cs) noexcept {
-    const FieldOps f = FieldOps::make(meta.bits, meta.alpha, meta.beta);
-    if ((meta.flags & kUpdDirect) != 0u) {
-        for (uint32_t i = 0u; i < cnt; ++i) {
-            const uint32_t r = r0 + i;
-            if ((meta.flags & kUpdRaid5) != 0u) {
-                out_cs[i] = 1u;
-            } else if ((meta.flags & kUpdRaid6) != 0u) {
-                out_cs[i] = (r == 0u) ? 1u : meta.tf;
-            } else if (meta.bits == 8u && meta.mat_or_mini != nullptr) {
-                out_cs[i] = static_cast<const uint8_t*>(meta.mat_or_mini)[static_cast<size_t>(r) * meta.K];
-            } else if (meta.bits == 16u && meta.mat_or_mini != nullptr) {
-                out_cs[i] = static_cast<const uint16_t*>(meta.mat_or_mini)[static_cast<size_t>(r) * meta.K];
-            } else {
-                const uint32_t xr = meta.K + r;
-                const uint32_t num = f.mul(f.div(xr, meta.K), meta.K ^ shard_index);
-                out_cs[i] = f.div(num, xr ^ shard_index);
-            }
-        }
-        return;
-    }
-    const bool is_hr = (meta.flags & kUpdHighRate) != 0u;
-    const bool has_sp = (meta.flags & kUpdSpill) != 0u;
-    const bool have_mini = (meta.flags & kUpdHaveMini) != 0u;
-    DyadicInterval qd_di{};
-    const uint32_t T_m = meta.T_val();
-    if (has_sp && !have_mini) {
-        qd_di = DyadicInterval::decompose(is_hr ? meta.R : meta.K, T_m);
-    }
-    uint32_t diffs[8]{};
-    uint32_t invs[8]{};
-    uint32_t scr[8]{};
-    uint32_t crs[8]{};
-    uint32_t ars[8]{};
-    for (uint32_t i = 0u; i < cnt; ++i) {
-        const uint32_t r = r0 + i;
-        const uint32_t cr = is_hr ? r : ((!has_sp || r < meta.bulk_r) ? (T_m + r) : (meta.K + (r - meta.bulk_r)));
-        const uint32_t ar = cantor_point(meta.bits, cr);
-        crs[i] = cr;
-        ars[i] = ar;
-        diffs[i] = ar ^ meta.ad;
-    }
-    f.batch_inv(diffs, invs, scr, cnt);
-    for (uint32_t i = 0u; i < cnt; ++i) {
-        const uint32_t r = r0 + i;
-        const uint32_t cr = crs[i];
-        uint32_t rf = 1u;
-        if (!has_sp) {
-            if (!is_hr) {
-                const uint32_t blk = cr / T_m;
-                rf = eval_cantor_s_k(f, meta.t_dim, cantor_point(meta.bits, blk * T_m));
-            }
-        } else if (is_hr) {
-            rf = have_mini ? upd_mini_inv_at(meta, r) : qd_di.eval_cantor(f, r, false);
-        } else if (cr < T_m) {
-            rf = have_mini ? upd_mini_inv_at(meta, cr - meta.K) : f.inv(qd_di.eval_cantor(f, cr, true));
-        } else {
-            const uint32_t qd_r = qd_di.eval_cantor(f, cr, false);
-            rf = f.div(eval_cantor_s_k(f, meta.t_dim, ars[i]), qd_r);
-        }
-        out_cs[i] = f.mul(f.mul(meta.tf, rf), invs[i]);
-    }
-}
-
-static CHEETAH_NOINLINE bool init_update_tiny_from_desc(const ShardECWireDescriptor& desc,
-                                                        uint32_t K,
-                                                        uint32_t R,
-                                                        uint32_t shard_index,
-                                                        bool fill_g,
-                                                        UpdateParityTinyMeta& meta) noexcept {
-    if (!desc.supports_correct || desc.is_midrate_full || desc.has_gl8_conj ||
-        !desc.use_standard_cantor || desc.K != K || desc.R != R) {
-        return false;
-    }
-    meta.bits = desc.field_bits;
-    meta.alpha = desc.tower_alpha;
-    meta.planar_altmap = desc.planar_altmap;
-    meta.beta = desc.tower_beta;
-    meta.shard_index = shard_index;
-    meta.K = K;
-    meta.R = R;
-    const bool is_direct =
-        (desc.family == ShardECFamily::DirectGF8 || desc.family == ShardECFamily::DirectGF16);
-    if (is_direct) {
-        meta.flags = kUpdDirect |
-                     (desc.is_raid5 ? kUpdRaid5 : 0u) |
-                     (desc.is_raid6 ? kUpdRaid6 : 0u);
-        if (desc.is_raid6) {
-            meta.tf = desc.raid6_q_coefs_8 ? desc.raid6_q_coefs_8[shard_index]
-                                           : kGF8Tbl.exp_g3[shard_index];
-        } else if (meta.bits == 8u && desc.direct_parity_mat_8 != nullptr) {
-            meta.mat_or_mini = desc.direct_parity_mat_8 + shard_index;
-        } else if (meta.bits == 16u && desc.direct_parity_mat_16 != nullptr) {
-            meta.mat_or_mini = desc.direct_parity_mat_16 + shard_index;
-        }
-    } else {
-        const uint32_t T = std::max<uint32_t>(1u, desc.T);
-        const uint8_t t_dim = static_cast<uint8_t>(log2_pow2_u32(T));
-        meta.t_dim = t_dim;
-        meta.bulk_r = desc.bulk_r;
-        uint8_t fl = (desc.is_highrate ? kUpdHighRate : 0u) |
-                     (desc.has_spillover ? kUpdSpill : 0u);
-        bool have_mini = false;
-        const void* mini_inv = nullptr;
-        const void* mini_surv = nullptr;
-        bool mini_tw = false;
-        if (desc.use_minilch) {
-            if (meta.bits == 8u && desc.spill_mini_lam_surv_8 && desc.spill_mini_inv_lam_d_8) {
-                have_mini = true;
-                mini_surv = desc.spill_mini_lam_surv_8;
-                mini_inv = desc.spill_mini_inv_lam_d_8;
-            } else if (meta.bits == 16u) {
-                if (desc.spill_mini_lam_surv_16 && desc.spill_mini_inv_lam_d_16) {
-                    have_mini = true;
-                    mini_surv = desc.spill_mini_lam_surv_16;
-                    mini_inv = desc.spill_mini_inv_lam_d_16;
-                } else if (desc.spill_mini_lam_surv_16_tw && desc.spill_mini_inv_lam_d_16_tw) {
-                    have_mini = true;
-                    mini_tw = true;
-                    mini_surv = desc.spill_mini_lam_surv_16_tw;
-                    mini_inv = desc.spill_mini_inv_lam_d_16_tw;
-                }
-            } else if (meta.bits == 32u && desc.spill_mini_lam_surv_32 && desc.spill_mini_inv_lam_d_32) {
-                have_mini = true;
-                mini_surv = desc.spill_mini_lam_surv_32;
-                mini_inv = desc.spill_mini_inv_lam_d_32;
-            }
-        }
-        if (have_mini) fl |= kUpdHaveMini;
-        if (mini_tw) fl |= kUpdMini16Tw;
-        meta.flags = fl;
-        meta.mat_or_mini = mini_inv;
-
-        const FieldOps f = FieldOps::make(meta.bits, meta.alpha, meta.beta);
-        const uint32_t cd = !desc.is_highrate
-                                ? shard_index
-                                : ((!desc.has_spillover || shard_index < desc.bulk_k)
-                                       ? (T + shard_index)
-                                       : (R + (shard_index - desc.bulk_k)));
-        const uint32_t ad = cantor_point(meta.bits, cd);
-        meta.ad = ad;
-        auto mini_surv_at = [&](uint32_t idx) noexcept -> uint32_t {
-            if (meta.bits == 8u) return static_cast<const uint8_t*>(mini_surv)[idx];
-            if (meta.bits == 16u) {
-                if (mini_tw) {
-                    const TowerTwiddle& tw = static_cast<const TowerTwiddle*>(mini_surv)[idx];
-                    return tower_pack(tw.k0, static_cast<uint8_t>(tw.k0 ^ tw.k2));
-                }
-                return static_cast<const uint16_t*>(mini_surv)[idx];
-            }
-            return static_cast<const uint32_t*>(mini_surv)[idx];
-        };
-        if (!desc.has_spillover) {
-            if (desc.is_highrate) {
-                const uint32_t blk = cd / T;
-                meta.tf = eval_cantor_s_k(f, t_dim, cantor_point(meta.bits, blk * T));
-            } else {
-                meta.tf = 1u;
-            }
-        } else {
-            const DyadicInterval qd_di =
-                DyadicInterval::decompose(desc.is_highrate ? R : K, T);
-            if (desc.is_highrate) {
-                if (cd < T) {
-                    meta.tf = have_mini ? mini_surv_at(cd - R)
-                                        : f.inv(qd_di.eval_cantor(f, cd, true));
-                } else {
-                    const uint32_t qd_d = qd_di.eval_cantor(f, cd, false);
-                    meta.tf = f.div(eval_cantor_s_k(f, t_dim, ad), qd_d);
-                }
-            } else {
-                meta.tf = have_mini ? mini_surv_at(shard_index)
-                                    : qd_di.eval_cantor(f, shard_index, false);
-            }
-        }
-    }
-    (void)fill_g;
-    return true;
-}
-
-
-
-static inline void tiny_dispatch_scale_row(const UpdateParityTinyMeta& meta,
-                                           const ShardECKernelTable& kt,
-                                           uint8_t* dst,
-                                           const uint8_t* src,
-                                           size_t len,
-                                           uint32_t c,
-                                           bool xor_acc) noexcept {
-    if (meta.bits == 8u) {
-        kt.scale_gf8(dst, src, len, static_cast<uint8_t>(c), xor_acc);
-    } else if (meta.bits == 16u) {
-        kt.scale_gf16(dst, src, len, static_cast<uint16_t>(c), meta.alpha, meta.planar_altmap, xor_acc);
-    } else {
-        kt.scale_gf32(dst, src, len, c, meta.alpha, meta.beta, xor_acc);
-    }
-}
-
-static inline void tiny_dispatch_scale4_row(const UpdateParityTinyMeta& meta,
-                                            const ShardECKernelTable& kt,
-                                            uint8_t* const* dsts,
-                                            const uint32_t* cs,
-                                            const uint8_t* src,
-                                            size_t len,
-                                            bool xor_acc) noexcept {
-    if (meta.bits == 8u && kt.scale4_gf8 != nullptr) {
-        const uint8_t c8[4] = {
-            static_cast<uint8_t>(cs[0]), static_cast<uint8_t>(cs[1]),
-            static_cast<uint8_t>(cs[2]), static_cast<uint8_t>(cs[3])
-        };
-        kt.scale4_gf8(dsts, c8, 4u, src, len, xor_acc);
-        return;
-    }
-    if (meta.bits == 16u && kt.scale4_gf16 != nullptr) {
-        const uint16_t c16[4] = {
-            static_cast<uint16_t>(cs[0]), static_cast<uint16_t>(cs[1]),
-            static_cast<uint16_t>(cs[2]), static_cast<uint16_t>(cs[3])
-        };
-        kt.scale4_gf16(dsts, c16, 4u, src, len, meta.alpha, meta.planar_altmap, xor_acc);
-        return;
-    }
-    if (meta.bits == 32u && kt.scale4_gf32 != nullptr) {
-        kt.scale4_gf32(dsts, cs, 4u, src, len, meta.alpha, meta.beta, xor_acc);
-        return;
-    }
-    for (uint32_t k = 0u; k < 4u; ++k) {
-        if (cs[k] != 0u) {
-            tiny_dispatch_scale_row(meta, kt, dsts[k], src, len, cs[k], xor_acc);
-        } else if (!xor_acc) {
-            std::memset(dsts[k], 0, len);
-        }
-    }
-}
-
-static inline void tiny_apply_strip_rows_inline(const UpdateParityTinyMeta& meta,
-                                                const ShardECKernelTable& kt,
-                                                uint32_t shard_index,
-                                                void* const* recovery_data,
-                                                size_t off,
-                                                size_t take,
-                                                uint32_t r_lo,
-                                                uint32_t r_hi,
-                                                const uint8_t* delta_buf) noexcept {
-    uint32_t r = r_lo;
-    while (r + 4u <= r_hi) {
-        uint8_t* dsts[4] = {
-            static_cast<uint8_t*>(recovery_data[r + 0u]) + off,
-            static_cast<uint8_t*>(recovery_data[r + 1u]) + off,
-            static_cast<uint8_t*>(recovery_data[r + 2u]) + off,
-            static_cast<uint8_t*>(recovery_data[r + 3u]) + off
-        };
-        uint32_t cs[4];
-        eval_update_g_window_pure(meta, shard_index, r, 4u, cs);
-        tiny_dispatch_scale4_row(meta, kt, dsts, cs, delta_buf, take, /*xor_acc=*/true);
-        r += 4u;
-    }
-    if (r < r_hi) {
-        const uint32_t rem = r_hi - r;
-        uint32_t cs[4]{};
-        eval_update_g_window_pure(meta, shard_index, r, rem, cs);
-        for (uint32_t i = 0u; i < rem; ++i) {
-            if (cs[i] != 0u) {
-                tiny_dispatch_scale_row(meta, kt,
-                                        static_cast<uint8_t*>(recovery_data[r + i]) + off,
-                                        delta_buf, take, cs[i], /*xor_acc=*/true);
-            }
-        }
-    }
-}
-
-
-
-
-
-struct UpdPreflightSlot {
-    const void* old_data;
-    const void* new_data;
-    void* const* recovery_data;
-    size_t buffer_bytes;
-    uint32_t K;
-    uint32_t R;
-    uint32_t shard_index;
-    uint32_t pad0;
-};
-static_assert(sizeof(UpdPreflightSlot) == 16u + 3u * sizeof(void*) + sizeof(size_t),
-              "UpdPreflightSlot must stay 48 B (64-bit) / 32 B (32-bit)");
-
-union UpdSlot56 {
-    UpdPreflightSlot pre;
-    UpdateParityTinyMeta meta;
-    UpdSlot56() noexcept : meta{} {}
-};
-static_assert(sizeof(UpdSlot56) == sizeof(UpdateParityTinyMeta));
-
-static CHEETAH_NOINLINE void query_upd_gran_and_span(const IErasureCodec* codec,
-                                                     size_t& out_gran,
-                                                     overlap::ByteSpan& out_span) noexcept {
-    out_gran = codec->shard_size_granularity();
-    out_span = codec->object_span();
-}
-
-static CHEETAH_NOINLINE CheetahResult preflight_upd_slot(const IErasureCodec* codec,
-                                                         const UpdPreflightSlot* p) noexcept {
-    if (codec == nullptr) return CHEETAH_INVALID_ARGUMENT;
-    size_t gran = 1u;
-    overlap::ByteSpan c_span{};
-    query_upd_gran_and_span(codec, gran, c_span);
-    return validate_update_parity_delta_args(
-        gran, c_span, p->K, p->R, p->shard_index, p->buffer_bytes,
-        p->old_data, p->new_data, p->recovery_data);
-}
-
-static CHEETAH_NOINLINE bool init_update_tiny_from_slot_pure(const ShardECWireDescriptor& desc,
-                                                             UpdSlot56* s) noexcept {
-    const uint32_t K = s->pre.K;
-    const uint32_t R = s->pre.R;
-    const uint32_t si = s->pre.shard_index;
-    const size_t buf_bytes = s->pre.buffer_bytes;
-    s->meta = UpdateParityTinyMeta{};
-    if (!init_update_tiny_from_desc(desc, K, R, si, false, s->meta)) return false;
-    s->meta.buffer_bytes = buf_bytes;
-    return true;
-}
-
-static CHEETAH_NOINLINE bool fill_upd_meta_slot(const IErasureCodec* codec,
-                                                UpdSlot56* s) noexcept {
-    const ShardECWireDescriptor desc = codec->describe_shard_ec();
-    return init_update_tiny_from_slot_pure(desc, s);
-}
-
-static CHEETAH_NOINLINE uint32_t eval_single_g_pure(const UpdateParityTinyMeta& m,
-                                                    uint32_t r) noexcept {
-    uint32_t g_rj = 0u;
-    eval_update_g_window_pure(m, m.shard_index, r, 1u, &g_rj);
-    return g_rj;
-}
-
-struct UpdMtDispCtx {
-    const UpdateParityTinyMeta* meta;
-    const ShardECKernelTable* kt;
-    const uint8_t* old_u8;
-    const uint8_t* new_u8;
-    void* const* recovery_data;
-    size_t bulk_bytes;
-    bool by_strip;
-};
-
-static CHEETAH_NOINLINE void exec_upd_mt_worker(const UpdMtDispCtx* c,
-                                                uint32_t tid,
-                                                uint32_t nthr) noexcept {
-    const size_t bulk_bytes = c->bulk_bytes;
-    const size_t num_strips = (bulk_bytes + size_t{127u}) >> 7u;
-    alignas(16) uint8_t delta_buf[128];
-    if (c->by_strip) {
-        const size_t s_lo = (num_strips * tid) / nthr;
-        const size_t s_hi = (num_strips * (tid + 1u)) / nthr;
-        for (size_t si = s_lo; si < s_hi; ++si) {
-            const size_t off = si * size_t{128u};
-            const size_t take = std::min<size_t>(size_t{128u}, bulk_bytes - off);
-            c->kt->mem_xor3(delta_buf, c->old_u8 + off, c->new_u8 + off, take);
-            if (c->kt->or_reduce(delta_buf, take) != 0u) {
-                tiny_apply_strip_rows_inline(*c->meta, *c->kt, c->meta->shard_index,
-                                             c->recovery_data, off, take, 0u, c->meta->R, delta_buf);
-            }
-        }
-        return;
-    }
-    const uint32_t r_lo = static_cast<uint32_t>((static_cast<uint64_t>(c->meta->R) * tid) / nthr);
-    const uint32_t r_hi = static_cast<uint32_t>((static_cast<uint64_t>(c->meta->R) * (tid + 1u)) / nthr);
-    if (r_lo >= r_hi) return;
-    for (size_t off = 0u; off < bulk_bytes; off += size_t{128u}) {
-        const size_t take = std::min<size_t>(size_t{128u}, bulk_bytes - off);
-        c->kt->mem_xor3(delta_buf, c->old_u8 + off, c->new_u8 + off, take);
-        if (c->kt->or_reduce(delta_buf, take) != 0u) {
-            tiny_apply_strip_rows_inline(*c->meta, *c->kt, c->meta->shard_index,
-                                         c->recovery_data, off, take, r_lo, r_hi, delta_buf);
-        }
-    }
-}
-
-static CHEETAH_NOINLINE void dispatch_upd_mt_6reg(const UpdateParityTinyMeta* m,
-                                                  const ShardECKernelTable* kt,
-                                                  const uint8_t* old_u8,
-                                                  const uint8_t* new_u8,
-                                                  void* const* recovery_data,
-                                                  PinnedThreadPool* pool) noexcept {
-    const size_t bulk_bytes = m->buffer_bytes & ~(static_cast<size_t>(m->pkt_val()) - size_t{1u});
-    const uint64_t total_bytes = sat_mul_u64(static_cast<uint64_t>(m->R), bulk_bytes);
-    const uint32_t cap_nt =
-        shard_ec_thread_cap(total_bytes, pool, uint64_t{262144u}, uint64_t{65536u});
-    const size_t num_strips = (bulk_bytes + size_t{127u}) >> 7u;
-    const uint32_t row_nt = std::min<uint32_t>(cap_nt, (m->R + 3u) / 4u);
-    const bool by_strip = (num_strips >= static_cast<size_t>(cap_nt));
-    const UpdMtDispCtx dc{m, kt, old_u8, new_u8, recovery_data, bulk_bytes, by_strip};
-    struct UpdTask {
-        const UpdMtDispCtx* ctx;
-        void operator()(uint32_t tid, uint32_t nthr, const ThreadContext&) const noexcept {
-            exec_upd_mt_worker(ctx, tid, nthr);
-        }
-    };
-    (void)pool->dispatch_subset(by_strip ? cap_nt : row_nt, UpdTask{&dc});
-}
-
-static CHEETAH_NOINLINE void run_upd_1t_pkt64_5reg(const UpdateParityTinyMeta* m,
-                                                   const ShardECKernelTable* kt,
-                                                   const uint8_t* old_u8,
-                                                   const uint8_t* new_u8,
-                                                   void* const* recovery_data) noexcept {
-    const size_t bulk_bytes = m->buffer_bytes & ~size_t{63u};
-    alignas(16) uint8_t delta_pkt[64];
-    for (size_t off = 0u; off < bulk_bytes; off += size_t{64u}) {
-        kt->mem_xor3(delta_pkt, old_u8 + off, new_u8 + off, size_t{64u});
-        if (kt->or_reduce(delta_pkt, size_t{64u}) != 0u) {
-            tiny_apply_strip_rows_inline(*m, *kt, m->shard_index,
-                                         recovery_data, off, size_t{64u}, 0u, m->R, delta_pkt);
-        }
-    }
-}
-
-static CHEETAH_NOINLINE void run_upd_1t_pkt128_5reg(const UpdateParityTinyMeta* m,
-                                                    const ShardECKernelTable* kt,
-                                                    const uint8_t* old_u8,
-                                                    const uint8_t* new_u8,
-                                                    void* const* recovery_data) noexcept {
-    const size_t bulk_bytes = m->buffer_bytes & ~size_t{127u};
-    const uint8_t alpha = m->alpha;
-    const uint16_t beta = m->beta;
-    const uint32_t R = m->R;
-    for (uint32_t r = 0u; r < R; ++r) {
-        const uint32_t g_rj = eval_single_g_pure(*m, r);
-        if (g_rj == 0u) continue;
-        auto* rec_r = static_cast<uint8_t*>(recovery_data[r]);
-        for (size_t off = 0u; off < bulk_bytes; off += size_t{128u}) {
-            if (std::memcmp(old_u8 + off, new_u8 + off, size_t{128u}) != 0) {
-                kt->scale_gf32(rec_r + off, old_u8 + off, size_t{128u}, g_rj, alpha, beta, true);
-                kt->scale_gf32(rec_r + off, new_u8 + off, size_t{128u}, g_rj, alpha, beta, true);
-            }
-        }
-    }
-}
-
-static CHEETAH_NOINLINE uint8_t classify_upd_exec_mode_pure(const UpdateParityTinyMeta* m,
-                                                            PinnedThreadPool* pool) noexcept {
-    const size_t pkt = m->pkt_val();
-    const size_t bulk_bytes = m->buffer_bytes & ~(pkt - size_t{1u});
-    const uint8_t tail_bit = ((m->buffer_bytes & (pkt - size_t{1u})) != 0u) ? uint8_t{4u} : uint8_t{0u};
-    if (bulk_bytes == 0u) return tail_bit;
-    const uint64_t total_bytes = sat_mul_u64(static_cast<uint64_t>(m->R), bulk_bytes);
-    const uint32_t cap_nt =
-        shard_ec_thread_cap(total_bytes, pool, uint64_t{262144u}, uint64_t{65536u});
-    const size_t num_strips = (bulk_bytes + size_t{127u}) >> 7u;
-    const uint32_t row_nt = std::min<uint32_t>(cap_nt, (m->R + 3u) / 4u);
-    if (cap_nt > 1u && (num_strips >= static_cast<size_t>(cap_nt) || row_nt > 1u)) {
-        return static_cast<uint8_t>(tail_bit | 1u);
-    }
-    return static_cast<uint8_t>(tail_bit | ((pkt == size_t{64u}) ? 2u : 3u));
-}
-
-// Pure ind=0 scalar tail updater (0 indirect calls => 0 edges into BIG_SCC!).
-static CHEETAH_NOINLINE void run_upd_tail_pure_4reg(const UpdateParityTinyMeta* m,
-                                                    const uint8_t* old_u8,
-                                                    const uint8_t* new_u8,
-                                                    void* const* recovery_data) noexcept {
-    const size_t pkt = m->pkt_val();
-    const size_t bulk_bytes = m->buffer_bytes & ~(pkt - size_t{1u});
-    const size_t tail_bytes = m->buffer_bytes - bulk_bytes;
-#if defined(__aarch64__) || defined(_M_ARM64)
-    // Work directly on compact wire planes. A GF32 tail longer than 64 B
-    // has a full quarter-plane packet followed by a shorter four-plane packet.
-    const uint8_t* a = old_u8 + bulk_bytes;
-    const uint8_t* b = new_u8 + bulk_bytes;
-    if (std::memcmp(a, b, tail_bytes) == 0) return;
-    const FieldOps f = FieldOps::make(m->bits, m->alpha, m->beta);
-    for (uint32_t r = 0; r < m->R; ++r) {
-        const uint32_t g = eval_single_g_pure(*m, r);
-        if (g == 0u) continue;
-        auto* dst = static_cast<uint8_t*>(recovery_data[r]) + bulk_bytes;
-        if (m->bits == 8u) {
-            for (size_t k = 0; k < tail_bytes; ++k) {
-                dst[k] ^= gf256_mul(static_cast<uint8_t>(a[k] ^ b[k]), static_cast<uint8_t>(g));
-            }
-        } else if (m->bits == 16u) {
-            const size_t step = m->planar_altmap ? 1u : 2u;
-            const size_t hi = m->planar_altmap ? tail_bytes / 2u : 1u;
-            for (size_t i = 0; i < tail_bytes / 2u; ++i) {
-                const size_t k = i * step;
-                const uint16_t v = tower_pack(a[k] ^ b[k], a[k + hi] ^ b[k + hi]);
-                const uint16_t p = tower_mul(v, static_cast<uint16_t>(g), f.alpha);
-                dst[k] ^= tower_lo(p);
-                dst[k + hi] ^= tower_hi(p);
-            }
-        } else {
-            for (size_t off = 0; off < tail_bytes; off += 64u) {
-                const size_t h = std::min<size_t>(64u, tail_bytes - off) / 4u;
-                for (size_t k = off; k < off + h; ++k) {
-                    uint32_t v = 0;
-                    for (unsigned plane = 0; plane < 4; ++plane) {
-                        const size_t j = k + plane * h;
-                        v |= static_cast<uint32_t>(a[j] ^ b[j]) << (plane * 8u);
-                    }
-                    const uint32_t p = tower32_mul(v, g, f.alpha, f.beta);
-                    for (unsigned plane = 0; plane < 4; ++plane) {
-                        dst[k + plane * h] ^= static_cast<uint8_t>(p >> (plane * 8u));
-                    }
-                }
-            }
-        }
-    }
-#else
-    const ShardTailLayout tl = make_shard_tail_layout(
-        tail_bytes, m->sym_bytes_val(), static_cast<uint8_t>(pkt), m->planar_altmap);
-    alignas(16) uint8_t base_delta[128];
-    alignas(16) uint8_t scaled_pkt[128];
-    stage_tail_in(base_delta, old_u8 + bulk_bytes, tl);
-    stage_tail_in(scaled_pkt, new_u8 + bulk_bytes, tl);
-    uint64_t any = 0u;
-    for (size_t i = 0u; i < pkt; ++i) {
-        base_delta[i] ^= scaled_pkt[i];
-        any |= base_delta[i];
-    }
-    if (any == 0u) return;
-    const FieldOps f = FieldOps::make(m->bits, m->alpha, m->beta);
-    for (uint32_t r = 0u; r < m->R; ++r) {
-        const uint32_t g_rj = eval_single_g_pure(*m, r);
-        if (g_rj == 0u) continue;
-        if (m->bits == 8u) {
-            for (size_t k = 0u; k < 64u; ++k) {
-                scaled_pkt[k] = static_cast<uint8_t>(f.mul(base_delta[k], g_rj));
-            }
-        } else if (m->bits == 16u) {
-            if (m->planar_altmap) {
-                for (size_t k = 0u; k < 32u; ++k) {
-                    const uint32_t v = tower_pack(base_delta[k], base_delta[32u + k]);
-                    const uint32_t p = f.mul(v, g_rj);
-                    scaled_pkt[k] = tower_lo(static_cast<uint16_t>(p));
-                    scaled_pkt[32u + k] = tower_hi(static_cast<uint16_t>(p));
-                }
-            } else {
-                for (size_t k = 0u; k < 32u; ++k) {
-                    const uint32_t v = tower_pack(base_delta[2u * k], base_delta[2u * k + 1u]);
-                    const uint32_t p = f.mul(v, g_rj);
-                    scaled_pkt[2u * k] = tower_lo(static_cast<uint16_t>(p));
-                    scaled_pkt[2u * k + 1u] = tower_hi(static_cast<uint16_t>(p));
-                }
-            }
-        } else {
-            for (size_t k = 0u; k < 32u; ++k) {
-                const uint32_t v = static_cast<uint32_t>(base_delta[k]) |
-                                   (static_cast<uint32_t>(base_delta[32u + k]) << 8u) |
-                                   (static_cast<uint32_t>(base_delta[64u + k]) << 16u) |
-                                   (static_cast<uint32_t>(base_delta[96u + k]) << 24u);
-                const uint32_t p = f.mul(v, g_rj);
-                scaled_pkt[k] = static_cast<uint8_t>(p & 0xFFu);
-                scaled_pkt[32u + k] = static_cast<uint8_t>((p >> 8u) & 0xFFu);
-                scaled_pkt[64u + k] = static_cast<uint8_t>((p >> 16u) & 0xFFu);
-                scaled_pkt[96u + k] = static_cast<uint8_t>((p >> 24u) & 0xFFu);
-            }
-        }
-        xor_tail_out(static_cast<uint8_t*>(recovery_data[r]) + bulk_bytes, scaled_pkt, tl);
-    }
-#endif
-}
-
-CheetahResult update_parity_delta(const IErasureCodec* codec,
-                                  uint32_t K,
-                                  uint32_t R,
-                                  CheetahCpuIsa resolved_isa,
-                                  uint32_t shard_index,
-                                  size_t buffer_bytes,
-                                  const void* old_data,
-                                  const void* new_data,
-                                  void* const* recovery_data,
-                                  PinnedThreadPool* pool) noexcept {
-    UpdSlot56 slot{};
-    slot.pre = UpdPreflightSlot{
-        old_data, new_data, recovery_data, buffer_bytes, K, R, shard_index, 0u
-    };
-    if (const CheetahResult vrc = preflight_upd_slot(codec, &slot.pre); vrc != CHEETAH_SUCCESS) {
-        return vrc;
-    }
-    if (!fill_upd_meta_slot(codec, &slot)) {
-        return CHEETAH_UNSUPPORTED;
-    }
-    if (old_data == new_data) {
-        return CHEETAH_SUCCESS;
-    }
-    const uint8_t mflags = classify_upd_exec_mode_pure(&slot.meta, pool);
-    const uint8_t mode = static_cast<uint8_t>(mflags & 3u);
-    const ShardECKernelTable& kt = get_shard_ec_kernels(static_cast<uint32_t>(resolved_isa));
-    const auto* old_u8 = static_cast<const uint8_t*>(old_data);
-    const auto* new_u8 = static_cast<const uint8_t*>(new_data);
-    if (mode == 1u) {
-        dispatch_upd_mt_6reg(&slot.meta, &kt, old_u8, new_u8, recovery_data, pool);
-    } else if (mode == 2u) {
-        run_upd_1t_pkt64_5reg(&slot.meta, &kt, old_u8, new_u8, recovery_data);
-    } else if (mode == 3u) {
-        run_upd_1t_pkt128_5reg(&slot.meta, &kt, old_u8, new_u8, recovery_data);
-    }
-    if ((mflags & 4u) != 0u) {
-        run_upd_tail_pure_4reg(&slot.meta, old_u8, new_u8, recovery_data);
-    }
-    return CHEETAH_SUCCESS;
-}
-
 
 }  // namespace cheetah_core::shard_ec
 

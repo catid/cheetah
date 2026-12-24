@@ -3437,6 +3437,42 @@ CHEETAH_NOINLINE uint32_t bm_dot_gf32_avx512(const uint32_t* a,
         q21 = _mm512_xor_si512(q21, _mm512_gf2p8mul_epi8(u1, v1));
         q22 = _mm512_xor_si512(q22, _mm512_gf2p8mul_epi8(_mm512_xor_si512(u0, u1), _mm512_xor_si512(v0, v1)));
     }
+    if (i < n) {
+        const uint64_t rmask = (uint64_t{1} << (n - i)) - uint64_t{1};
+        const __mmask16 m0 = static_cast<__mmask16>(rmask);
+        const __mmask16 m1 = static_cast<__mmask16>(rmask >> 16u);
+        const __mmask16 m2 = static_cast<__mmask16>(rmask >> 32u);
+        const __mmask16 m3 = static_cast<__mmask16>(rmask >> 48u);
+        __m512i a0 = _mm512_maskz_loadu_epi32(m0, a + i);
+        __m512i a1 = m1 ? _mm512_maskz_loadu_epi32(m1, a + i + 16u) : _mm512_setzero_si512();
+        __m512i a2 = m2 ? _mm512_maskz_loadu_epi32(m2, a + i + 32u) : _mm512_setzero_si512();
+        __m512i a3 = m3 ? _mm512_maskz_loadu_epi32(m3, a + i + 48u) : _mm512_setzero_si512();
+        transpose4x4_u32_512(a0, a1, a2, a3, shuf);
+        a0 = iso512(a0);
+        a1 = iso512(a1);
+        a2 = iso512(a2);
+        a3 = iso512(a3);
+        __m512i b0 = _mm512_maskz_loadu_epi32(m0, b + i);
+        __m512i b1 = m1 ? _mm512_maskz_loadu_epi32(m1, b + i + 16u) : _mm512_setzero_si512();
+        __m512i b2 = m2 ? _mm512_maskz_loadu_epi32(m2, b + i + 32u) : _mm512_setzero_si512();
+        __m512i b3 = m3 ? _mm512_maskz_loadu_epi32(m3, b + i + 48u) : _mm512_setzero_si512();
+        transpose4x4_u32_512(b0, b1, b2, b3, shuf);
+        b0 = iso512(b0);
+        b1 = iso512(b1);
+        b2 = iso512(b2);
+        b3 = iso512(b3);
+        q00 = _mm512_xor_si512(q00, _mm512_gf2p8mul_epi8(a0, b0));
+        q01 = _mm512_xor_si512(q01, _mm512_gf2p8mul_epi8(a1, b1));
+        q02 = _mm512_xor_si512(q02, _mm512_gf2p8mul_epi8(_mm512_xor_si512(a0, a1), _mm512_xor_si512(b0, b1)));
+        q10 = _mm512_xor_si512(q10, _mm512_gf2p8mul_epi8(a2, b2));
+        q11 = _mm512_xor_si512(q11, _mm512_gf2p8mul_epi8(a3, b3));
+        q12 = _mm512_xor_si512(q12, _mm512_gf2p8mul_epi8(_mm512_xor_si512(a2, a3), _mm512_xor_si512(b2, b3)));
+        const __m512i u0 = _mm512_xor_si512(a0, a2), u1 = _mm512_xor_si512(a1, a3);
+        const __m512i v0 = _mm512_xor_si512(b0, b2), v1 = _mm512_xor_si512(b1, b3);
+        q20 = _mm512_xor_si512(q20, _mm512_gf2p8mul_epi8(u0, v0));
+        q21 = _mm512_xor_si512(q21, _mm512_gf2p8mul_epi8(u1, v1));
+        q22 = _mm512_xor_si512(q22, _mm512_gf2p8mul_epi8(_mm512_xor_si512(u0, u1), _mm512_xor_si512(v0, v1)));
+    }
     const auto fold16 = [alpha](uint8_t r0, uint8_t r1, uint8_t r2) noexcept -> uint16_t {
         return static_cast<uint16_t>(
             static_cast<uint8_t>(r0 ^ s_gf8_mul(alpha, r1)) |
@@ -3445,13 +3481,8 @@ CHEETAH_NOINLINE uint32_t bm_dot_gf32_avx512(const uint32_t* a,
     const uint16_t q_lo = fold16(t_iso(h_xor_u8_512(q00)), t_iso(h_xor_u8_512(q01)), t_iso(h_xor_u8_512(q02)));
     const uint16_t q_hi = fold16(t_iso(h_xor_u8_512(q10)), t_iso(h_xor_u8_512(q11)), t_iso(h_xor_u8_512(q12)));
     const uint16_t q_sm = fold16(t_iso(h_xor_u8_512(q20)), t_iso(h_xor_u8_512(q21)), t_iso(h_xor_u8_512(q22)));
-    uint32_t res = static_cast<uint32_t>(static_cast<uint16_t>(q_lo ^ s_gf16_mul(beta, q_hi, alpha))) |
-                   (static_cast<uint32_t>(static_cast<uint16_t>(q_lo ^ q_sm)) << 16u);
-    for (; i < n; ++i) {
-        CHEETAH_ASM_KEEP("+r"(i));
-        res ^= s_gf32_mul(a[i], b[i], alpha, beta);
-    }
-    return res;
+    return static_cast<uint32_t>(static_cast<uint16_t>(q_lo ^ s_gf16_mul(beta, q_hi, alpha))) |
+           (static_cast<uint32_t>(static_cast<uint16_t>(q_lo ^ q_sm)) << 16u);
 }
 
 CHEETAH_NOINLINE void bm_axpy_gf32_avx512(uint32_t* __restrict dst,
@@ -3942,15 +3973,6 @@ static CHEETAH_FORCE_INLINE void pu_store_packed_gf16_0x20(
     const __m256i o_hi = _mm256_set1_epi64x(static_cast<long long>(kGF256MulMat11D[k1]));
     dst.diag = _mm512_inserti64x4(_mm512_castsi256_si512(d_lo), d_hi, 1);
     dst.off  = _mm512_inserti64x4(_mm512_castsi256_si512(o_lo), o_hi, 1);
-}
-
-[[maybe_unused]] static CHEETAH_FORCE_INLINE void pu_sched_barrier4(
-    __m512i& a, __m512i& b, __m512i& c, __m512i& d) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-    CHEETAH_ASM_KEEP("+v"(a), "+v"(b), "+v"(c), "+v"(d));
-#else
-    (void)a; (void)b; (void)c; (void)d;
-#endif
 }
 
 static CHEETAH_FORCE_INLINE __m512i pu_mul_gf16_512(__m512i x, const PuPackedGf16_512& p) noexcept {

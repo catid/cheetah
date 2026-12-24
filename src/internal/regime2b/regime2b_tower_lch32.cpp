@@ -6612,35 +6612,6 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
-    // Fast GF(2^16) Montgomery batch inversion (1 tower_inv + 3*(n-1) tower_muls, 0 heap!).
-    inline void montgomery_batch_inv16(const uint16_t* __restrict in,
-                                       uint16_t* __restrict out,
-                                       uint32_t n) const noexcept {
-        if (n == 0u) return;
-        if (n == 1u) {
-            out[0] = tower_inv(in[0], alpha);
-            return;
-        }
-        uint16_t pref[1024];
-        if (n <= 1024u) {
-            pref[0] = in[0];
-            for (uint32_t i = 1u; i < n; ++i) {
-                pref[i] = tower_mul(pref[i - 1u], in[i], alpha);
-            }
-            uint16_t inv_acc = tower_inv(pref[n - 1u], alpha);
-            for (uint32_t i = n - 1u; i > 0u; --i) {
-                out[i] = tower_mul(inv_acc, pref[i - 1u], alpha);
-                inv_acc = tower_mul(inv_acc, in[i], alpha);
-            }
-            out[0] = inv_acc;
-            return;
-        }
-        for (uint32_t off = 0u; off < n; off += 1024u) {
-            const uint32_t chunk = std::min<uint32_t>(1024u, n - off);
-            montgomery_batch_inv16(in + off, out + off, chunk);
-        }
-    }
-
     // Closed-form O(e^2) inverse A = B^{-1} in GF(2^32) for column-scaled Cauchy matrix:
     //   B[r][j] = col_scales[j] / (y_pts[r] ^ z_pts[j]),  0 <= r, j < e <= 16.
     void invert_scaled_cauchy_gf32(uint32_t e,

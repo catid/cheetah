@@ -14,6 +14,7 @@
 #include <cstdint>
 
 #include "cheetah/scrub.h"
+#include "cheetah_compiler.hpp"
 #include "core/codec_api.hpp"
 #include "core/topology.hpp"
 
@@ -38,13 +39,13 @@ alignas(64) inline constexpr uint8_t kWitnessRk[4][16] = {
      0x3fu, 0x84u, 0xd5u, 0xb5u, 0xb5u, 0x47u, 0x09u, 0x17u}
 };
 
-inline constexpr void witness_domain_words(uint64_t stripe_id,
-                                           size_t block_idx,
-                                           uint32_t shard_idx,
-                                           size_t block_bytes,
-                                           uint32_t lane,
-                                           uint64_t& out_lo,
-                                           uint64_t& out_hi) noexcept {
+CHEETAH_FORCE_INLINE constexpr void witness_domain_words(uint64_t stripe_id,
+                                                         size_t block_idx,
+                                                         uint32_t shard_idx,
+                                                         size_t block_bytes,
+                                                         uint32_t lane,
+                                                         uint64_t& out_lo,
+                                                         uint64_t& out_hi) noexcept {
     out_lo = stripe_id ^
              (static_cast<uint64_t>(shard_idx) * 0x9E3779B97F4A7C15ULL) ^
              (static_cast<uint64_t>(lane) * 0xD1B54A32D192ED03ULL);
@@ -68,6 +69,13 @@ struct PlanScrubView {
 
 bool scrub_inspect_plan(const CheetahPlan* plan, PlanScrubView& out) noexcept;
 bool scrub_plan_overlaps(const CheetahPlan* plan, cheetah_core::overlap::ByteSpan span) noexcept;
+cheetah_core::CodecStatus scrub_decode_block(const cheetah_core::IErasureCodec* codec,
+                                             uint8_t* const* dec_ptrs,
+                                             const uint8_t* mask,
+                                             size_t block_bytes,
+                                             uint8_t* op_ws,
+                                             size_t decode_ws_bytes,
+                                             cheetah_core::PinnedThreadPool* pool) noexcept;
 
 struct ScrubPoolLease {
     void* leased_slot = nullptr;
@@ -79,8 +87,8 @@ struct ScrubPoolLease {
     ScrubPoolLease& operator=(const ScrubPoolLease&) = delete;
 };
 
-/* Runtime capability selector + whitebox per-ISA entry points for differential testing. */
-WitnessIsa detect_best_witness_isa() noexcept;
+/* Runtime capability selector (capped by plan's resolved_isa) + whitebox per-ISA entry points. */
+WitnessIsa detect_best_witness_isa(CheetahCpuIsa plan_isa = CHEETAH_ISA_AUTO) noexcept;
 bool witness_isa_is_available(WitnessIsa isa) noexcept;
 
 void compute_witness_blocks_for_isa(WitnessIsa isa,
@@ -92,42 +100,51 @@ void compute_witness_blocks_for_isa(WitnessIsa isa,
                                     size_t block_bytes,
                                     CheetahWitness128* out_tags) noexcept;
 
+void compute_witness_single_block_for_isa(WitnessIsa isa,
+                                          uint64_t stripe_id,
+                                          uint32_t shard_idx,
+                                          const uint8_t* single_block_ptr,
+                                          size_t block_idx,
+                                          size_t block_bytes,
+                                          CheetahWitness128* out_tag) noexcept;
+
 }  // namespace cheetah_internal::scrub
 
 extern "C" {
 
+/* `data_base` points directly to block `block_lo` (`block_count * block_bytes` contiguous bytes). */
 void cheetah_scrub_witness_blocks_scalar(uint64_t stripe_id,
                                          uint32_t shard_idx,
-                                         const uint8_t* shard_base,
+                                         const uint8_t* data_base,
                                          size_t block_lo,
                                          size_t block_count,
                                          size_t block_bytes,
                                          CheetahWitness128* out_tags) noexcept;
 
-#if defined(CHEETAH_HAS_X86_AESNI)
+#if defined(CHEETAH_HAS_X86_AESNI) && (defined(__x86_64__) || defined(_M_X64))
 void cheetah_scrub_witness_blocks_aesni(uint64_t stripe_id,
                                         uint32_t shard_idx,
-                                        const uint8_t* shard_base,
+                                        const uint8_t* data_base,
                                         size_t block_lo,
                                         size_t block_count,
                                         size_t block_bytes,
                                         CheetahWitness128* out_tags) noexcept;
 #endif
 
-#if defined(CHEETAH_HAS_X86_VAES)
+#if defined(CHEETAH_HAS_X86_VAES) && (defined(__x86_64__) || defined(_M_X64))
 void cheetah_scrub_witness_blocks_vaes(uint64_t stripe_id,
                                        uint32_t shard_idx,
-                                       const uint8_t* shard_base,
+                                       const uint8_t* data_base,
                                        size_t block_lo,
                                        size_t block_count,
                                        size_t block_bytes,
                                        CheetahWitness128* out_tags) noexcept;
 #endif
 
-#if defined(CHEETAH_HAS_ARM64_AES)
+#if defined(CHEETAH_HAS_ARM64_AES) && (defined(__aarch64__) || defined(_M_ARM64))
 void cheetah_scrub_witness_blocks_arm64_aes(uint64_t stripe_id,
                                             uint32_t shard_idx,
-                                            const uint8_t* shard_base,
+                                            const uint8_t* data_base,
                                             size_t block_lo,
                                             size_t block_count,
                                             size_t block_bytes,

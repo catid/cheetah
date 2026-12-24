@@ -455,6 +455,38 @@ async function main() {
     console.log(`  [PASS] Bit-exact wire, recovery, updateParity & Shard-EC parity: ${suite.label}`);
   }
 
+  for (const mod of [simdMod, scalarMod]) {
+    const s = mod.createStripe(6, 3, 512);
+    try {
+      for (let i = 0; i < 6; i++) {
+        const v = s.shardView(i);
+        for (let b = 0; b < 512; b++) v[b] = (i * 41 + b * 17 + 9) & 0xff;
+      }
+      s.encode();
+      const orig0 = new Uint8Array(s.shardView(0));
+      const orig2 = new Uint8Array(s.shardView(2));
+      const tags = s.witnessGenerate(0x123456789abcdef0n, 128);
+      const origTags = new Uint8Array(tags);
+      // Corrupt 2 data shards + 1 tag on block 1 (3 == R culprits, beyond floor(R/2) = 1!)
+      s.shardView(0)[128 + 3] ^= 0x77;
+      s.shardView(2)[128 + 99] ^= 0x33;
+      tags[(7 * 4 + 1) * 16] ^= 0x01;
+      const rep = s.scrubExtents(0x123456789abcdef0n, tags, 0, 128);
+      assert.equal(rep.status, 0);
+      assert.equal(rep.blocksTotal, 4);
+      assert.equal(rep.blocksHealed, 1);
+      assert.equal(rep.uncorrectableBlocks, 0);
+      assert.equal(rep.tagsRegenerated, 1);
+      assert.equal(rep.witnessMode, 1);
+      assert.deepEqual(s.shardView(0), orig0);
+      assert.deepEqual(s.shardView(2), orig2);
+      assert.deepEqual(tags, origTags);
+    } finally {
+      s.destroy();
+    }
+  }
+  console.log("  [PASS] WASM sub-block witnessGenerate & beyond-floor(R/2) scrubExtents (SIMD128 & Scalar)");
+
   runHostileWasmContractSuite(simdMod);
   runHostileWasmContractSuite(scalarMod);
   console.log("  [PASS] Hostile WASM contract suite (allocAligned/createStripe overflow, updateParity OOB/short, s>R numErasures, post-destroy UAF, enum parity)");

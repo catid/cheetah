@@ -401,14 +401,10 @@ static CHEETAH_FORCE_INLINE PlanarVec64 tower_xor_512(PlanarVec64 a, PlanarVec64
 template <TwiddleKind Kind>
 static CHEETAH_FORCE_INLINE PlanarVec64 tower_mul_twiddle_512(
     PlanarVec64 a, __m512i vk0, __m512i vk1, __m512i vk2) noexcept {
-    if constexpr (Kind == TwiddleKind::Zero) {
-        const __m512i z = _mm512_setzero_si512();
-        return PlanarVec64{z, z};
-    } else if constexpr (Kind == TwiddleKind::One) {
-        return a;
-    } else if constexpr (Kind == TwiddleKind::Subfield) {
-        return PlanarVec64{gf256_mul_m512(a.lo, vk0), gf256_mul_m512(a.hi, vk0)};
-    } else if constexpr (Kind == TwiddleKind::ImaginaryUnitW1) {
+    static_assert(Kind != TwiddleKind::Zero && Kind != TwiddleKind::One &&
+                  Kind != TwiddleKind::Subfield && Kind != TwiddleKind::General,
+                  "Zero/One/Subfield/General are handled by dedicated non-template fastpaths");
+    if constexpr (Kind == TwiddleKind::ImaginaryUnitW1) {
         return PlanarVec64{gf256_mul_m512(a.hi, vk1), _mm512_xor_si512(a.lo, a.hi)};
     } else if constexpr (Kind == TwiddleKind::ImaginaryUnitK1) {
         const __m512i s = _mm512_xor_si512(a.lo, a.hi);
@@ -444,17 +440,12 @@ static CHEETAH_FORCE_INLINE PlanarVec64 tower_mul_twiddle_512(
         const __m512i p0 = gf256_mul_m512(a.lo, vk0);
         const __m512i p2 = gf256_mul_m512(s, vk2);
         return PlanarVec64{_mm512_xor_si512(p0, a.hi), _mm512_xor_si512(p0, p2)};
-    } else if constexpr (Kind == TwiddleKind::UnitK2) {
+    } else {
+        static_assert(Kind == TwiddleKind::UnitK2);
         const __m512i s = _mm512_xor_si512(a.lo, a.hi);
         const __m512i p0 = gf256_mul_m512(a.lo, vk0);
         const __m512i p1 = gf256_mul_m512(a.hi, vk1);
         return PlanarVec64{_mm512_xor_si512(p0, p1), _mm512_xor_si512(p0, s)};
-    } else {
-        const __m512i s = _mm512_xor_si512(a.lo, a.hi);
-        const __m512i p0 = gf256_mul_m512(a.lo, vk0);
-        const __m512i p1 = gf256_mul_m512(a.hi, vk1);
-        const __m512i p2 = gf256_mul_m512(s, vk2);
-        return PlanarVec64{_mm512_xor_si512(p0, p1), _mm512_xor_si512(p0, p2)};
     }
 }
 
@@ -4292,7 +4283,6 @@ void tower_r2_fwd_gfni(uint8_t* x, uint8_t* y, const TowerTwiddle& tw,
         case TwiddleKind::UnitK2: tower_r2_fwd_512_k<TwiddleKind::UnitK2>(x, y, tw, bytes); return;
         case TwiddleKind::General:
         default:
-            (void)unroll;
             if (pf_bytes > 0u) tower_r2_fwd_general_512_u2<true>(x, y, tw, bytes, pf_bytes);
             else tower_r2_fwd_general_512_u2<false>(x, y, tw, bytes, 0u);
             return;
@@ -4318,7 +4308,6 @@ void tower_r2_inv_gfni(uint8_t* x, uint8_t* y, const TowerTwiddle& tw,
         case TwiddleKind::UnitK2: tower_r2_inv_512_k<TwiddleKind::UnitK2>(x, y, tw, bytes); return;
         case TwiddleKind::General:
         default:
-            (void)unroll;
             if (pf_bytes > 0u) tower_r2_inv_general_512_u2<true>(x, y, tw, bytes, pf_bytes);
             else tower_r2_inv_general_512_u2<false>(x, y, tw, bytes, 0u);
             return;
@@ -6400,7 +6389,6 @@ static CHEETAH_NOINLINE void bary_accum_4_512_impl(uint8_t* __restrict d0p,
 }
 
 
-template <bool UseNt>
 static CHEETAH_NOINLINE void bary_accum_8_512_impl(uint8_t* const* __restrict dsts_in,
                                                    const uint8_t* const* __restrict srcs,
                                                    const TowerTwiddle* const* __restrict tw8_in,
@@ -6466,23 +6454,16 @@ static CHEETAH_NOINLINE void bary_accum_8_512_impl(uint8_t* const* __restrict ds
         }
         dstp = dst_arr;
         CHEETAH_ASM_KEEP("+r"(dstp));
-        if constexpr (UseNt) {
-            stream_planar_128B(dstp[0] + pos, a0); stream_planar_128B(dstp[1] + pos, a1);
-            stream_planar_128B(dstp[2] + pos, a2); stream_planar_128B(dstp[3] + pos, a3);
-            stream_planar_128B(dstp[4] + pos, a4); stream_planar_128B(dstp[5] + pos, a5);
-            stream_planar_128B(dstp[6] + pos, a6); stream_planar_128B(dstp[7] + pos, a7);
-        } else {
-            store_planar_128B(dstp[0] + pos, a0); store_planar_128B(dstp[1] + pos, a1);
-            store_planar_128B(dstp[2] + pos, a2); store_planar_128B(dstp[3] + pos, a3);
-            store_planar_128B(dstp[4] + pos, a4); store_planar_128B(dstp[5] + pos, a5);
-            store_planar_128B(dstp[6] + pos, a6); store_planar_128B(dstp[7] + pos, a7);
-        }
+        store_planar_128B(dstp[0] + pos, a0); store_planar_128B(dstp[1] + pos, a1);
+        store_planar_128B(dstp[2] + pos, a2); store_planar_128B(dstp[3] + pos, a3);
+        store_planar_128B(dstp[4] + pos, a4); store_planar_128B(dstp[5] + pos, a5);
+        store_planar_128B(dstp[6] + pos, a6); store_planar_128B(dstp[7] + pos, a7);
     }
     if (pos + 64u <= len) {
-        bary_accum_4_512_impl<UseNt>(dst_arr[0] + pos, dst_arr[1] + pos, dst_arr[2] + pos, dst_arr[3] + pos,
+        bary_accum_4_512_impl<false>(dst_arr[0] + pos, dst_arr[1] + pos, dst_arr[2] + pos, dst_arr[3] + pos,
                                      srcs, tw_arr[0], tw_arr[1], tw_arr[2], tw_arr[3],
                                      count, off + pos, 64u, first_batch);
-        bary_accum_4_512_impl<UseNt>(dst_arr[4] + pos, dst_arr[5] + pos, dst_arr[6] + pos, dst_arr[7] + pos,
+        bary_accum_4_512_impl<false>(dst_arr[4] + pos, dst_arr[5] + pos, dst_arr[6] + pos, dst_arr[7] + pos,
                                      srcs, tw_arr[4], tw_arr[5], tw_arr[6], tw_arr[7],
                                      count, off + pos, 64u, first_batch);
     }
@@ -6571,7 +6552,7 @@ void bary_accum_8_gfni(uint8_t* const* __restrict dsts,
                        size_t off,
                        size_t len,
                        bool first_batch) noexcept {
-    bary_accum_8_512_impl<false>(dsts, srcs, tw8, count, off, len, first_batch);
+    bary_accum_8_512_impl(dsts, srcs, tw8, count, off, len, first_batch);
 }
 
 // ============================================================================

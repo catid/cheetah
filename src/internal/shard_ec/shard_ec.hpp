@@ -53,15 +53,4 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
                                    size_t workspace_bytes,
                                    PinnedThreadPool* pool);
 
-CheetahResult update_parity_delta(const IErasureCodec* codec,
-                                  uint32_t K,
-                                  uint32_t R,
-                                  CheetahCpuIsa resolved_isa,
-                                  uint32_t shard_index,
-                                  size_t buffer_bytes,
-                                  const void* old_data,
-                                  const void* new_data,
-                                  void* const* recovery_data,
-                                  PinnedThreadPool* pool = nullptr) noexcept;
-
 }  // namespace cheetah_core::shard_ec

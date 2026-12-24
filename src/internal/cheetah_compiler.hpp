@@ -35,6 +35,18 @@
 # endif
 #endif
 
+#if !defined(CHEETAH_NOINLINE_COLD)
+# if defined(__GNUC__) && !defined(__clang__)
+#  define CHEETAH_NOINLINE_COLD __attribute__((noinline, cold, optimize("no-tree-vectorize")))
+# elif defined(__clang__)
+#  define CHEETAH_NOINLINE_COLD __attribute__((noinline, cold))
+# elif defined(_MSC_VER)
+#  define CHEETAH_NOINLINE_COLD __declspec(noinline)
+# else
+#  define CHEETAH_NOINLINE_COLD
+# endif
+#endif
+
 // Register-pressure / LICM scheduling barrier for GCC/Clang AVX2+GFNI inner loops.
 // 64-bit MSVC forbids inline asm; no-op there.
 #if !defined(CHEETAH_ASM_KEEP)

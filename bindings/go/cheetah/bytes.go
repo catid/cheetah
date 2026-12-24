@@ -2,6 +2,7 @@ package cheetah
 
 /*
 #include "cheetah.h"
+#include "cheetah/scrub.h"
 #include <stdlib.h>
 */
 import "C"
@@ -750,4 +751,146 @@ func (p *Plan) UpdateParityBytes(updates []ParityUpdate, parity [][]byte, scratc
 		wsLen,
 	)
 	return checkResult(rc, "cheetah_plan_update_parity")
+}
+
+
+// WitnessGenerateBytes computes 128-bit domain-separated sub-block witness tags over Go [][]byte slices.
+func (p *Plan) WitnessGenerateBytes(stripeID uint64, blockBytes int, shards [][]byte, outTags []Witness128, scratch *Scratch) error {
+	if p == nil || p.state == nil {
+		return fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
+	}
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
+		return fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
+	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
+	n := int(p.state.k + p.state.r)
+	if len(shards) != n {
+		return fmt.Errorf("shards len %d != %d: %w", len(shards), n, ErrInvalidCounts)
+	}
+	shardBytes := len(shards[0])
+	totalTags, err := p.validateScrubTotalTagsLocked(shardBytes, blockBytes)
+	if err != nil {
+		return err
+	}
+	for i := 1; i < n; i++ {
+		if len(shards[i]) != shardBytes {
+			return fmt.Errorf("shards[%d] len %d != %d: %w", i, len(shards[i]), shardBytes, ErrInvalidSize)
+		}
+	}
+	if len(outTags) < totalTags {
+		return fmt.Errorf("outTags len %d < %d: %w", len(outTags), totalTags, ErrInvalidSize)
+	}
+	shPtrs, shRaw, err := st.ensurePtrsALocked(n)
+	if err != nil {
+		return err
+	}
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	for i := 0; i < n; i++ {
+		shPtrs[i] = pinByteSlice(&pin, shards[i])
+	}
+	tagPtr := (*C.CheetahWitness128)(unsafe.Pointer(unsafe.SliceData(outTags)))
+	pin.Pin(tagPtr)
+
+	rc := C.cheetah_plan_witness_generate(
+		p.state.raw,
+		C.uint64_t(stripeID),
+		C.size_t(shardBytes),
+		C.size_t(blockBytes),
+		(*unsafe.Pointer)(shRaw),
+		tagPtr,
+		nil,
+		0,
+	)
+	return checkResult(rc, "cheetah_plan_witness_generate")
+}
+
+// ScrubExtentsBytes audits and heals sub-block silent bit-rot over Go [][]byte slices.
+func (p *Plan) ScrubExtentsBytes(stripeID uint64, blockBytes int, shards [][]byte, tagsInOut []Witness128, flags ScrubFlags, scratch *Scratch) (ScrubReport, error) {
+	if p == nil || p.state == nil {
+		return ScrubReport{}, fmt.Errorf("plan is nil: %w", ErrInvalidArgument)
+	}
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	defer runtime.KeepAlive(p.state)
+	if p.state.raw == nil {
+		return ScrubReport{}, fmt.Errorf("plan is closed: %w", ErrInvalidArgument)
+	}
+	st, isTemp, err := acquireScratch(scratch)
+	if err != nil {
+		return ScrubReport{}, err
+	}
+	defer releaseScratch(st, isTemp)
+	defer runtime.KeepAlive(scratch)
+
+	n := int(p.state.k + p.state.r)
+	if len(shards) != n {
+		return ScrubReport{}, fmt.Errorf("shards len %d != %d: %w", len(shards), n, ErrInvalidCounts)
+	}
+	shardBytes := len(shards[0])
+	totalTags, err := p.validateScrubTotalTagsLocked(shardBytes, blockBytes)
+	if err != nil {
+		return ScrubReport{}, err
+	}
+	for i := 1; i < n; i++ {
+		if len(shards[i]) != shardBytes {
+			return ScrubReport{}, fmt.Errorf("shards[%d] len %d != %d: %w", i, len(shards[i]), shardBytes, ErrInvalidSize)
+		}
+	}
+	if tagsInOut != nil && len(tagsInOut) < totalTags {
+		return ScrubReport{}, fmt.Errorf("tagsInOut len %d < %d: %w", len(tagsInOut), totalTags, ErrInvalidSize)
+	}
+	reqWs, err := p.scrubScratchBytesWithLocked(st, shardBytes, blockBytes, flags)
+	if err != nil {
+		return ScrubReport{}, err
+	}
+	wsPtr, wsLen, err := st.ensureWsLocked(reqWs)
+	if err != nil {
+		return ScrubReport{}, err
+	}
+	shPtrs, shRaw, err := st.ensurePtrsALocked(n)
+	if err != nil {
+		return ScrubReport{}, err
+	}
+	sc, err := st.ensureScalarsLocked()
+	if err != nil {
+		return ScrubReport{}, err
+	}
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	for i := 0; i < n; i++ {
+		shPtrs[i] = pinByteSlice(&pin, shards[i])
+	}
+	var tagPtr *C.CheetahWitness128
+	if tagsInOut != nil {
+		tagPtr = (*C.CheetahWitness128)(unsafe.Pointer(unsafe.SliceData(tagsInOut)))
+		pin.Pin(tagPtr)
+	}
+	sc.scrub_report = C.CheetahScrubReport{}
+	rc := C.cheetah_plan_scrub_extents(
+		p.state.raw,
+		C.uint64_t(stripeID),
+		C.size_t(shardBytes),
+		C.size_t(blockBytes),
+		(*unsafe.Pointer)(shRaw),
+		tagPtr,
+		C.uint32_t(flags),
+		&sc.scrub_report,
+		wsPtr,
+		wsLen,
+	)
+	rep := scrubReportFromC(&sc.scrub_report)
+	if err := checkResult(rc, "cheetah_plan_scrub_extents"); err != nil {
+		return rep, err
+	}
+	return rep, nil
 }

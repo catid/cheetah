@@ -38,6 +38,9 @@ HAS_SHARD_EC: bool = bool(_c.CHEETAH_HAS_SHARD_EC)
 MAX_SHARDS: int = int(_c.CHEETAH_MAX_SHARDS)
 ALIGNMENT: int = int(_c.CHEETAH_ALIGNMENT)
 SPIN_HOLD_OFF: int = int(_c.CHEETAH_SPIN_HOLD_OFF)
+SCRUB_DEFAULT_BLOCK_BYTES: int = int(_c.CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES)
+SCRUB_MIN_BLOCK_BYTES: int = int(_c.CHEETAH_SCRUB_MIN_BLOCK_BYTES)
+SCRUB_MAX_BLOCK_BYTES: int = int(_c.CHEETAH_SCRUB_MAX_BLOCK_BYTES)
 
 WritableBuffer = Union[bytearray, memoryview, AlignedBuffer, mmap, array, PickleBuffer]
 ReadableBuffer = Union[bytes, WritableBuffer]
@@ -121,6 +124,30 @@ class CorrectFlags(IntFlag):
     ALL = int(_c.CHEETAH_CORRECT_ALL)
     COLLABORATIVE_IRS = int(_c.CHEETAH_CORRECT_COLLABORATIVE_IRS)
     PREVALIDATED = int(_c.CHEETAH_FLAG_PREVALIDATED)
+
+
+class ScrubFlags(IntFlag):
+    """Flags for ``Plan.scrub_extents`` / ``Plan.scrub_scratch_bytes`` (``cheetah/scrub.h``)."""
+
+    NONE = 0
+    VERIFY_ONLY = int(_c.CHEETAH_SCRUB_VERIFY_ONLY)
+    DATA_ONLY = int(_c.CHEETAH_SCRUB_DATA_ONLY)
+    ALLOW_UNVERIFIED_R_PROMOTION = int(_c.CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION)
+
+
+@dataclass(frozen=True)
+class ScrubReport:
+    """Result of ``Plan.scrub_extents()`` (``CheetahScrubReport`` in ``cheetah/scrub.h``)."""
+
+    blocks_total: int
+    blocks_verified_clean: int
+    blocks_healed: int
+    tags_regenerated: int
+    uncorrectable_blocks: int
+    bytes_rewritten: int
+    culprit_shard_mask_lo: int
+    culprit_shard_count: int
+    witness_mode: int
 
 
 @dataclass(frozen=True)
@@ -693,6 +720,62 @@ class Plan:
             raise _invalid_arg_error("updates must be a sequence of update descriptors")
         self._plan.update_parity(updates, parity_shards, _unwrap_ws(workspace))
 
+    def scrub_scratch_bytes(
+        self,
+        shard_bytes: int,
+        *,
+        block_bytes: int = 0,
+        flags: Union[ScrubFlags, int] = ScrubFlags.NONE,
+    ) -> int:
+        """Return exact scratch workspace bytes required by :meth:`scrub_extents`."""
+        return int(self._plan.scrub_scratch_bytes(shard_bytes, block_bytes, int(flags)))
+
+    def witness_generate(
+        self,
+        stripe_id: int,
+        shards: Sequence[ReadableBuffer],
+        *,
+        block_bytes: int = 0,
+        out_tags: Optional[WritableBuffer] = None,
+        workspace: Optional[Union[WritableBuffer, Scratch]] = None,
+    ) -> Optional[bytes]:
+        """Generate 128-bit domain-separated sub-block witness tags across all ``K + R`` shards."""
+        if isinstance(shards, _NON_SEQ_UPDATE_TYPES):
+            raise _invalid_arg_error("shards must be a sequence of buffers")
+        return self._plan.witness_generate(
+            stripe_id, shards, block_bytes, out_tags, _unwrap_ws(workspace)
+        )
+
+    def scrub_extents(
+        self,
+        stripe_id: int,
+        shards: Sequence[Union[ReadableBuffer, WritableBuffer]],
+        tags_inout: Optional[Union[ReadableBuffer, WritableBuffer]] = None,
+        *,
+        block_bytes: int = 0,
+        flags: Union[ScrubFlags, int] = ScrubFlags.NONE,
+        workspace: Optional[Union[WritableBuffer, Scratch]] = None,
+    ) -> ScrubReport:
+        """Scrub and heal sub-block silent bit-rot across all ``K + R`` shards."""
+        if isinstance(shards, _NON_SEQ_UPDATE_TYPES):
+            raise _invalid_arg_error("shards must be a sequence of buffers")
+        tot, clean, healed, regen, uncorr, rewritten, mask_lo, c_cnt, w_mode = (
+            self._plan.scrub_extents(
+                stripe_id, shards, tags_inout, block_bytes, int(flags), _unwrap_ws(workspace)
+            )
+        )
+        return ScrubReport(
+            blocks_total=int(tot),
+            blocks_verified_clean=int(clean),
+            blocks_healed=int(healed),
+            tags_regenerated=int(regen),
+            uncorrectable_blocks=int(uncorr),
+            bytes_rewritten=int(rewritten),
+            culprit_shard_mask_lo=int(mask_lo),
+            culprit_shard_count=int(c_cnt),
+            witness_mode=int(w_mode),
+        )
+
     def __repr__(self) -> str:
         if getattr(self, "_plan", None) is None:
             return "Plan(<uninitialized>)"
@@ -715,6 +798,9 @@ __all__ = [
     "MAX_SHARDS",
     "ALIGNMENT",
     "SPIN_HOLD_OFF",
+    "SCRUB_DEFAULT_BLOCK_BYTES",
+    "SCRUB_MIN_BLOCK_BYTES",
+    "SCRUB_MAX_BLOCK_BYTES",
     "ReadableBuffer",
     "WritableBuffer",
     "Result",
@@ -724,6 +810,8 @@ __all__ = [
     "OpMask",
     "RecoverFlags",
     "CorrectFlags",
+    "ScrubFlags",
+    "ScrubReport",
     "ParityUpdate",
     "ErrorReport",
     "AlignedBuffer",

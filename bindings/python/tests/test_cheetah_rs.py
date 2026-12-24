@@ -2149,3 +2149,43 @@ def test_scratch_for_plan_ignores_max_updates_without_update_op():
         cheetah.Scratch.for_plan(plan, 64, op_mask=cheetah.OpMask.ENCODE, max_updates=-1)
     with pytest.raises(TypeError):
         cheetah.Scratch.for_plan(plan, 64, op_mask=cheetah.OpMask.ENCODE, max_updates=True)  # type: ignore[arg-type]
+
+
+
+def test_recover_zero_copy_intact_bytes_and_subblock_scrub():
+    plan = cheetah.Plan(6, 3)
+    s = 512
+    blk = 128
+    data = [bytes(((i * 31 + b * 11 + 5) & 0xFF) for b in range(s)) for i in range(6)]
+    parity = plan.encode(data)
+
+    # CH-OPT-07: intact immutable bytes objects are returned zero-copy via Py_INCREF
+    degraded = [None, data[1], None, data[3], data[4], data[5], parity[0], parity[1], None]
+    rec = plan.recover(degraded)
+    assert rec == data
+    assert rec[1] is data[1]
+    assert rec[3] is data[3]
+    assert rec[4] is data[4]
+    assert rec[5] is data[5]
+
+    # CH-BUG-11: witness_generate + beyond-floor(R/2) Mode A scrub_extents
+    all_orig = [*data, *parity]
+    tags_raw = plan.witness_generate(0xFEEDFACE12345678, all_orig, block_bytes=blk)
+    assert isinstance(tags_raw, bytes) and len(tags_raw) == 9 * (s // blk) * 16
+    shards_mut = [bytearray(x) for x in all_orig]
+    tags_mut = bytearray(tags_raw)
+    # Corrupt 2 data shards + 1 tag on block 2 (3 == R culprits > floor(R/2) = 1)
+    shards_mut[0][2 * blk + 9] ^= 0xAA
+    shards_mut[4][2 * blk + 77] ^= 0x55
+    tags_mut[(8 * (s // blk) + 2) * 16] ^= 0x01
+    ws = cheetah.AlignedBuffer(plan.scrub_scratch_bytes(s, block_bytes=blk))
+    rep = plan.scrub_extents(
+        0xFEEDFACE12345678, shards_mut, tags_mut, block_bytes=blk, workspace=ws
+    )
+    assert rep.blocks_total == s // blk
+    assert rep.blocks_healed == 1
+    assert rep.uncorrectable_blocks == 0
+    assert rep.tags_regenerated == 1
+    assert rep.witness_mode == 1
+    assert [bytes(x) for x in shards_mut] == all_orig
+    assert bytes(tags_mut) == tags_raw

@@ -46,8 +46,6 @@ uint32_t evaluate_arm64_isa_caps(const Arm64HwcapFeatures& f,
                                  bool compiled_arm64_sve2) noexcept;
 bool arm64_has_pmull() noexcept;
 bool arm64_has_aes() noexcept;
-bool arm64_has_dotprod() noexcept;
-bool arm64_has_i8mm() noexcept;
 bool arm64_has_sha3() noexcept;
 bool arm64_has_sve2() noexcept;
 bool x86_has_aesni() noexcept;

@@ -8,11 +8,13 @@
       - Uses `_mm512_extracti32x4_epi32` (AVX512F) so `-mno-avx512dq` compiles cleanly.
 */
 
+#include "scrub/scrub_kernels.hpp"
+
+#if defined(__x86_64__) || defined(_M_X64)
+
 #if !defined(CHEETAH_ALLOW_AVX512_LEAF)
 # error "scrub_kernels_vaes.cpp must only be compiled as an isolated AVX-512+VAES leaf TU"
 #endif
-
-#include "scrub/scrub_kernels.hpp"
 
 #include <immintrin.h>
 
@@ -24,32 +26,18 @@ namespace {
 # define SCRUB_VAES_INLINE __forceinline
 #endif
 
-SCRUB_VAES_INLINE void domain_words_vaes(uint64_t stripe_id,
-                                         size_t block_idx,
-                                         uint32_t shard_idx,
-                                         size_t block_bytes,
-                                         uint32_t lane,
-                                         uint64_t& out_lo,
-                                         uint64_t& out_hi) noexcept {
-    out_lo = stripe_id ^
-             (static_cast<uint64_t>(shard_idx) * 0x9E3779B97F4A7C15ULL) ^
-             (static_cast<uint64_t>(lane) * 0xD1B54A32D192ED03ULL);
-    out_hi = static_cast<uint64_t>(block_idx) ^
-             (static_cast<uint64_t>(block_bytes) << 32u) ^
-             (static_cast<uint64_t>(lane ^ 5u) * 0x94D049BB133111EBULL);
-}
-
 SCRUB_VAES_INLINE __m512i make_domain_zmm(uint64_t stripe_id,
                                           size_t block_idx,
                                           uint32_t shard_idx,
                                           size_t block_bytes,
                                           __m512i rk0_512,
                                           __m512i rk1_512) noexcept {
+    using cheetah_internal::scrub::witness_domain_words;
     uint64_t lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
-    domain_words_vaes(stripe_id, block_idx, shard_idx, block_bytes, 0u, lo0, hi0);
-    domain_words_vaes(stripe_id, block_idx, shard_idx, block_bytes, 1u, lo1, hi1);
-    domain_words_vaes(stripe_id, block_idx, shard_idx, block_bytes, 2u, lo2, hi2);
-    domain_words_vaes(stripe_id, block_idx, shard_idx, block_bytes, 3u, lo3, hi3);
+    witness_domain_words(stripe_id, block_idx, shard_idx, block_bytes, 0u, lo0, hi0);
+    witness_domain_words(stripe_id, block_idx, shard_idx, block_bytes, 1u, lo1, hi1);
+    witness_domain_words(stripe_id, block_idx, shard_idx, block_bytes, 2u, lo2, hi2);
+    witness_domain_words(stripe_id, block_idx, shard_idx, block_bytes, 3u, lo3, hi3);
     const __m512i dom = _mm512_set_epi64(
         static_cast<long long>(hi3), static_cast<long long>(lo3),
         static_cast<long long>(hi2), static_cast<long long>(lo2),
@@ -80,7 +68,7 @@ SCRUB_VAES_INLINE void fold_zmm_to_tag(__m512i z,
 
 extern "C" void cheetah_scrub_witness_blocks_vaes(uint64_t stripe_id,
                                                   uint32_t shard_idx,
-                                                  const uint8_t* shard_base,
+                                                  const uint8_t* data_base,
                                                   size_t block_lo,
                                                   size_t block_count,
                                                   size_t block_bytes,
@@ -98,10 +86,10 @@ extern "C" void cheetah_scrub_witness_blocks_vaes(uint64_t stripe_id,
     size_t i = 0u;
     for (; i + 4u <= block_count; i += 4u) {
         const size_t b0 = block_lo + i;
-        const uint8_t* p0 = shard_base + (b0 + 0u) * block_bytes;
-        const uint8_t* p1 = shard_base + (b0 + 1u) * block_bytes;
-        const uint8_t* p2 = shard_base + (b0 + 2u) * block_bytes;
-        const uint8_t* p3 = shard_base + (b0 + 3u) * block_bytes;
+        const uint8_t* p0 = data_base + (i + 0u) * block_bytes;
+        const uint8_t* p1 = data_base + (i + 1u) * block_bytes;
+        const uint8_t* p2 = data_base + (i + 2u) * block_bytes;
+        const uint8_t* p3 = data_base + (i + 3u) * block_bytes;
 
         __m512i z0 = make_domain_zmm(stripe_id, b0 + 0u, shard_idx, block_bytes, rk0_512, rk1_512);
         __m512i z1 = make_domain_zmm(stripe_id, b0 + 1u, shard_idx, block_bytes, rk0_512, rk1_512);
@@ -128,7 +116,7 @@ extern "C" void cheetah_scrub_witness_blocks_vaes(uint64_t stripe_id,
 
     for (; i < block_count; ++i) {
         const size_t b = block_lo + i;
-        const uint8_t* p = shard_base + b * block_bytes;
+        const uint8_t* p = data_base + i * block_bytes;
         __m512i z = make_domain_zmm(stripe_id, b, shard_idx, block_bytes, rk0_512, rk1_512);
         for (size_t off = 0u; off < block_bytes; off += 64u) {
             const __m512i m = _mm512_loadu_si512(p + off);
@@ -137,3 +125,5 @@ extern "C" void cheetah_scrub_witness_blocks_vaes(uint64_t stripe_id,
         fold_zmm_to_tag(z, rk0, rk1, rk2, rk3, out_tags[i].bytes);
     }
 }
+
+#endif  // defined(__x86_64__) || defined(_M_X64)

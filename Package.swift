@@ -34,6 +34,8 @@ let package = Package(
                 "src/internal/portable/kernels_neon.cpp",
                 "src/internal/portable/kernels_neon_pmull.cpp",
                 "src/internal/portable/kernels_neon_sha3.cpp",
+                "src/internal/scrub/scrub_kernels_arm64_aes.cpp",
+                "src/internal/scrub/scrub_kernels_aesni.cpp",
             ],
             publicHeadersPath: "include",
             cxxSettings: [
@@ -41,6 +43,8 @@ let package = Package(
                 .headerSearchPath("src/internal"),
                 .define("CHEETAH_SWIFTPM_BUILD", to: "1"),
                 .define("CHEETAH_BASELINE_ARMV80_ONLY", to: "1"),
+                .define("CHEETAH_HAS_ARM64_AES", to: "1"),
+                .define("CHEETAH_HAS_X86_AESNI", to: "1"),
             ]
         ),
     ],

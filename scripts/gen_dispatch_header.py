@@ -30,7 +30,7 @@ HARDWARE_PROFILE = (
     "128 logical CPUs / 64 physical cores / 8 CCDs | cache_mode=warm | objective=harmonic"
 )
 CANONICAL_ENTRY_COUNT = 618
-CANONICAL_TABLE_SHA256 = "21ab1087b7fe83c229da449bfcb4194060cdcc3b0e618b94f28c923af56b5486"
+CANONICAL_TABLE_SHA256 = "e13197f2508eb9322848638bd9ef2381a2c35ec74d3b3cfa838b0228f57e854e"
 FAMILIES: Tuple[str, ...] = ['Baseline_GFNI_Standard', 'Baseline_ISAL', 'Baseline_SplitNibble', 'Regime0_AffineGFNI', 'Regime1_LCH_GF256', 'Regime2B_TowerLCH']
 PINNING_POLICIES: Tuple[str, ...] = ['PhysicalPackedByCcd', 'PhysicalSpreadAcrossCcds', 'SmtPackedByCcd', 'SmtSpreadAcrossCcds']
 PARALLEL_STRATEGIES: Tuple[str, ...] = ['ButterflyParallel', 'Hybrid2DCCD', 'ShardChunkParallel', 'SingleThread']
@@ -940,10 +940,6 @@ def emit_entry_cpp(e: Dict[str, Any]) -> str:
         f"                .is_standard_cantor = {b(bas['is_standard_cantor'])}\n"
         "            }\n"
         "        },\n"
-        f"        .encode_goodput_gbs = {_fmt_float_literal(e['encode_goodput_gbs'])},\n"
-        f"        .decode_goodput_gbs = {_fmt_float_literal(e['decode_goodput_gbs'])},\n"
-        f"        .encode_wire_gbs = {_fmt_float_literal(e['encode_wire_gbs'])},\n"
-        f"        .decode_wire_gbs = {_fmt_float_literal(e['decode_wire_gbs'])},\n"
         f"        .combined_score = {_fmt_float_literal(e['combined_score'])},\n"
         f"        .verified_all_5_patterns = {b(e['verified_all_5_patterns'])},\n"
         f"        .is_overall_best = {b(e['is_overall_best'])}\n"
@@ -998,10 +994,6 @@ struct OptimalDispatchEntry {{
     uint8_t basis_rank = 0;
     PinningPolicy pinning_policy = PinningPolicy::PhysicalPackedByCcd;
     ScheduleConfig schedule{{}};
-    double encode_goodput_gbs = 0.0;
-    double decode_goodput_gbs = 0.0;
-    double encode_wire_gbs = 0.0;
-    double decode_wire_gbs = 0.0;
     double combined_score = 0.0;
     bool verified_all_5_patterns = false;
     bool is_overall_best = false;
@@ -1170,7 +1162,7 @@ constexpr bool validate_dispatch_table() noexcept {{
                 }}
             }}
         }}
-        if (e.encode_goodput_gbs < 0.0 || e.decode_goodput_gbs < 0.0) return false;
+        if (e.combined_score < 0.0) return false;
     }}
     return true;
 }}

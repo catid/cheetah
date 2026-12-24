@@ -455,7 +455,24 @@ if(CHEETAH_ARCH_X86_64)
                 return _mm_cvtsi128_si32(_mm512_castsi512_si128(c));
             }
         " _cheetah_msvc_has_avx512_gfni)
+        check_cxx_source_compiles("
+            #include <immintrin.h>
+            int main() {
+                __m512i a = _mm512_setzero_si512();
+                __m512i b = _mm512_aesenc_epi128(a, a);
+                return _mm_cvtsi128_si32(_mm512_castsi512_si128(b));
+            }
+        " _cheetah_msvc_has_avx512_vaes)
         set(CMAKE_REQUIRED_FLAGS "${_cheetah_saved_req_flags}")
+        check_cxx_source_compiles("
+            #include <emmintrin.h>
+            #include <wmmintrin.h>
+            int main() {
+                __m128i a = _mm_setzero_si128();
+                __m128i b = _mm_aesenc_si128(a, a);
+                return _mm_cvtsi128_si32(b);
+            }
+        " _cheetah_msvc_has_aesni)
 
         if(_cheetah_msvc_has_avx512_gfni)
             list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_AVX512_GFNI=1)
@@ -482,9 +499,25 @@ if(CHEETAH_ARCH_X86_64)
             )
         endif()
 
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/scrub/scrub_kernels_aesni.cpp" AND _cheetah_msvc_has_aesni)
+            list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_X86_AESNI=1)
+            set(CHEETAH_AESNI_LEAF_SOURCES src/internal/scrub/scrub_kernels_aesni.cpp)
+            list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AESNI_LEAF_SOURCES})
+        endif()
+
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/scrub/scrub_kernels_vaes.cpp" AND _cheetah_msvc_has_avx512_vaes)
+            list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_X86_VAES=1)
+            set(CHEETAH_AVX512_VAES_LEAF_SOURCES src/internal/scrub/scrub_kernels_vaes.cpp)
+            list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_AVX512_VAES_LEAF_SOURCES})
+            set_source_files_properties(${CHEETAH_AVX512_VAES_LEAF_SOURCES} PROPERTIES
+                COMPILE_OPTIONS "/arch:AVX512"
+                COMPILE_DEFINITIONS "CHEETAH_ALLOW_AVX512_LEAF=1"
+            )
+        endif()
+
         check_cxx_compiler_flag("/arch:SSE2" _cheetah_msvc_has_arch_sse2)
         if(_cheetah_msvc_has_arch_sse2)
-            set_source_files_properties(${CHEETAH_BASELINE_SOURCES} PROPERTIES
+            set_source_files_properties(${CHEETAH_BASELINE_SOURCES} ${CHEETAH_AESNI_LEAF_SOURCES} PROPERTIES
                 COMPILE_OPTIONS "/arch:SSE2"
             )
             set(CHEETAH_X86_BASELINE_TARGET_FLAGS "/arch:SSE2")
@@ -1173,6 +1206,7 @@ if(CHEETAH_ARCH_ARM64)
         # requested ARM slice and probe the optional SHA3 tier as a unit.
         set(_cheetah_arm_base_src "")
         set(_cheetah_arm_base_tgt "")
+        set(_cheetah_arm_aes_src "")
         set(_cheetah_arm_pmull_src "")
         set(_cheetah_arm_sha3_src "")
         foreach(_arch IN LISTS _cheetah_osx_arm_arches)
@@ -1180,6 +1214,7 @@ if(CHEETAH_ARCH_ARM64)
                 set(_base "${_flag}+nosve+nocrypto+nosha3+nolse")
                 list(APPEND _cheetah_arm_base_src "-Xarch_${_arch}" "${_base}")
                 list(APPEND _cheetah_arm_base_tgt "SHELL:-Xarch_${_arch} ${_base}")
+                list(APPEND _cheetah_arm_aes_src "-Xarch_${_arch}" "${_flag}+nosve+nosha3+nolse+aes")
                 list(APPEND _cheetah_arm_pmull_src "-Xarch_${_arch}" "${_flag}+nosve+nosha3+nolse+crypto")
                 list(APPEND _cheetah_arm_sha3_src "-Xarch_${_arch}" "${_flag}+nosve+nocrypto+sha3+nolse")
             endforeach()
@@ -1198,6 +1233,20 @@ if(CHEETAH_ARCH_ARM64)
                 APPEND PROPERTY COMPILE_OPTIONS ${_cheetah_arm_pmull_src} -fno-exceptions)
             list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_PMULL_LEAF_SOURCES})
         endif()
+        string(JOIN " " _cheetah_aes_probe ${_cheetah_arm_aes_src})
+        check_cxx_compiler_flag("${_cheetah_aes_probe}" _cheetah_has_universal_aes)
+        if((_cheetah_has_universal_aes OR _cheetah_has_universal_pmull) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/scrub/scrub_kernels_arm64_aes.cpp")
+            list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_ARM64_AES=1)
+            set(CHEETAH_NEON_AES_LEAF_SOURCES src/internal/scrub/scrub_kernels_arm64_aes.cpp)
+            if(_cheetah_has_universal_aes)
+                set_property(SOURCE ${CHEETAH_NEON_AES_LEAF_SOURCES}
+                    APPEND PROPERTY COMPILE_OPTIONS ${_cheetah_arm_aes_src} -fno-exceptions)
+            else()
+                set_property(SOURCE ${CHEETAH_NEON_AES_LEAF_SOURCES}
+                    APPEND PROPERTY COMPILE_OPTIONS ${_cheetah_arm_pmull_src} -fno-exceptions)
+            endif()
+            list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_AES_LEAF_SOURCES})
+        endif()
         string(JOIN " " _cheetah_sha3_probe ${_cheetah_arm_sha3_src})
         check_cxx_compiler_flag("${_cheetah_sha3_probe}" _cheetah_has_universal_sha3)
         if(_cheetah_has_universal_sha3 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/portable/kernels_neon_sha3.cpp")
@@ -1206,6 +1255,19 @@ if(CHEETAH_ARCH_ARM64)
             set_property(SOURCE ${CHEETAH_NEON_SHA3_LEAF_SOURCES}
                 APPEND PROPERTY COMPILE_OPTIONS ${_cheetah_arm_sha3_src} -fno-exceptions)
             list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_SHA3_LEAF_SOURCES})
+        endif()
+    elseif(MSVC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/internal/scrub/scrub_kernels_arm64_aes.cpp")
+        check_cxx_source_compiles("
+            #include <arm64_neon.h>
+            int main() {
+                uint8x16_t z = vdupq_n_u8(0);
+                return static_cast<int>(vgetq_lane_u8(vaesmcq_u8(vaeseq_u8(z, z)), 0));
+            }
+        " _cheetah_msvc_has_arm64_aes)
+        if(_cheetah_msvc_has_arm64_aes)
+            list(APPEND CHEETAH_ISA_DEFINES CHEETAH_HAS_ARM64_AES=1)
+            set(CHEETAH_NEON_AES_LEAF_SOURCES src/internal/scrub/scrub_kernels_arm64_aes.cpp)
+            list(APPEND CHEETAH_SIMD_LEAF_SOURCES ${CHEETAH_NEON_AES_LEAF_SOURCES})
         endif()
     endif()
 elseif(CHEETAH_ARCH_ARM32)
@@ -1387,6 +1449,9 @@ if(NOT _cheetah_pgo_mode STREQUAL "OFF")
         endif()
         if(CHEETAH_AVX512_PORTABLE_LEAF_SOURCES)
             list(REMOVE_ITEM _cheetah_pgo_sources ${CHEETAH_AVX512_PORTABLE_LEAF_SOURCES})
+        endif()
+        if(CHEETAH_AVX512_VAES_LEAF_SOURCES)
+            list(REMOVE_ITEM _cheetah_pgo_sources ${CHEETAH_AVX512_VAES_LEAF_SOURCES})
         endif()
     endif()
 
