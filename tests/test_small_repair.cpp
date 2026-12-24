@@ -2206,7 +2206,309 @@ void run_quick_benchmarks(bool has_avx512) {
     }
 }
 
+void test_r4_01_quotient_internal(bool has_avx512, PinnedThreadPool* pool4) {
+    std::printf("[R4-01a] Internal Regime2B/AVX512 Quotient Decoding (g=8..64, 4096+1024 g=32, "
+                "0B-ws 1-pass mixed 1D+1P..2D+2P, collision {0,1,2,4}, odd/unaligned tails, 1T/4T)...\n");
+
+    struct R4Shape {
+        uint32_t K;
+        uint32_t M;
+        size_t S;
+        bool use_pool;
+    };
+    const R4Shape shapes[] = {
+        {300u, 40u, 66u, false},
+        {300u, 40u, 4100u, true},
+        {384u, 128u, 18u, false},
+        {384u, 128u, 4100u, true},
+        {1000u, 250u, 130u, false},
+        {1000u, 250u, 4096u, true},
+        {3072u, 1024u, 2u, false},
+        {3072u, 1024u, 62u, false},
+        {3072u, 1024u, 66u, false},
+        {3072u, 1024u, 130u, false},
+        {3072u, 1024u, 4100u, true},
+        {3072u, 1024u, 8258u, true},
+        {4096u, 1024u, 66u, false},     // Mandatory g = 32 (d = 5, n = 13 -> n - d = 8 byte-only!)
+        {4096u, 1024u, 4100u, true},
+        {10000u, 1000u, 130u, false},   // g = 64 (d = 6, n = 14 -> n - d = 8 byte-only!)
+        {10000u, 1000u, 4100u, true},
+    };
+
+    for (const auto& sh : shapes) {
+        const uint32_t K = sh.K;
+        const uint32_t M = sh.M;
+        const uint32_t N = K + M;
+        const size_t S = sh.S;
+        PinnedThreadPool* pool = sh.use_pool ? pool4 : nullptr;
+
+        auto sc = make_default_regime2b_config(N, K);
+        Regime2BTowerLCH c256(sc);
+        AlignedShards orig(N, S);
+        orig.fill_deterministic(K, static_cast<uint32_t>(0x9401u + K * 3u + S));
+        encode_orig(c256, orig);
+
+        // Cross-check encoded ground truth against e = 5 (non-quotient path)!
+        {
+            std::vector<uint8_t> m5(N, 0u);
+            for (uint32_t j = 0u; j < 5u; ++j) m5[(j * 37u) % K] = 1u;
+            verify_codec_mask(c256, orig, m5, DecodeMode::RecoverDataOnly, pool, &c256);
+        }
+
+        std::vector<std::vector<uint32_t>> patterns = {
+            {0u, 33u},                              // e=2 distinct canonical fibers (byte-only)
+            {0u, 33u, 97u, K - 1u},                 // e=4 distinct canonical fibers (byte-only)
+            {0u, 1u, 2u, 4u},                       // e=4 adversarial low-bit collision!
+            {0u, 16u, 32u, 48u},                    // e=4 g=16 stride collision
+            {0u, K + 0u},                           // 1D + 1P (1-pass mixed!)
+            {7u, K + 1u},                           // 1D + 1P non-zero slots
+            {0u, 1u, K + 2u},                       // 2D + 1P collision + parity
+            {2u, 35u, 71u, K + 5u},                 // 3D + 1P (4 total targets, 1-pass!)
+            {5u, 38u, K + 0u, K + 17u},             // 2D + 2P (4 total targets, 1-pass!)
+            {1u, 34u, 67u, K + 0u, K + 1u, K + 2u, K + 3u, K + 4u}, // 3D + 5P (2-pass fallback!)
+        };
+
+        for (const auto& pat : patterns) {
+            std::vector<uint8_t> mask(N, 0u);
+            uint32_t ed = 0u, ep = 0u;
+            for (uint32_t idx : pat) {
+                CHECK(idx < N);
+                mask[idx] = 1u;
+                if (idx < K) ++ed;
+                else ++ep;
+            }
+            RepairStrategy st_do = RepairStrategy::FallbackDecode;
+            size_t ws_do = 1u;
+            verify_codec_mask(c256, orig, mask, DecodeMode::RecoverDataOnly, pool, &c256,
+                              &st_do, &ws_do);
+            CHECK(ws_do == 0u);
+            if (ed + ep > 1u) CHECK(st_do == RepairStrategy::ScaledCauchy);
+
+            RepairStrategy st_all = RepairStrategy::FallbackDecode;
+            size_t ws_all = 1u;
+            verify_codec_mask(c256, orig, mask, DecodeMode::RecoverAllErased, pool, &c256,
+                              &st_all, &ws_all);
+            if (ed + ep <= 4u && M >= 64u) {
+                // 1-pass mixed data+parity recovery requires 0 B PreparedRepairPlan workspace!
+                CHECK(ws_all == 0u);
+            }
+
+#if defined(CHEETAH_HAS_AVX512_GFNI)
+            if (has_avx512) {
+                auto c512 = make_regime2b_codec_avx512(sc);
+                size_t ws512_do = 1u, ws512_all = 1u;
+                verify_codec_mask(*c512, orig, mask, DecodeMode::RecoverDataOnly, pool, nullptr,
+                                  nullptr, &ws512_do);
+                CHECK(ws512_do == 0u);
+                verify_codec_mask(*c512, orig, mask, DecodeMode::RecoverAllErased, pool, nullptr,
+                                  nullptr, &ws512_all);
+                if (ed + ep <= 4u && M >= 64u) CHECK(ws512_all == 0u);
+            }
+#endif
+        }
+    }
+}
+
 #endif  // CHEETAH_TEST_HAS_X86_NATIVE
+
+// Cross-platform Multi-ISA + Deterministic Fuzz Suite for CH-ALG-R4-01:
+// Exercises ALL host-available SIMD backends (AVX512_GFNI, AVX512, AVX2_GFNI, AVX2, SSSE3,
+// NEON, NEON_SHA3, SVE2, SCALAR) across GF(2^8) & GF(2^16) shapes, odd/unaligned shard sizes,
+// 1T & 4T, mixed D+P, low-bit collisions, and PRNG fuzz masks.
+void test_r4_01_quotient_multi_isa_and_fuzz() {
+    const CheetahCpuIsa candidate_isas[] = {
+        CHEETAH_ISA_AVX512_GFNI,
+        CHEETAH_ISA_AVX512,
+        CHEETAH_ISA_AVX2_GFNI,
+        CHEETAH_ISA_AVX2,
+        CHEETAH_ISA_SSSE3,
+        CHEETAH_ISA_NEON,
+        CHEETAH_ISA_NEON_SHA3,
+        CHEETAH_ISA_SVE2,
+        CHEETAH_ISA_SCALAR,
+    };
+    std::vector<CheetahCpuIsa> avail_isas;
+    for (CheetahCpuIsa isa : candidate_isas) {
+        CheetahOptions probe_opts = cheetah_options_default();
+        probe_opts.cpu_isa = isa;
+        CheetahPlan* probe = nullptr;
+        if (cheetah_plan_create(96u, 32u, &probe_opts, &probe) == CHEETAH_SUCCESS && probe) {
+            avail_isas.push_back(isa);
+            cheetah_plan_destroy(probe);
+        }
+    }
+    CHECK(!avail_isas.empty());
+    std::printf("[R4-01b] Multi-ISA + Fuzz Quotient Decoding across %zu host ISAs:",
+                avail_isas.size());
+    for (CheetahCpuIsa isa : avail_isas) std::printf(" %s", cheetah_isa_name(isa));
+    std::printf("\n");
+
+    CheetahThreadPool* cpool4 = nullptr;
+    CHECK(cheetah_thread_pool_create(4u, CHEETAH_SPIN_HOLD_OFF, &cpool4) == CHEETAH_SUCCESS);
+    CHECK(cpool4 != nullptr);
+
+    struct PubCase {
+        uint32_t K;
+        uint32_t R;
+        size_t sizes[4];
+        uint32_t fuzz_trials;
+    };
+    const PubCase cases[] = {
+        {96u, 32u, {1u, 63u, 65u, 4097u}, 10u},
+        {180u, 40u, {17u, 64u, 1409u, 4097u}, 8u},
+        {192u, 64u, {1u, 65u, 191u, 8259u}, 10u},
+        {300u, 40u, {2u, 62u, 66u, 4100u}, 8u},
+        {384u, 128u, {18u, 130u, 1408u, 4100u}, 8u},
+        {1000u, 250u, {62u, 130u, 4100u, 0u}, 6u},
+        {3072u, 1024u, {2u, 66u, 130u, 4100u}, 6u},
+        {4096u, 1024u, {62u, 130u, 4100u, 0u}, 6u},
+        {10000u, 1000u, {66u, 130u, 0u, 0u}, 4u},
+    };
+
+    uint64_t rng = 0xC4EE7A4401ULL;
+    auto next_u32 = [&]() noexcept -> uint32_t {
+        rng ^= rng >> 12u;
+        rng ^= rng << 25u;
+        rng ^= rng >> 27u;
+        return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32u);
+    };
+
+    for (const auto& tc : cases) {
+        const uint32_t K = tc.K;
+        const uint32_t R = tc.R;
+        const uint32_t N = K + R;
+
+        // Reference encoder plan (fastest host ISA).
+        CheetahPlan* ref_plan = nullptr;
+        CheetahOptions ref_opts = cheetah_options_default();
+        ref_opts.pool = cpool4;
+        CHECK(cheetah_plan_create(K, R, &ref_opts, &ref_plan) == CHEETAH_SUCCESS);
+
+        for (size_t S : tc.sizes) {
+            if (S == 0u) continue;
+            const size_t pitch = ((S + 63u) & ~size_t{63u}) + 64u;
+            uint8_t* ref_slab = static_cast<uint8_t*>(cheetah_alloc_aligned(pitch * N));
+            uint8_t* wrk_slab = static_cast<uint8_t*>(cheetah_alloc_aligned(pitch * N));
+            CHECK(ref_slab != nullptr && wrk_slab != nullptr);
+
+            std::vector<const void*> enc_orig(K);
+            std::vector<void*> enc_rec(R);
+            for (uint32_t i = 0u; i < K; ++i) {
+                uint8_t* p = ref_slab + static_cast<size_t>(i) * pitch;
+                for (size_t b = 0u; b < S; ++b) {
+                    p[b] = static_cast<uint8_t>((next_u32() ^ (i * 131u + b * 17u)) & 0xFFu);
+                }
+                enc_orig[i] = p;
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                enc_rec[r] = ref_slab + static_cast<size_t>(K + r) * pitch;
+            }
+            size_t ref_ws_bytes = cheetah_test_v2::plan_ws_bytes(ref_plan, S);
+            void* ref_ws = (ref_ws_bytes > 0u) ? cheetah_alloc_aligned(ref_ws_bytes) : nullptr;
+            CHECK(cheetah_plan_encode(ref_plan, S, enc_orig.data(), enc_rec.data(), ref_ws,
+                                      ref_ws_bytes) == CHEETAH_SUCCESS);
+
+            // Cross-check ref_slab against e = 5 full LCH decode!
+            {
+                std::memcpy(wrk_slab, ref_slab, pitch * N);
+                std::vector<void*> ptrs(N);
+                std::vector<uint8_t> emask(N, 0u);
+                for (uint32_t i = 0u; i < N; ++i) ptrs[i] = wrk_slab + static_cast<size_t>(i) * pitch;
+                for (uint32_t j = 0u; j < 5u; ++j) {
+                    const uint32_t idx = (j * 29u + 3u) % K;
+                    emask[idx] = 1u;
+                    std::memset(ptrs[idx], 0xEE, S);
+                }
+                CHECK(cheetah_plan_recover(ref_plan, S, ptrs.data(), emask.data(),
+                                           CHEETAH_RECOVER_ALL, ref_ws, ref_ws_bytes) ==
+                      CHEETAH_SUCCESS);
+                for (uint32_t i = 0u; i < N; ++i) {
+                    CHECK(std::memcmp(ptrs[i], ref_slab + static_cast<size_t>(i) * pitch, S) == 0);
+                }
+            }
+            if (ref_ws) cheetah_free_aligned(ref_ws);
+
+            // Build deterministic + fuzz masks for this (K, R, S).
+            std::vector<std::vector<uint32_t>> masks_idx = {
+                {0u, 1u, 2u, 4u},                   // Adversarial low-bit collision
+                {0u, 33u, 67u, K - 1u},             // 4 distinct canonical fibers
+                {3u, K + 1u},                       // 1D + 1P 1-pass mixed
+                {0u, 1u, K + 0u, K + 9u},           // 2D + 2P collision + mixed
+                {4u, 21u, 55u, K + (R / 2u)},       // 3D + 1P 1-pass mixed
+            };
+            for (uint32_t ft = 0u; ft < tc.fuzz_trials; ++ft) {
+                const uint32_t ed = 1u + (next_u32() % 4u);
+                const uint32_t ep = (next_u32() % 4u);  // 0..3 parity erasures
+                std::vector<uint32_t> cur;
+                while (cur.size() < ed) {
+                    const uint32_t d = next_u32() % K;
+                    if (std::find(cur.begin(), cur.end(), d) == cur.end()) cur.push_back(d);
+                }
+                while (cur.size() < ed + ep) {
+                    const uint32_t pr = K + (next_u32() % R);
+                    if (std::find(cur.begin(), cur.end(), pr) == cur.end()) cur.push_back(pr);
+                }
+                masks_idx.push_back(std::move(cur));
+            }
+
+            for (CheetahCpuIsa isa : avail_isas) {
+                // Skip 4 KB SCALAR on >= 3072 shards to keep ctest runtime < 10s (66 B & 130 B still test SCALAR!).
+                if (isa == CHEETAH_ISA_SCALAR && K >= 3072u && S >= 4096u) continue;
+
+                const bool use_mt = (S >= 4096u);
+                CheetahOptions opts = cheetah_options_default();
+                opts.cpu_isa = isa;
+                opts.pool = use_mt ? cpool4 : nullptr;
+                opts.num_threads = 1u;
+
+                CheetahPlan* plan = nullptr;
+                CHECK(cheetah_plan_create(K, R, &opts, &plan) == CHEETAH_SUCCESS);
+                CHECK(cheetah_plan_isa(plan) == isa);
+                const size_t ws_bytes = cheetah_test_v2::plan_ws_bytes(plan, S);
+                void* ws = (ws_bytes > 0u) ? cheetah_alloc_aligned(ws_bytes) : nullptr;
+
+                for (size_t mi = 0u; mi < masks_idx.size(); ++mi) {
+                    const auto& midx = masks_idx[mi];
+                    const uint32_t rflags = ((mi & 1u) == 0u) ? CHEETAH_RECOVER_ALL
+                                                              : CHEETAH_RECOVER_DATA_ONLY;
+                    std::memcpy(wrk_slab, ref_slab, pitch * N);
+                    std::vector<void*> ptrs(N);
+                    std::vector<uint8_t> emask(N, 0u);
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        ptrs[i] = wrk_slab + static_cast<size_t>(i) * pitch;
+                    }
+                    for (uint32_t idx : midx) {
+                        emask[idx] = 1u;
+                        std::memset(wrk_slab + static_cast<size_t>(idx) * pitch, 0xA5, S);
+                        if (rflags == CHEETAH_RECOVER_DATA_ONLY && idx >= K) {
+                            ptrs[idx] = nullptr;
+                        }
+                    }
+                    const CheetahResult rc =
+                        cheetah_plan_recover(plan, S, ptrs.data(), emask.data(), rflags, ws,
+                                             ws_bytes);
+                    CHECK(rc == CHEETAH_SUCCESS);
+                    const uint32_t chk_n = (rflags == CHEETAH_RECOVER_ALL) ? N : K;
+                    for (uint32_t idx : midx) {
+                        if (idx < chk_n) {
+                            CHECK(std::memcmp(wrk_slab + static_cast<size_t>(idx) * pitch,
+                                              ref_slab + static_cast<size_t>(idx) * pitch, S) == 0);
+                        }
+                    }
+                }
+
+                if (ws) cheetah_free_aligned(ws);
+                cheetah_plan_destroy(plan);
+            }
+
+            cheetah_free_aligned(wrk_slab);
+            cheetah_free_aligned(ref_slab);
+        }
+        cheetah_plan_destroy(ref_plan);
+    }
+
+    cheetah_thread_pool_destroy(cpool4);
+}
 
 }  // namespace
 
@@ -2238,6 +2540,7 @@ int main(int argc, char** argv) {
         test_regime1_gf8_lch(has_avx512, &pool4);
         test_regime2b_gf16_lch(has_avx512, &pool4);
         test_cycle1_c3d_w1_tower_r8(has_avx512, &pool4);
+        test_r4_01_quotient_internal(has_avx512, &pool4);
     } else {
         std::printf("[SKIP] Host lacks GFNI; running wire vectors only.\n");
     }
@@ -2245,6 +2548,7 @@ int main(int argc, char** argv) {
     std::printf("[SKIP] Non-x86_64 target; running portable wire vectors only.\n");
 #endif
     test_wire_vectors(has_avx2, has_avx512);
+    test_r4_01_quotient_multi_isa_and_fuzz();
 
 #if CHEETAH_TEST_HAS_X86_NATIVE
     if (do_bench && has_avx2) {

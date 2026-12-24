@@ -390,6 +390,34 @@ void formal_deriv_general_row_gfni(uint8_t* slab,
 
 void sfence_x86() noexcept;
 
+void quotient_strip_byte_gfni(uint8_t* const dsts[4],
+                              uint32_t num_dst,
+                              const uint8_t* const* shards,
+                              const uint32_t* dirty_slots,
+                              const uint16_t dirty_off[4],
+                              const uint16_t dirty_cnt[4],
+                              const uint32_t* clean_slots,
+                              const uint32_t* batch_off,
+                              const uint8_t* batch_cnt,
+                              const uint8_t* q_byte_col4,
+                              uint32_t num_batches,
+                              size_t off,
+                              size_t slen) noexcept;
+
+void quotient_strip_tower_gfni(uint8_t* const dsts[4],
+                               uint32_t num_dst,
+                               const uint8_t* const* shards,
+                               const uint32_t* dirty_slots,
+                               const uint16_t dirty_off[4],
+                               const uint16_t dirty_cnt[4],
+                               const uint32_t* clean_slots,
+                               const uint32_t* batch_off,
+                               const uint8_t* batch_cnt,
+                               const TowerTwiddle* q_tw_col4,
+                               uint32_t num_batches,
+                               size_t off,
+                               size_t slen) noexcept;
+
 }  // namespace r2b_gfni
 
 #if defined(CHEETAH_HAS_AVX512_GFNI)
@@ -477,6 +505,34 @@ void formal_deriv_cantor_row_avx2(uint8_t* slab, uint32_t r, uint32_t n, size_t 
 void formal_deriv_general_row_gfni(uint8_t* slab, uint32_t r, uint32_t n, size_t stride, size_t col_begin, size_t col_end, const TowerTwiddle* deriv_tw) noexcept;
 
 void sfence_x86() noexcept;
+
+void quotient_strip_byte_gfni(uint8_t* const dsts[4],
+                              uint32_t num_dst,
+                              const uint8_t* const* shards,
+                              const uint32_t* dirty_slots,
+                              const uint16_t dirty_off[4],
+                              const uint16_t dirty_cnt[4],
+                              const uint32_t* clean_slots,
+                              const uint32_t* batch_off,
+                              const uint8_t* batch_cnt,
+                              const uint8_t* q_byte_col4,
+                              uint32_t num_batches,
+                              size_t off,
+                              size_t slen) noexcept;
+
+void quotient_strip_tower_gfni(uint8_t* const dsts[4],
+                               uint32_t num_dst,
+                               const uint8_t* const* shards,
+                               const uint32_t* dirty_slots,
+                               const uint16_t dirty_off[4],
+                               const uint16_t dirty_cnt[4],
+                               const uint32_t* clean_slots,
+                               const uint32_t* batch_off,
+                               const uint8_t* batch_cnt,
+                               const TowerTwiddle* q_tw_col4,
+                               uint32_t num_batches,
+                               size_t off,
+                               size_t slen) noexcept;
 
 }  // namespace r2b_avx512_gfni
 #endif

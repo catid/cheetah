@@ -26,6 +26,7 @@
 #include "core/gf65536_tower.hpp"
 #include "core/nothrow_vec.hpp"
 #include "core/shard_layout.hpp"
+#include "core/quotient_repair.hpp"
 #include "regime2b/regime2b_tower_lch32.hpp"
 #include "shard_ec/shard_ec_kernels.hpp"
 
@@ -4252,12 +4253,57 @@ private:
                                  shard_bytes, ws, pool);
     }
 
-    CodecStatus decode_high_alg5(uint8_t* const* shards, const uint8_t* erased_mask, uint32_t /*ep_cnt*/,
+    CodecStatus decode_high_alg5(uint8_t* const* shards, const uint8_t* erased_mask, uint32_t ep_cnt,
                                  size_t shard_bytes, CodecWorkspace& ws, PinnedThreadPool* pool,
                                  DecodeMode mode) const {
         const size_t min_ws = workspace_bytes(size_t{64u});
         if (ws.capacity_bytes() < min_ws) return CodecStatus::WorkspaceTooSmall;
         if (!ws.data() || !is_aligned64_ptr(ws.data())) return CodecStatus::UnalignedBuffer;
+
+        if (!has_spillover_ && !has_gl8_ && M_ >= 32u && K_ >= 96u && block_ >= 32u &&
+            kt_ && kt_->quotient_strip_gf8 != nullptr) {
+            uint32_t ed_cnt = 0u;
+            for (uint32_t j = 0u; j < K_ && ed_cnt <= 5u; ++j) {
+                if (erased_mask[j] != 0u) ++ed_cnt;
+            }
+            if (ed_cnt >= 1u && ed_cnt <= quotient_repair::kMaxQuotientTargets) {
+                quotient_repair::QuotientScratchBuffers qbuf{};
+                quotient_repair::QuotientScheduleView qv{};
+                if (quotient_repair::carve_quotient_workspace(
+                        ws.data(), ws.capacity_bytes(), K_, 8u, /*need_tw16=*/false, qbuf) &&
+                    quotient_repair::build_quotient_schedule_gf8(
+                        K_, M_, block_, n_par_, n_dim_, block_dim_, erased_mask, ed_cnt, ep_cnt,
+                        mode == DecodeMode::RecoverAllErased, subspace_pt_.data(), qbuf, qv)) {
+                    PinnedThreadPool* eff_pool =
+                        (cfg_.parallel_strategy == ParallelStrategy::SingleThread) ? nullptr : pool;
+                    if (!run_stripe_parallel(shard_bytes, eff_pool, [&](size_t roff, size_t rlen) {
+                            uint8_t* dsts[4] = {
+                                shards[qv.target_slots[0]],
+                                (qv.e_target > 1u) ? shards[qv.target_slots[1]] : nullptr,
+                                (qv.e_target > 2u) ? shards[qv.target_slots[2]] : nullptr,
+                                (qv.e_target > 3u) ? shards[qv.target_slots[3]] : nullptr,
+                            };
+                            const uint8_t* const* s_ro = shards;
+                            constexpr size_t kQStrip = 4096u;
+                            for (size_t sub = 0u; sub < rlen; sub += kQStrip) {
+                                const size_t slen = std::min<size_t>(kQStrip, rlen - sub);
+                                kt_->quotient_strip_gf8(
+                                    dsts, qv.e_target, s_ro, qv.dirty_slots, qv.dirty_off,
+                                    qv.dirty_cnt, qv.clean_slots, qv.batch_off, qv.batch_cnt,
+                                    qv.q_byte_col4, qv.num_batches, roff + sub, slen);
+                            }
+                        })) {
+                        return CodecStatus::InternalError;
+                    }
+                    if (mode == DecodeMode::RecoverAllErased && ep_cnt > 0u &&
+                        qv.needs_parity_reencode) {
+                        return encode_internal(shards, shards + K_, erased_mask + K_, shard_bytes,
+                                               ws, pool);
+                    }
+                    return CodecStatus::Ok;
+                }
+            }
+        }
         const uint32_t T = block_;
         const uint32_t num_blocks = n_par_ / T;
         uint8_t* erased_parent = ws.data();
@@ -6716,7 +6762,7 @@ private:
                                  shard_bytes, ws, pool);
     }
 
-    CodecStatus decode_high_alg5(uint8_t* const* shards, const uint8_t* erased_mask, uint32_t /*ep_cnt*/,
+    CodecStatus decode_high_alg5(uint8_t* const* shards, const uint8_t* erased_mask, uint32_t ep_cnt,
                                  size_t shard_bytes, CodecWorkspace& ws, PinnedThreadPool* pool,
                                  DecodeMode mode) const {
         if (ws.capacity_bytes() < meta_bytes() + align64(slab_rows() * 64u)) {
@@ -6724,6 +6770,128 @@ private:
         }
         if (!ws.data() || !is_aligned64_ptr(ws.data())) {
             return CodecStatus::UnalignedBuffer;
+        }
+
+        if (!has_spillover_ && !has_gl8_ && use_planar_ && log_exp_ != nullptr &&
+            !subspace_pt_.empty() && M_ >= 32u && K_ >= 96u && block_ >= 32u &&
+            kt_ && kt_->quotient_strip_gf8 != nullptr &&
+            kt_->quotient_strip_tower_planar != nullptr) {
+            uint32_t ed_cnt = 0u;
+            for (uint32_t j = 0u; j < K_ && ed_cnt <= 5u; ++j) {
+                if (erased_mask[j] != 0u) ++ed_cnt;
+            }
+            if (ed_cnt >= 1u && ed_cnt <= quotient_repair::kMaxQuotientTargets) {
+                const uint32_t max_e =
+                    (mode == DecodeMode::RecoverAllErased &&
+                     (ed_cnt + ep_cnt) <= quotient_repair::kMaxQuotientTargets)
+                        ? (ed_cnt + ep_cnt)
+                        : ed_cnt;
+                const uint32_t qd =
+                    quotient_repair::choose_quotient_fiber_dim(K_, M_, block_, n_dim_, max_e);
+                if (qd >= 3u) {
+                    quotient_repair::QuotientScratchBuffers qbuf{};
+                    quotient_repair::QuotientScheduleView qv{};
+                    if (quotient_repair::carve_quotient_workspace(
+                            ws.data(), ws.capacity_bytes(), K_, 1u << qd, /*need_tw16=*/true,
+                            qbuf) &&
+                        quotient_repair::build_quotient_schedule_gf16(
+                            K_, M_, block_, n_par_, n_dim_, block_dim_, erased_mask, ed_cnt,
+                            ep_cnt, mode == DecodeMode::RecoverAllErased, /*max_batch_ptrs=*/16u,
+                            subspace_pt_.data(), log_exp_->log_tbl.data(),
+                            log_exp_->exp_tbl.data(), alpha_, qbuf, qv)) {
+                        PinnedThreadPool* eff_pool =
+                            (cfg_.parallel_strategy == ParallelStrategy::SingleThread) ? nullptr
+                                                                                       : pool;
+                        if (!run_stripe_parallel(shard_bytes, eff_pool, [&](size_t roff, size_t rlen) {
+                                uint8_t* dsts[4] = {
+                                    shards[qv.target_slots[0]],
+                                    (qv.e_target > 1u) ? shards[qv.target_slots[1]] : nullptr,
+                                    (qv.e_target > 2u) ? shards[qv.target_slots[2]] : nullptr,
+                                    (qv.e_target > 3u) ? shards[qv.target_slots[3]] : nullptr,
+                                };
+                                const uint8_t* const* s_ro = shards;
+                                const size_t bulk = rlen & ~size_t{63u};
+                                constexpr size_t kQStrip = 4096u;
+                                for (size_t sub = 0u; sub < bulk; sub += kQStrip) {
+                                    const size_t slen = std::min<size_t>(kQStrip, bulk - sub);
+                                    if (qv.all_byte) {
+                                        kt_->quotient_strip_gf8(
+                                            dsts, qv.e_target, s_ro, qv.dirty_slots, qv.dirty_off,
+                                            qv.dirty_cnt, qv.clean_slots, qv.batch_off,
+                                            qv.batch_cnt, qv.q_byte_col4, qv.num_batches,
+                                            roff + sub, slen);
+                                    } else {
+                                        kt_->quotient_strip_tower_planar(
+                                            dsts, qv.e_target, s_ro, qv.dirty_slots, qv.dirty_off,
+                                            qv.dirty_cnt, qv.clean_slots, qv.batch_off,
+                                            qv.batch_cnt, qv.q_tw_col4, qv.num_batches,
+                                            roff + sub, slen);
+                                    }
+                                }
+                                if (const size_t tlen = rlen & size_t{63u}; tlen > 0u) {
+                                    const size_t toff = roff + bulk;
+                                    const ShardTailLayout tl = make_shard_tail_layout(
+                                        tlen, uint8_t{2u}, uint8_t{64u}, use_planar_);
+                                    alignas(64) uint8_t dst_pkts[4][64]{};
+                                    alignas(64) uint8_t raw_tail[64];
+                                    alignas(64) uint8_t f_pkt[64];
+                                    for (uint32_t ei = 0u; ei < qv.e_target; ++ei) {
+                                        const uint32_t dcnt = qv.dirty_cnt[ei];
+                                        if (dcnt == 0u) continue;
+                                        const uint32_t bd = qv.dirty_off[ei];
+                                        std::memcpy(raw_tail,
+                                                    shards[qv.dirty_slots[bd]] + toff, tlen);
+                                        for (uint32_t k = 1u; k < dcnt; ++k) {
+                                            const uint8_t* sp =
+                                                shards[qv.dirty_slots[bd + k]] + toff;
+                                            for (size_t j = 0u; j < tlen; ++j) raw_tail[j] ^= sp[j];
+                                        }
+                                        stage_tail_in(dst_pkts[ei], raw_tail, tl);
+                                    }
+                                    for (uint32_t b = 0u; b < qv.num_batches; ++b) {
+                                        const uint32_t cnt = qv.batch_cnt[b];
+                                        if (cnt == 0u) continue;
+                                        const uint32_t bo = qv.batch_off[b];
+                                        std::memcpy(raw_tail,
+                                                    shards[qv.clean_slots[bo]] + toff, tlen);
+                                        for (uint32_t k = 1u; k < cnt; ++k) {
+                                            const uint8_t* sp =
+                                                shards[qv.clean_slots[bo + k]] + toff;
+                                            for (size_t j = 0u; j < tlen; ++j) raw_tail[j] ^= sp[j];
+                                        }
+                                        stage_tail_in(f_pkt, raw_tail, tl);
+                                        if (qv.all_byte) {
+                                            const uint8_t* qb =
+                                                qv.q_byte_col4 + static_cast<size_t>(b) * 4u;
+                                            for (uint32_t ei = 0u; ei < qv.e_target; ++ei) {
+                                                kt_->scale_xor_buf(dst_pkts[ei], f_pkt,
+                                                                   size_t{64u}, qb[ei]);
+                                            }
+                                        } else {
+                                            const TowerTwiddle* tw =
+                                                qv.q_tw_col4 + static_cast<size_t>(b) * 4u;
+                                            for (uint32_t ei = 0u; ei < qv.e_target; ++ei) {
+                                                kt_->tower_scale_xor_planar(dst_pkts[ei], f_pkt,
+                                                                            tw[ei], size_t{64u});
+                                            }
+                                        }
+                                    }
+                                    for (uint32_t ei = 0u; ei < qv.e_target; ++ei) {
+                                        commit_tail_out(dsts[ei] + toff, dst_pkts[ei], tl);
+                                    }
+                                }
+                            })) {
+                            return CodecStatus::InternalError;
+                        }
+                        if (mode == DecodeMode::RecoverAllErased && ep_cnt > 0u &&
+                            qv.needs_parity_reencode) {
+                            return encode_internal(shards, shards + K_, erased_mask + K_,
+                                                   shard_bytes, ws, pool);
+                        }
+                        return CodecStatus::Ok;
+                    }
+                }
+            }
         }
         uint8_t* cur = ws.data();
         uint8_t* erased_parent = cur;

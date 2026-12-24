@@ -3351,6 +3351,43 @@ struct PortableKernelImpl {
 #endif
     };
 
+    static void pk_fold_dirty_siblings(uint8_t* const dsts[4],
+                                       uint32_t num_dst,
+                                       const uint8_t* const* shards,
+                                       const uint32_t* dirty_slots,
+                                       const uint16_t dirty_off[4],
+                                       const uint16_t dirty_cnt[4],
+                                       size_t sub,
+                                       size_t slen) noexcept;
+
+    static CHEETAH_NOINLINE void quotient_strip_gf8(uint8_t* const dsts[4],
+                                                    uint32_t num_dst,
+                                                    const uint8_t* const* shards,
+                                                    const uint32_t* dirty_slots,
+                                                    const uint16_t dirty_off[4],
+                                                    const uint16_t dirty_cnt[4],
+                                                    const uint32_t* clean_slots,
+                                                    const uint32_t* batch_off,
+                                                    const uint8_t* batch_cnt,
+                                                    const uint8_t* q_byte_col4,
+                                                    uint32_t num_batches,
+                                                    size_t sub,
+                                                    size_t slen) noexcept;
+
+    static CHEETAH_NOINLINE void quotient_strip_tower_planar(uint8_t* const dsts[4],
+                                                             uint32_t num_dst,
+                                                             const uint8_t* const* shards,
+                                                             const uint32_t* dirty_slots,
+                                                             const uint16_t dirty_off[4],
+                                                             const uint16_t dirty_cnt[4],
+                                                             const uint32_t* clean_slots,
+                                                             const uint32_t* batch_off,
+                                                             const uint8_t* batch_cnt,
+                                                             const TowerTwiddle* q_tw_col4,
+                                                             uint32_t num_batches,
+                                                             size_t sub,
+                                                             size_t slen) noexcept;
+
     static constexpr PortableKernelTable kTable = {
         Ops::kName,
         &Ops::xor_buf,
@@ -3381,6 +3418,8 @@ struct PortableKernelImpl {
         &gf8_r4_inv_from_ptrs_impl,
         &gf8_r4_fwd_to_ptrs_impl,
         &eval_locator_logs_gf8,
+        &quotient_strip_gf8,
+        &quotient_strip_tower_planar,
     };
 
     static const PortableKernelTable& portable_table() noexcept {
@@ -5964,6 +6003,7 @@ struct PortableKernelImpl {
         return kShardECTable;
     }
 
+
     static CHEETAH_NOINLINE_COLD void gf16_matmul_tail_lt64_scalar(
         uint8_t* const* __restrict dsts,
         uint32_t num_dst,
@@ -6050,5 +6090,539 @@ struct PortableKernelImpl {
         }
     }
 };
+
+template <typename Ops>
+void PortableKernelImpl<Ops>::pk_fold_dirty_siblings(uint8_t* const dsts[4],
+                                       uint32_t num_dst,
+                                       const uint8_t* const* shards,
+                                       const uint32_t* dirty_slots,
+                                       const uint16_t dirty_off[4],
+                                       const uint16_t dirty_cnt[4],
+                                       size_t sub,
+                                       size_t slen) noexcept {
+        for (uint32_t ei = 0u; ei < num_dst; ++ei) {
+            uint8_t* dp = dsts[ei] + sub;
+            const uint32_t dcnt = dirty_cnt[ei];
+            if (dcnt == 0u) {
+                std::memset(dp, 0, slen);
+                continue;
+            }
+            const uint32_t base_d = dirty_off[ei];
+            for (uint32_t p = 0u; p < dcnt; p += 16u) {
+                const uint32_t c = ((dcnt - p) < 16u) ? (dcnt - p) : 16u;
+                const uint8_t* sb[16];
+                for (uint32_t k = 0u; k < c; ++k) sb[k] = shards[dirty_slots[base_d + p + k]] + sub;
+                uint32_t k = 0u;
+                if (p == 0u) {
+                    if (c == 1u) {
+                        std::memcpy(dp, sb[0], slen);
+                        k = 1u;
+                    } else {
+                        Ops::xor3_buf(dp, sb[0], sb[1], slen);
+                        k = 2u;
+                    }
+                }
+                for (; k < c; ++k) {
+                    Ops::xor_buf(dp, sb[k], slen);
+                }
+            }
+        }
+    }
+
+template <typename Ops>
+CHEETAH_NOINLINE void PortableKernelImpl<Ops>::quotient_strip_gf8(uint8_t* const dsts[4],
+                                                    uint32_t num_dst,
+                                                    const uint8_t* const* shards,
+                                                    const uint32_t* dirty_slots,
+                                                    const uint16_t dirty_off[4],
+                                                    const uint16_t dirty_cnt[4],
+                                                    const uint32_t* clean_slots,
+                                                    const uint32_t* batch_off,
+                                                    const uint8_t* batch_cnt,
+                                                    const uint8_t* q_byte_col4,
+                                                    uint32_t num_batches,
+                                                    size_t sub,
+                                                    size_t slen) noexcept {
+        if (num_dst == 0u || num_dst > 4u || slen == 0u) return;
+        pk_fold_dirty_siblings(dsts, num_dst, shards, dirty_slots, dirty_off, dirty_cnt, sub, slen);
+
+        uint8_t* const d0 = dsts[0] + sub;
+        uint8_t* const d1 = (num_dst > 1u) ? (dsts[1] + sub) : nullptr;
+        uint8_t* const d2 = (num_dst > 2u) ? (dsts[2] + sub) : nullptr;
+        uint8_t* const d3 = (num_dst > 3u) ? (dsts[3] + sub) : nullptr;
+
+        for (uint32_t b = 0u; b < num_batches; ++b) {
+            const uint32_t cnt = batch_cnt[b];
+            if (cnt == 0u) continue;
+            const uint32_t boff = batch_off[b];
+            const uint8_t* fb[32];
+            for (uint32_t k = 0u; k < cnt; ++k) fb[k] = shards[clean_slots[boff + k]] + sub;
+            const uint8_t* qb = q_byte_col4 + static_cast<size_t>(b) * 4u;
+            size_t off = 0u;
+#if defined(CHEETAH_PK_IMPL_AVX512)
+            const Avx512LutPair l0 = avx512_load_lut(kNibblePairTbl.entry, qb[0]);
+            const Avx512LutPair l1 = avx512_load_lut(kNibblePairTbl.entry, qb[1]);
+            const Avx512LutPair l2 = avx512_load_lut(kNibblePairTbl.entry, qb[2]);
+            const Avx512LutPair l3 = avx512_load_lut(kNibblePairTbl.entry, qb[3]);
+            const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+            for (; off + 64u <= slen; off += 64u) {
+                const uint8_t* const* fbp = fb;
+                CHEETAH_ASM_KEEP("+r"(fbp));
+                __m512i s = _mm512_loadu_si512(fbp[0] + off);
+                uint32_t k = 1u;
+                for (; k + 1u < cnt; k += 2u) {
+                    s = avx512_xor3(s, _mm512_loadu_si512(fbp[k] + off), _mm512_loadu_si512(fbp[k + 1u] + off));
+                }
+                if (k < cnt) s = _mm512_xor_si512(s, _mm512_loadu_si512(fbp[k] + off));
+                const __m512i lo_nib = _mm512_and_si512(s, mask_0f);
+                const __m512i hi_nib = _mm512_and_si512(_mm512_srli_epi16(s, 4), mask_0f);
+                _mm512_storeu_si512(d0 + off, avx512_xor3(_mm512_loadu_si512(d0 + off),
+                    _mm512_shuffle_epi8(l0.lo, lo_nib), _mm512_shuffle_epi8(l0.hi, hi_nib)));
+                if (num_dst > 1u) {
+                    _mm512_storeu_si512(d1 + off, avx512_xor3(_mm512_loadu_si512(d1 + off),
+                        _mm512_shuffle_epi8(l1.lo, lo_nib), _mm512_shuffle_epi8(l1.hi, hi_nib)));
+                    if (num_dst > 2u) {
+                        _mm512_storeu_si512(d2 + off, avx512_xor3(_mm512_loadu_si512(d2 + off),
+                            _mm512_shuffle_epi8(l2.lo, lo_nib), _mm512_shuffle_epi8(l2.hi, hi_nib)));
+                        if (num_dst > 3u) {
+                            _mm512_storeu_si512(d3 + off, avx512_xor3(_mm512_loadu_si512(d3 + off),
+                                _mm512_shuffle_epi8(l3.lo, lo_nib), _mm512_shuffle_epi8(l3.hi, hi_nib)));
+                        }
+                    }
+                }
+            }
+#elif defined(CHEETAH_PK_IMPL_AVX2)
+            const __m256i l0_lo = avx2_broadcast_16B(kNibblePairTbl.entry[qb[0]].lo);
+            const __m256i l0_hi = avx2_broadcast_16B(kNibblePairTbl.entry[qb[0]].hi);
+            const __m256i l1_lo = avx2_broadcast_16B(kNibblePairTbl.entry[qb[1]].lo);
+            const __m256i l1_hi = avx2_broadcast_16B(kNibblePairTbl.entry[qb[1]].hi);
+            const __m256i l2_lo = avx2_broadcast_16B(kNibblePairTbl.entry[qb[2]].lo);
+            const __m256i l2_hi = avx2_broadcast_16B(kNibblePairTbl.entry[qb[2]].hi);
+            const __m256i l3_lo = avx2_broadcast_16B(kNibblePairTbl.entry[qb[3]].lo);
+            const __m256i l3_hi = avx2_broadcast_16B(kNibblePairTbl.entry[qb[3]].hi);
+            const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+            for (; off + 64u <= slen; off += 64u) {
+                const uint8_t* const* fbp = fb;
+                CHEETAH_ASM_KEEP("+r"(fbp));
+                __m256i s0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(fbp[0] + off));
+                __m256i s1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(fbp[0] + off + 32u));
+                for (uint32_t k = 1u; k < cnt; ++k) {
+                    const uint8_t* pk = fbp[k] + off;
+                    s0 = _mm256_xor_si256(s0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pk)));
+                    s1 = _mm256_xor_si256(s1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pk + 32u)));
+                }
+                {
+                    const __m256i lo_nib = _mm256_and_si256(s0, mask_0f);
+                    const __m256i hi_nib = _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask_0f);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + off),
+                        _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + off)),
+                            _mm256_xor_si256(_mm256_shuffle_epi8(l0_lo, lo_nib), _mm256_shuffle_epi8(l0_hi, hi_nib))));
+                    if (num_dst > 1u) {
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d1 + off),
+                            _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d1 + off)),
+                                _mm256_xor_si256(_mm256_shuffle_epi8(l1_lo, lo_nib), _mm256_shuffle_epi8(l1_hi, hi_nib))));
+                        if (num_dst > 2u) {
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d2 + off),
+                                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d2 + off)),
+                                    _mm256_xor_si256(_mm256_shuffle_epi8(l2_lo, lo_nib), _mm256_shuffle_epi8(l2_hi, hi_nib))));
+                            if (num_dst > 3u) {
+                                _mm256_storeu_si256(reinterpret_cast<__m256i*>(d3 + off),
+                                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d3 + off)),
+                                        _mm256_xor_si256(_mm256_shuffle_epi8(l3_lo, lo_nib), _mm256_shuffle_epi8(l3_hi, hi_nib))));
+                            }
+                        }
+                    }
+                }
+                {
+                    const __m256i lo_nib = _mm256_and_si256(s1, mask_0f);
+                    const __m256i hi_nib = _mm256_and_si256(_mm256_srli_epi16(s1, 4), mask_0f);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + off + 32u),
+                        _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + off + 32u)),
+                            _mm256_xor_si256(_mm256_shuffle_epi8(l0_lo, lo_nib), _mm256_shuffle_epi8(l0_hi, hi_nib))));
+                    if (num_dst > 1u) {
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d1 + off + 32u),
+                            _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d1 + off + 32u)),
+                                _mm256_xor_si256(_mm256_shuffle_epi8(l1_lo, lo_nib), _mm256_shuffle_epi8(l1_hi, hi_nib))));
+                        if (num_dst > 2u) {
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d2 + off + 32u),
+                                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d2 + off + 32u)),
+                                    _mm256_xor_si256(_mm256_shuffle_epi8(l2_lo, lo_nib), _mm256_shuffle_epi8(l2_hi, hi_nib))));
+                            if (num_dst > 3u) {
+                                _mm256_storeu_si256(reinterpret_cast<__m256i*>(d3 + off + 32u),
+                                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d3 + off + 32u)),
+                                        _mm256_xor_si256(_mm256_shuffle_epi8(l3_lo, lo_nib), _mm256_shuffle_epi8(l3_hi, hi_nib))));
+                            }
+                        }
+                    }
+                }
+            }
+            for (; off + 32u <= slen; off += 32u) {
+                __m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(fb[0] + off));
+                for (uint32_t k = 1u; k < cnt; ++k) {
+                    s = _mm256_xor_si256(s, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(fb[k] + off)));
+                }
+                const __m256i lo_nib = _mm256_and_si256(s, mask_0f);
+                const __m256i hi_nib = _mm256_and_si256(_mm256_srli_epi16(s, 4), mask_0f);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + off),
+                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + off)),
+                        _mm256_xor_si256(_mm256_shuffle_epi8(l0_lo, lo_nib), _mm256_shuffle_epi8(l0_hi, hi_nib))));
+                if (num_dst > 1u) {
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(d1 + off),
+                        _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d1 + off)),
+                            _mm256_xor_si256(_mm256_shuffle_epi8(l1_lo, lo_nib), _mm256_shuffle_epi8(l1_hi, hi_nib))));
+                    if (num_dst > 2u) {
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d2 + off),
+                            _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d2 + off)),
+                                _mm256_xor_si256(_mm256_shuffle_epi8(l2_lo, lo_nib), _mm256_shuffle_epi8(l2_hi, hi_nib))));
+                        if (num_dst > 3u) {
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d3 + off),
+                                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d3 + off)),
+                                    _mm256_xor_si256(_mm256_shuffle_epi8(l3_lo, lo_nib), _mm256_shuffle_epi8(l3_hi, hi_nib))));
+                        }
+                    }
+                }
+            }
+#elif defined(CHEETAH_PK_IMPL_SSSE3)
+            const __m128i l0_lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[qb[0]].lo));
+            const __m128i l0_hi = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[qb[0]].hi));
+            const __m128i l1_lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[qb[1]].lo));
+            const __m128i l1_hi = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[qb[1]].hi));
+            const __m128i l2_lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[qb[2]].lo));
+            const __m128i l2_hi = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[qb[2]].hi));
+            const __m128i l3_lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[qb[3]].lo));
+            const __m128i l3_hi = _mm_load_si128(reinterpret_cast<const __m128i*>(kNibblePairTbl.entry[qb[3]].hi));
+            const __m128i mask_0f = _mm_set1_epi8(0x0F);
+            for (; off + 16u <= slen; off += 16u) {
+                __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i*>(fb[0] + off));
+                for (uint32_t k = 1u; k < cnt; ++k) {
+                    s = _mm_xor_si128(s, _mm_loadu_si128(reinterpret_cast<const __m128i*>(fb[k] + off)));
+                }
+                const __m128i lo_nib = _mm_and_si128(s, mask_0f);
+                const __m128i hi_nib = _mm_and_si128(_mm_srli_epi16(s, 4), mask_0f);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(d0 + off),
+                    _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + off)),
+                        _mm_xor_si128(_mm_shuffle_epi8(l0_lo, lo_nib), _mm_shuffle_epi8(l0_hi, hi_nib))));
+                if (num_dst > 1u) {
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(d1 + off),
+                        _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d1 + off)),
+                            _mm_xor_si128(_mm_shuffle_epi8(l1_lo, lo_nib), _mm_shuffle_epi8(l1_hi, hi_nib))));
+                    if (num_dst > 2u) {
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(d2 + off),
+                            _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d2 + off)),
+                                _mm_xor_si128(_mm_shuffle_epi8(l2_lo, lo_nib), _mm_shuffle_epi8(l2_hi, hi_nib))));
+                        if (num_dst > 3u) {
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(d3 + off),
+                                _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d3 + off)),
+                                    _mm_xor_si128(_mm_shuffle_epi8(l3_lo, lo_nib), _mm_shuffle_epi8(l3_hi, hi_nib))));
+                        }
+                    }
+                }
+            }
+#elif defined(CHEETAH_PK_IMPL_WASM_SIMD128)
+            const v128_t l0_lo = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[qb[0]].lo));
+            const v128_t l0_hi = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[qb[0]].hi));
+            const v128_t l1_lo = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[qb[1]].lo));
+            const v128_t l1_hi = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[qb[1]].hi));
+            const v128_t l2_lo = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[qb[2]].lo));
+            const v128_t l2_hi = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[qb[2]].hi));
+            const v128_t l3_lo = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[qb[3]].lo));
+            const v128_t l3_hi = wasm_v128_load(static_cast<const void*>(kNibblePairTbl.entry[qb[3]].hi));
+            const v128_t mask_0f = wasm_i8x16_splat(0x0F);
+            for (; off + 16u <= slen; off += 16u) {
+                v128_t s = wasm_v128_load(static_cast<const void*>(fb[0] + off));
+                for (uint32_t k = 1u; k < cnt; ++k) {
+                    s = wasm_v128_xor(s, wasm_v128_load(static_cast<const void*>(fb[k] + off)));
+                }
+                const v128_t lo_nib = wasm_v128_and(s, mask_0f);
+                const v128_t hi_nib = wasm_u8x16_shr(s, 4);
+                wasm_v128_store(static_cast<void*>(d0 + off),
+                    wasm_v128_xor(wasm_v128_load(static_cast<const void*>(d0 + off)),
+                        wasm_v128_xor(wasm_i8x16_swizzle(l0_lo, lo_nib), wasm_i8x16_swizzle(l0_hi, hi_nib))));
+                if (num_dst > 1u) {
+                    wasm_v128_store(static_cast<void*>(d1 + off),
+                        wasm_v128_xor(wasm_v128_load(static_cast<const void*>(d1 + off)),
+                            wasm_v128_xor(wasm_i8x16_swizzle(l1_lo, lo_nib), wasm_i8x16_swizzle(l1_hi, hi_nib))));
+                    if (num_dst > 2u) {
+                        wasm_v128_store(static_cast<void*>(d2 + off),
+                            wasm_v128_xor(wasm_v128_load(static_cast<const void*>(d2 + off)),
+                                wasm_v128_xor(wasm_i8x16_swizzle(l2_lo, lo_nib), wasm_i8x16_swizzle(l2_hi, hi_nib))));
+                        if (num_dst > 3u) {
+                            wasm_v128_store(static_cast<void*>(d3 + off),
+                                wasm_v128_xor(wasm_v128_load(static_cast<const void*>(d3 + off)),
+                                    wasm_v128_xor(wasm_i8x16_swizzle(l3_lo, lo_nib), wasm_i8x16_swizzle(l3_hi, hi_nib))));
+                        }
+                    }
+                }
+            }
+#elif defined(CHEETAH_PK_IMPL_NEON)
+            const NeonTbl t0 = neon_load_lut(qb[0]);
+            const NeonTbl t1 = neon_load_lut(qb[1]);
+            const NeonTbl t2 = neon_load_lut(qb[2]);
+            const NeonTbl t3 = neon_load_lut(qb[3]);
+            const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+            for (; off + 16u <= slen; off += 16u) {
+                uint8x16_t s = vld1q_u8(fb[0] + off);
+                for (uint32_t k = 1u; k < cnt; ++k) s = veorq_u8(s, vld1q_u8(fb[k] + off));
+                const uint8x16_t lo_nib = vandq_u8(s, mask_0f);
+                const uint8x16_t hi_nib = vshrq_n_u8(s, 4);
+                vst1q_u8(d0 + off, neon_gf_mul_xor_nibbles(vld1q_u8(d0 + off), lo_nib, hi_nib, t0));
+                if (num_dst > 1u) {
+                    vst1q_u8(d1 + off, neon_gf_mul_xor_nibbles(vld1q_u8(d1 + off), lo_nib, hi_nib, t1));
+                    if (num_dst > 2u) {
+                        vst1q_u8(d2 + off, neon_gf_mul_xor_nibbles(vld1q_u8(d2 + off), lo_nib, hi_nib, t2));
+                        if (num_dst > 3u) {
+                            vst1q_u8(d3 + off, neon_gf_mul_xor_nibbles(vld1q_u8(d3 + off), lo_nib, hi_nib, t3));
+                        }
+                    }
+                }
+            }
+#endif
+            for (; off < slen; ++off) {
+                uint8_t s = fb[0][off];
+                for (uint32_t k = 1u; k < cnt; ++k) s ^= fb[k][off];
+                d0[off] ^= pk_gf256_mul(qb[0], s);
+                if (num_dst > 1u) d1[off] ^= pk_gf256_mul(qb[1], s);
+                if (num_dst > 2u) d2[off] ^= pk_gf256_mul(qb[2], s);
+                if (num_dst > 3u) d3[off] ^= pk_gf256_mul(qb[3], s);
+            }
+        }
+    }
+
+template <typename Ops>
+CHEETAH_NOINLINE void PortableKernelImpl<Ops>::quotient_strip_tower_planar(uint8_t* const dsts[4],
+                                                             uint32_t num_dst,
+                                                             const uint8_t* const* shards,
+                                                             const uint32_t* dirty_slots,
+                                                             const uint16_t dirty_off[4],
+                                                             const uint16_t dirty_cnt[4],
+                                                             const uint32_t* clean_slots,
+                                                             const uint32_t* batch_off,
+                                                             const uint8_t* batch_cnt,
+                                                             const TowerTwiddle* q_tw_col4,
+                                                             uint32_t num_batches,
+                                                             size_t sub,
+                                                             size_t slen) noexcept {
+        if (num_dst == 0u || num_dst > 4u || slen == 0u) return;
+        pk_fold_dirty_siblings(dsts, num_dst, shards, dirty_slots, dirty_off, dirty_cnt, sub, slen);
+
+        uint8_t* dst_sub[4] = {
+            dsts[0] + sub,
+            (num_dst > 1u) ? (dsts[1] + sub) : nullptr,
+            (num_dst > 2u) ? (dsts[2] + sub) : nullptr,
+            (num_dst > 3u) ? (dsts[3] + sub) : nullptr,
+        };
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CHEETAH_PK_Q_OPAQUE(x) __asm__ volatile("" : "+r"(x))
+#else
+#define CHEETAH_PK_Q_OPAQUE(x) ((void)(x))
+#endif
+
+        for (uint32_t b = 0u; b < num_batches; ++b) {
+            const uint32_t cnt = batch_cnt[b];
+            if (cnt == 0u) continue;
+            const uint32_t boff = batch_off[b];
+            const uint8_t* fb[32];
+            for (uint32_t k = 0u; k < cnt; ++k) fb[k] = shards[clean_slots[boff + k]] + sub;
+            const TowerTwiddle* tw = q_tw_col4 + static_cast<size_t>(b) * 4u;
+
+#if defined(CHEETAH_PK_IMPL_AVX512)
+            const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+            size_t off = 0u;
+            for (; off + 128u <= slen; off += 128u) {
+                __m512i f0 = _mm512_loadu_si512(fb[0] + off);
+                __m512i f1 = _mm512_loadu_si512(fb[0] + off + 64u);
+                uint32_t k = 1u;
+                for (; k + 1u < cnt; k += 2u) {
+                    f0 = avx512_xor3(f0, _mm512_loadu_si512(fb[k] + off), _mm512_loadu_si512(fb[k + 1u] + off));
+                    f1 = avx512_xor3(f1, _mm512_loadu_si512(fb[k] + off + 64u), _mm512_loadu_si512(fb[k + 1u] + off + 64u));
+                }
+                if (k < cnt) {
+                    f0 = _mm512_xor_si512(f0, _mm512_loadu_si512(fb[k] + off));
+                    f1 = _mm512_xor_si512(f1, _mm512_loadu_si512(fb[k] + off + 64u));
+                }
+                const __m512i xl = _mm512_shuffle_i64x2(f0, f1, 0x44);
+                const __m512i xh = _mm512_shuffle_i64x2(f0, f1, 0xEE);
+                const __m512i xs = _mm512_xor_si512(xl, xh);
+                const __m512i xl_lo = _mm512_and_si512(xl, mask_0f);
+                const __m512i xl_hi = _mm512_and_si512(_mm512_srli_epi16(xl, 4), mask_0f);
+                const __m512i xh_lo = _mm512_and_si512(xh, mask_0f);
+                const __m512i xh_hi = _mm512_and_si512(_mm512_srli_epi16(xh, 4), mask_0f);
+                const __m512i xs_lo = _mm512_and_si512(xs, mask_0f);
+                const __m512i xs_hi = _mm512_and_si512(_mm512_srli_epi16(xs, 4), mask_0f);
+                const TowerTwiddle* twp = tw;
+                CHEETAH_PK_Q_OPAQUE(twp);
+                for (uint32_t ei = 0u; ei < num_dst; ++ei) {
+                    const Avx512LutPair l0 = avx512_load_lut(kNibblePairTbl.entry, twp[ei].k0);
+                    const Avx512LutPair l1 = avx512_load_lut(kNibblePairTbl.entry, twp[ei].k1);
+                    const Avx512LutPair l2 = avx512_load_lut(kNibblePairTbl.entry, twp[ei].k2);
+                    const __m512i p0 = _mm512_xor_si512(
+                        _mm512_shuffle_epi8(l0.lo, xl_lo), _mm512_shuffle_epi8(l0.hi, xl_hi));
+                    const __m512i rlo = avx512_xor3(p0,
+                        _mm512_shuffle_epi8(l1.lo, xh_lo), _mm512_shuffle_epi8(l1.hi, xh_hi));
+                    const __m512i rhi = avx512_xor3(p0,
+                        _mm512_shuffle_epi8(l2.lo, xs_lo), _mm512_shuffle_epi8(l2.hi, xs_hi));
+                    const __m512i o0 = _mm512_shuffle_i64x2(rlo, rhi, 0x44);
+                    const __m512i o1 = _mm512_shuffle_i64x2(rlo, rhi, 0xEE);
+                    uint8_t* dp = dst_sub[ei] + off;
+                    _mm512_storeu_si512(dp, _mm512_xor_si512(_mm512_loadu_si512(dp), o0));
+                    _mm512_storeu_si512(dp + 64u, _mm512_xor_si512(_mm512_loadu_si512(dp + 64u), o1));
+                }
+            }
+            if (off + 64u <= slen) {
+                alignas(64) uint8_t f_pkt[64];
+                __m512i f = _mm512_loadu_si512(fb[0] + off);
+                uint32_t k = 1u;
+                for (; k + 1u < cnt; k += 2u) {
+                    f = avx512_xor3(f, _mm512_loadu_si512(fb[k] + off), _mm512_loadu_si512(fb[k + 1u] + off));
+                }
+                if (k < cnt) f = _mm512_xor_si512(f, _mm512_loadu_si512(fb[k] + off));
+                _mm512_store_si512(f_pkt, f);
+                for (uint32_t ei = 0u; ei < num_dst; ++ei) {
+                    tower_scale_xor_planar(dst_sub[ei] + off, f_pkt, tw[ei], 64u);
+                }
+            }
+#elif defined(CHEETAH_PK_IMPL_AVX2)
+            const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+            for (size_t off = 0u; off + 64u <= slen; off += 64u) {
+                __m256i xl = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(fb[0] + off));
+                __m256i xh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(fb[0] + off + 32u));
+                for (uint32_t k = 1u; k < cnt; ++k) {
+                    xl = _mm256_xor_si256(xl, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(fb[k] + off)));
+                    xh = _mm256_xor_si256(xh, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(fb[k] + off + 32u)));
+                }
+                const __m256i xs = _mm256_xor_si256(xl, xh);
+                const __m256i xl_lo = _mm256_and_si256(xl, mask_0f);
+                const __m256i xl_hi = _mm256_and_si256(_mm256_srli_epi16(xl, 4), mask_0f);
+                const __m256i xh_lo = _mm256_and_si256(xh, mask_0f);
+                const __m256i xh_hi = _mm256_and_si256(_mm256_srli_epi16(xh, 4), mask_0f);
+                const __m256i xs_lo = _mm256_and_si256(xs, mask_0f);
+                const __m256i xs_hi = _mm256_and_si256(_mm256_srli_epi16(xs, 4), mask_0f);
+                const TowerTwiddle* twp = tw;
+                CHEETAH_PK_Q_OPAQUE(twp);
+                for (uint32_t ei = 0u; ei < num_dst; ++ei) {
+                    uint8_t* dp = dst_sub[ei] + off;
+                    const __m256i p0 = avx2_gf_mul_nibbles(xl_lo, xl_hi, twp[ei].k0);
+                    const __m256i rlo = _mm256_xor_si256(p0, avx2_gf_mul_nibbles(xh_lo, xh_hi, twp[ei].k1));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp),
+                        _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp)), rlo));
+                    const __m256i rhi = _mm256_xor_si256(p0, avx2_gf_mul_nibbles(xs_lo, xs_hi, twp[ei].k2));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 32u),
+                        _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dp + 32u)), rhi));
+                }
+            }
+#elif defined(CHEETAH_PK_IMPL_SSSE3)
+            const __m128i mask_0f = _mm_set1_epi8(0x0F);
+            for (size_t off = 0u; off + 64u <= slen; off += 64u) {
+                for (size_t h = 0u; h < 32u; h += 16u) {
+                    __m128i xl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(fb[0] + off + h));
+                    __m128i xh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(fb[0] + off + 32u + h));
+                    for (uint32_t k = 1u; k < cnt; ++k) {
+                        xl = _mm_xor_si128(xl, _mm_loadu_si128(reinterpret_cast<const __m128i*>(fb[k] + off + h)));
+                        xh = _mm_xor_si128(xh, _mm_loadu_si128(reinterpret_cast<const __m128i*>(fb[k] + off + 32u + h)));
+                    }
+                    const __m128i xs = _mm_xor_si128(xl, xh);
+                    const __m128i xl_lo = _mm_and_si128(xl, mask_0f);
+                    const __m128i xl_hi = _mm_and_si128(_mm_srli_epi16(xl, 4), mask_0f);
+                    const __m128i xh_lo = _mm_and_si128(xh, mask_0f);
+                    const __m128i xh_hi = _mm_and_si128(_mm_srli_epi16(xh, 4), mask_0f);
+                    const __m128i xs_lo = _mm_and_si128(xs, mask_0f);
+                    const __m128i xs_hi = _mm_and_si128(_mm_srli_epi16(xs, 4), mask_0f);
+                    const TowerTwiddle* twp = tw;
+                    CHEETAH_PK_Q_OPAQUE(twp);
+                    for (uint32_t ei = 0u; ei < num_dst; ++ei) {
+                        uint8_t* dp = dst_sub[ei] + off + h;
+                        const __m128i p0 = ssse3_gf_mul_nibbles(xl_lo, xl_hi, twp[ei].k0);
+                        const __m128i rlo = _mm_xor_si128(p0, ssse3_gf_mul_nibbles(xh_lo, xh_hi, twp[ei].k1));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dp),
+                            _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dp)), rlo));
+                        const __m128i rhi = _mm_xor_si128(p0, ssse3_gf_mul_nibbles(xs_lo, xs_hi, twp[ei].k2));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32u),
+                            _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dp + 32u)), rhi));
+                    }
+                }
+            }
+#elif defined(CHEETAH_PK_IMPL_WASM_SIMD128)
+            const v128_t mask_0f = wasm_i8x16_splat(0x0F);
+            for (size_t off = 0u; off + 64u <= slen; off += 64u) {
+                for (size_t h = 0u; h < 32u; h += 16u) {
+                    v128_t xl = wasm_v128_load(static_cast<const void*>(fb[0] + off + h));
+                    v128_t xh = wasm_v128_load(static_cast<const void*>(fb[0] + off + 32u + h));
+                    for (uint32_t k = 1u; k < cnt; ++k) {
+                        xl = wasm_v128_xor(xl, wasm_v128_load(static_cast<const void*>(fb[k] + off + h)));
+                        xh = wasm_v128_xor(xh, wasm_v128_load(static_cast<const void*>(fb[k] + off + 32u + h)));
+                    }
+                    const v128_t xs = wasm_v128_xor(xl, xh);
+                    const v128_t xl_lo = wasm_v128_and(xl, mask_0f);
+                    const v128_t xl_hi = wasm_u8x16_shr(xl, 4);
+                    const v128_t xh_lo = wasm_v128_and(xh, mask_0f);
+                    const v128_t xh_hi = wasm_u8x16_shr(xh, 4);
+                    const v128_t xs_lo = wasm_v128_and(xs, mask_0f);
+                    const v128_t xs_hi = wasm_u8x16_shr(xs, 4);
+                    for (uint32_t ei = 0u; ei < num_dst; ++ei) {
+                        uint8_t* dp = dst_sub[ei] + off + h;
+                        const v128_t p0 = wasm_simd128_gf_mul_nibbles(xl_lo, xl_hi, tw[ei].k0);
+                        const v128_t rlo = wasm_v128_xor(p0, wasm_simd128_gf_mul_nibbles(xh_lo, xh_hi, tw[ei].k1));
+                        wasm_v128_store(static_cast<void*>(dp),
+                            wasm_v128_xor(wasm_v128_load(static_cast<const void*>(dp)), rlo));
+                        const v128_t rhi = wasm_v128_xor(p0, wasm_simd128_gf_mul_nibbles(xs_lo, xs_hi, tw[ei].k2));
+                        wasm_v128_store(static_cast<void*>(dp + 32u),
+                            wasm_v128_xor(wasm_v128_load(static_cast<const void*>(dp + 32u)), rhi));
+                    }
+                }
+            }
+#elif defined(CHEETAH_PK_IMPL_NEON)
+            const uint8x16_t mask_0f = vdupq_n_u8(0x0F);
+            for (size_t off = 0u; off + 64u <= slen; off += 64u) {
+                for (size_t h = 0u; h < 32u; h += 16u) {
+                    uint8x16_t xl = vld1q_u8(fb[0] + off + h);
+                    uint8x16_t xh = vld1q_u8(fb[0] + off + 32u + h);
+                    for (uint32_t k = 1u; k < cnt; ++k) {
+                        xl = veorq_u8(xl, vld1q_u8(fb[k] + off + h));
+                        xh = veorq_u8(xh, vld1q_u8(fb[k] + off + 32u + h));
+                    }
+                    const uint8x16_t xs = veorq_u8(xl, xh);
+                    const uint8x16_t xl_lo = vandq_u8(xl, mask_0f);
+                    const uint8x16_t xl_hi = vshrq_n_u8(xl, 4);
+                    const uint8x16_t xh_lo = vandq_u8(xh, mask_0f);
+                    const uint8x16_t xh_hi = vshrq_n_u8(xh, 4);
+                    const uint8x16_t xs_lo = vandq_u8(xs, mask_0f);
+                    const uint8x16_t xs_hi = vshrq_n_u8(xs, 4);
+                    const TowerTwiddle* twp = tw;
+                    CHEETAH_PK_Q_OPAQUE(twp);
+                    for (uint32_t ei = 0u; ei < num_dst; ++ei) {
+                        const NeonTbl t0 = neon_load_tbl(kSplitNibbleTbl.lo[twp[ei].k0], kSplitNibbleTbl.hi[twp[ei].k0]);
+                        const NeonTbl t1 = neon_load_tbl(kSplitNibbleTbl.lo[twp[ei].k1], kSplitNibbleTbl.hi[twp[ei].k1]);
+                        const NeonTbl t2 = neon_load_tbl(kSplitNibbleTbl.lo[twp[ei].k2], kSplitNibbleTbl.hi[twp[ei].k2]);
+                        const uint8x16_t p0 = neon_gf_mul_nibbles(xl_lo, xl_hi, t0);
+                        const uint8x16_t rlo = neon_gf_mul_xor_nibbles(p0, xh_lo, xh_hi, t1);
+                        const uint8x16_t rhi = neon_gf_mul_xor_nibbles(p0, xs_lo, xs_hi, t2);
+                        uint8_t* dp = dst_sub[ei] + off + h;
+                        vst1q_u8(dp, veorq_u8(vld1q_u8(dp), rlo));
+                        vst1q_u8(dp + 32u, veorq_u8(vld1q_u8(dp + 32u), rhi));
+                    }
+                }
+            }
+#else
+            for (size_t off = 0u; off + 64u <= slen; off += 64u) {
+                for (size_t j = 0u; j < 32u; ++j) {
+                    uint8_t x0 = fb[0][off + j];
+                    uint8_t x1 = fb[0][off + 32u + j];
+                    for (uint32_t k = 1u; k < cnt; ++k) {
+                        x0 ^= fb[k][off + j];
+                        x1 ^= fb[k][off + 32u + j];
+                    }
+                    const uint8_t xs = static_cast<uint8_t>(x0 ^ x1);
+                    for (uint32_t ei = 0u; ei < num_dst; ++ei) {
+                        const uint8_t p0 = pk_gf256_mul(tw[ei].k0, x0);
+                        dst_sub[ei][off + j] ^= static_cast<uint8_t>(p0 ^ pk_gf256_mul(tw[ei].k1, x1));
+                        dst_sub[ei][off + 32u + j] ^= static_cast<uint8_t>(p0 ^ pk_gf256_mul(tw[ei].k2, xs));
+                    }
+                }
+            }
+#endif
+        }
+#undef CHEETAH_PK_Q_OPAQUE
+    }
 
 }  // namespace

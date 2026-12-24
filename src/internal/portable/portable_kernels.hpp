@@ -137,6 +137,35 @@ struct PortableKernelTable {
                                   uint32_t n_par,
                                   uint32_t n_dim,
                                   uint8_t* __restrict out_logs) noexcept = nullptr;
+
+    // CH-ALG-R4-01: Fiber-batched Quotient Decoding strip kernels (1..4 outputs, <= 16 sources/batch).
+    void (*quotient_strip_gf8)(uint8_t* const dsts[4],
+                               uint32_t num_dst,
+                               const uint8_t* const* shards,
+                               const uint32_t* dirty_slots,
+                               const uint16_t dirty_off[4],
+                               const uint16_t dirty_cnt[4],
+                               const uint32_t* clean_slots,
+                               const uint32_t* batch_off,
+                               const uint8_t* batch_cnt,
+                               const uint8_t* q_byte_col4,
+                               uint32_t num_batches,
+                               size_t sub,
+                               size_t slen) noexcept = nullptr;
+
+    void (*quotient_strip_tower_planar)(uint8_t* const dsts[4],
+                                        uint32_t num_dst,
+                                        const uint8_t* const* shards,
+                                        const uint32_t* dirty_slots,
+                                        const uint16_t dirty_off[4],
+                                        const uint16_t dirty_cnt[4],
+                                        const uint32_t* clean_slots,
+                                        const uint32_t* batch_off,
+                                        const uint8_t* batch_cnt,
+                                        const TowerTwiddle* q_tw_col4,
+                                        uint32_t num_batches,
+                                        size_t sub,
+                                        size_t slen) noexcept = nullptr;
 };
 
 const PortableKernelTable& get_portable_kernels_scalar() noexcept;

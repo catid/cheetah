@@ -3,6 +3,7 @@
 #include "core/regime2b_tower_lch.hpp"
 #include "core/nothrow_vec.hpp"
 #include "core/shard_layout.hpp"
+#include "core/quotient_repair.hpp"
 
 #include <algorithm>
 #include <array>
@@ -6571,6 +6572,172 @@ struct Regime2BTowerLCH::Impl {
         if (did_nt) sfence_x86();
     }
 
+    inline bool should_try_quotient_repair(uint32_t e_d) const noexcept {
+        return profile == LCHProfile::HighRate && !has_spillover && !has_gl8_conj &&
+               use_planar && log_exp != nullptr && !subspace_pt.empty() &&
+               e_d >= 1u && e_d <= quotient_repair::kMaxQuotientTargets &&
+               M >= 32u && K >= 96u && block >= 32u;
+    }
+
+    static constexpr uint32_t quotient_max_batch_ptrs() noexcept {
+        return 16u;
+    }
+
+    CHEETAH_NOINLINE_NOVEC void run_quotient_schedule_tail(
+        uint8_t* const* shards,
+        const quotient_repair::QuotientScheduleView& qv,
+        size_t tail_off,
+        size_t tail_bytes) const noexcept {
+        if (tail_bytes == 0u || qv.e_target == 0u || qv.e_target > 4u) return;
+        const ShardTailLayout tl = make_shard_tail_layout(tail_bytes, uint8_t{2u}, uint8_t{64u}, use_planar);
+        alignas(64) uint8_t dst_pkts[4][64]{};
+        alignas(64) uint8_t raw_tail[64];
+        alignas(64) uint8_t f_pkt[64];
+
+        for (uint32_t ei = 0u; ei < qv.e_target; ++ei) {
+            const uint32_t dcnt = qv.dirty_cnt[ei];
+            if (dcnt == 0u) continue;
+            const uint32_t base_d = qv.dirty_off[ei];
+            std::memcpy(raw_tail, shards[qv.dirty_slots[base_d]] + tail_off, tail_bytes);
+            for (uint32_t k = 1u; k < dcnt; ++k) {
+                const uint8_t* sp = shards[qv.dirty_slots[base_d + k]] + tail_off;
+                for (size_t j = 0u; j < tail_bytes; ++j) raw_tail[j] ^= sp[j];
+            }
+            stage_tail_in(dst_pkts[ei], raw_tail, tl);
+        }
+
+        for (uint32_t b = 0u; b < qv.num_batches; ++b) {
+            const uint32_t cnt = qv.batch_cnt[b];
+            if (cnt == 0u) continue;
+            const uint32_t boff = qv.batch_off[b];
+            std::memcpy(raw_tail, shards[qv.clean_slots[boff]] + tail_off, tail_bytes);
+            for (uint32_t k = 1u; k < cnt; ++k) {
+                const uint8_t* sp = shards[qv.clean_slots[boff + k]] + tail_off;
+                for (size_t j = 0u; j < tail_bytes; ++j) raw_tail[j] ^= sp[j];
+            }
+            stage_tail_in(f_pkt, raw_tail, tl);
+            if (qv.all_byte) {
+                const uint8_t* qb = qv.q_byte_col4 + static_cast<size_t>(b) * 4u;
+                for (uint32_t ei = 0u; ei < qv.e_target; ++ei) {
+                    const TowerTwiddle btw = make_tower_twiddle_fast(qb[ei]);
+                    tower_scale_xor_mem_gfni(dst_pkts[ei], f_pkt, btw, size_t{64u});
+                }
+            } else {
+                const TowerTwiddle* tw = qv.q_tw_col4 + static_cast<size_t>(b) * 4u;
+                for (uint32_t ei = 0u; ei < qv.e_target; ++ei) {
+                    tower_scale_xor_mem_gfni(dst_pkts[ei], f_pkt, tw[ei], size_t{64u});
+                }
+            }
+        }
+
+        for (uint32_t ei = 0u; ei < qv.e_target; ++ei) {
+            commit_tail_out(shards[qv.target_slots[ei]] + tail_off, dst_pkts[ei], tl);
+        }
+    }
+
+    CHEETAH_NOINLINE void run_quotient_schedule_range(
+        uint8_t* const* shards,
+        const quotient_repair::QuotientScheduleView& qv,
+        size_t range_off,
+        size_t range_len) const noexcept {
+        uint8_t* dsts[4] = {
+            shards[qv.target_slots[0]],
+            (qv.e_target > 1u) ? shards[qv.target_slots[1]] : nullptr,
+            (qv.e_target > 2u) ? shards[qv.target_slots[2]] : nullptr,
+            (qv.e_target > 3u) ? shards[qv.target_slots[3]] : nullptr,
+        };
+        const uint8_t* const* s_ro = shards;
+        const size_t bulk = range_len & ~size_t{63u};
+        constexpr size_t kQuotStrip = 4096u;
+        for (size_t sub = 0u; sub < bulk; sub += kQuotStrip) {
+            const size_t slen = std::min<size_t>(kQuotStrip, bulk - sub);
+            if (qv.all_byte) {
+                quotient_strip_byte_gfni(dsts, qv.e_target, s_ro, qv.dirty_slots, qv.dirty_off,
+                                         qv.dirty_cnt, qv.clean_slots, qv.batch_off, qv.batch_cnt,
+                                         qv.q_byte_col4, qv.num_batches, range_off + sub, slen);
+            } else {
+                quotient_strip_tower_gfni(dsts, qv.e_target, s_ro, qv.dirty_slots, qv.dirty_off,
+                                          qv.dirty_cnt, qv.clean_slots, qv.batch_off, qv.batch_cnt,
+                                          qv.q_tw_col4, qv.num_batches, range_off + sub, slen);
+            }
+        }
+        if (const size_t tail = range_len & size_t{63u}; tail > 0u) [[unlikely]] {
+            run_quotient_schedule_tail(shards, qv, range_off + bulk, tail);
+        }
+    }
+
+    CHEETAH_NOINLINE CodecStatus exec_quotient_schedule(
+        uint8_t* const* shards,
+        const uint8_t* erased_mask,
+        const quotient_repair::QuotientScheduleView& qv,
+        uint32_t erased_par_cnt,
+        size_t shard_bytes,
+        CodecWorkspace& workspace,
+        PinnedThreadPool* pool,
+        DecodeMode mode) const {
+        const size_t num_stripes = shard_bytes / 64u;
+        if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
+            strategy == ParallelStrategy::SingleThread) {
+            run_quotient_schedule_range(shards, qv, 0u, shard_bytes);
+        } else {
+            if (!r2b_pool_dispatch_chunks(
+                    pool, num_stripes, [&](const ThreadContext&, size_t sb, size_t se) noexcept {
+                        if (sb < se) {
+                            run_quotient_schedule_range(shards, qv, sb * 64u, (se - sb) * 64u);
+                        }
+                    })) {
+                return CodecStatus::InternalError;
+            }
+            if (const size_t tail = shard_bytes & size_t{63u}; tail > 0u) {
+                run_quotient_schedule_tail(shards, qv, num_stripes * 64u, tail);
+            }
+        }
+        if (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u && qv.needs_parity_reencode) {
+            return encode_internal(shards, shards + K, erased_mask + K, shard_bytes, workspace, pool);
+        }
+        return CodecStatus::Ok;
+    }
+
+    CHEETAH_NOINLINE bool try_exec_quotient_oneshot(uint8_t* const* shards,
+                                                    const uint8_t* erased_mask,
+                                                    uint32_t e_d,
+                                                    uint32_t erased_par_cnt,
+                                                    size_t shard_bytes,
+                                                    CodecWorkspace& workspace,
+                                                    PinnedThreadPool* pool,
+                                                    DecodeMode mode,
+                                                    CodecStatus& out_status) const {
+        if (!should_try_quotient_repair(e_d)) return false;
+        if (e_d <= 2u && (mode == DecodeMode::RecoverDataOnly || erased_par_cnt == 0u) &&
+            K >= 384u && static_cast<uint64_t>(K) * shard_bytes < (2ULL << 20)) {
+            return false;
+        }
+        const uint32_t max_e = (mode == DecodeMode::RecoverAllErased &&
+                                (e_d + erased_par_cnt) <= quotient_repair::kMaxQuotientTargets)
+                                   ? (e_d + erased_par_cnt)
+                                   : e_d;
+        const uint32_t d = quotient_repair::choose_quotient_fiber_dim(K, M, block, n_dim, max_e);
+        if (d < 3u) return false;
+        const uint32_t max_g = 1u << d;
+
+        quotient_repair::QuotientScratchBuffers qbuf{};
+        if (!quotient_repair::carve_quotient_workspace(
+                workspace.data(), workspace.capacity_bytes(), K, max_g, /*need_tw16=*/true, qbuf)) {
+            return false;
+        }
+        quotient_repair::QuotientScheduleView qv{};
+        if (!quotient_repair::build_quotient_schedule_gf16(
+                K, M, block, n_par, n_dim, block_dim, erased_mask, e_d, erased_par_cnt,
+                mode == DecodeMode::RecoverAllErased, quotient_max_batch_ptrs(),
+                subspace_pt.data(), log_exp->log_tbl.data(), log_exp->exp_tbl.data(), alpha, qbuf,
+                qv)) {
+            return false;
+        }
+        out_status = exec_quotient_schedule(shards, erased_mask, qv, erased_par_cnt, shard_bytes,
+                                            workspace, pool, mode);
+        return true;
+    }
+
     CHEETAH_NOINLINE CodecStatus exec_direct_bary_oneshot(uint8_t* const* shards,
                                                           const uint8_t* erased_mask,
                                                           uint32_t e_d,
@@ -8016,6 +8183,15 @@ struct Regime2BTowerLCH::Impl {
             return encode_internal(shards, shards + K, erased_mask + K, shard_bytes, workspace, pool);
         }
 
+        // CH-ALG-R4-01: Erasure-Adaptive Quotient Decoding (1..4 targets, 1-pass mixed D+P).
+        {
+            CodecStatus qst = CodecStatus::Ok;
+            if (try_exec_quotient_oneshot(shards, erased_mask, erased_data_cnt, erased_par_cnt,
+                                          shard_bytes, workspace, pool, mode, qst)) {
+                return qst;
+            }
+        }
+
         // Stage-3 #6A: Wider Zero-FWHT Barycentric Streaming (1 <= E_d <= 16, amortized for S/nt!).
         if (should_use_direct_bary_oneshot(erased_data_cnt, erased_par_cnt, shard_bytes, pool)) {
             return exec_direct_bary_oneshot(shards, erased_mask, erased_data_cnt, erased_par_cnt,
@@ -8443,6 +8619,14 @@ struct Regime2BTowerLCH::DecodePlanHandle::Impl {
     uint32_t erased_par_cnt = 0;
     bool use_single_xor = false;
     uint32_t raid5_target = 0;
+    bool use_quotient_bary = false;
+    quotient_repair::QuotientScheduleView quot_view{};
+    std::vector<uint32_t> quot_dirty_slots;
+    std::vector<uint32_t> quot_clean_slots;
+    std::vector<uint32_t> quot_batch_off;
+    std::vector<uint8_t> quot_batch_cnt;
+    std::vector<uint8_t> quot_byte_col4;
+    std::vector<TowerTwiddle> quot_tw_col4;
     bool use_direct_bary = false;
     uint32_t single_erased_blk = 0;
     uint32_t single_erased_out_lim = 0;
@@ -8530,7 +8714,8 @@ struct Regime2BTowerLCH::DecodePlanHandle::Impl {
     static Regime2BTowerLCH::DecodePlanHandle build_decode_plan(
         const Regime2BTowerLCH::Impl& im,
         const uint8_t* erased_mask,
-        bool rec_all_hint) {
+        bool rec_all_hint,
+        bool allow_mixed_par_targets = false) {
         uint32_t last_d = 0u;
         uint32_t last_p = 0u;
         const uint32_t e_d = count_nonzero_u8_avx2(erased_mask, im.K, &last_d);
@@ -8559,6 +8744,82 @@ struct Regime2BTowerLCH::DecodePlanHandle::Impl {
             return handle;
         }
         if (e_d == 0u) return handle;
+
+        if (im.should_try_quotient_repair(e_d)) {
+            const uint32_t max_e =
+                (allow_mixed_par_targets && (e_d + e_p) <= quotient_repair::kMaxQuotientTargets)
+                    ? (e_d + e_p)
+                    : e_d;
+            const uint32_t d =
+                quotient_repair::choose_quotient_fiber_dim(im.K, im.M, im.block, im.n_dim, max_e);
+            if (d >= 3u) {
+                const uint32_t max_g = 1u << d;
+                const uint32_t max_dirty = quotient_repair::kMaxQuotientTargets * (max_g - 1u);
+                const uint32_t max_clean = im.K + quotient_repair::kMaxQuotientTargets * max_g;
+                const uint32_t max_batches =
+                    (max_g <= 8u)
+                        ? ((im.K / 8u) + 16u)
+                        : ((((im.K + max_g - 1u) / max_g) + 8u) * ((max_g + 15u) / 16u));
+                p.quot_dirty_slots.resize(max_dirty);
+                p.quot_clean_slots.resize(max_clean);
+                p.quot_batch_off.resize(max_batches);
+                p.quot_batch_cnt.resize(max_batches);
+                p.quot_byte_col4.resize(static_cast<size_t>(max_batches) * 4u);
+                p.quot_tw_col4.resize(static_cast<size_t>(max_batches) * 4u);
+
+                quotient_repair::QuotientScratchBuffers qbuf{
+                    p.quot_dirty_slots.data(), max_dirty,
+                    p.quot_clean_slots.data(), max_clean,
+                    p.quot_batch_off.data(),
+                    p.quot_batch_cnt.data(),
+                    p.quot_byte_col4.data(),
+                    p.quot_tw_col4.data(),
+                    max_batches,
+                };
+                if (quotient_repair::build_quotient_schedule_gf16(
+                        im.K, im.M, im.block, im.n_par, im.n_dim, im.block_dim, erased_mask,
+                        e_d, e_p, allow_mixed_par_targets, im.quotient_max_batch_ptrs(),
+                        im.subspace_pt.data(), im.log_exp->log_tbl.data(),
+                        im.log_exp->exp_tbl.data(), im.alpha, qbuf, p.quot_view)) {
+                    uint32_t used_dirty = 0u;
+                    for (uint32_t i = 0u; i < p.quot_view.e_target; ++i) {
+                        used_dirty = std::max<uint32_t>(
+                            used_dirty, static_cast<uint32_t>(p.quot_view.dirty_off[i]) +
+                                            static_cast<uint32_t>(p.quot_view.dirty_cnt[i]));
+                    }
+                    uint32_t used_clean = 0u;
+                    if (p.quot_view.num_batches > 0u) {
+                        const uint32_t lb = p.quot_view.num_batches - 1u;
+                        used_clean = p.quot_batch_off[lb] + p.quot_batch_cnt[lb];
+                    }
+                    p.quot_dirty_slots.resize(used_dirty);
+                    p.quot_clean_slots.resize(used_clean);
+                    p.quot_batch_off.resize(p.quot_view.num_batches);
+                    p.quot_batch_cnt.resize(p.quot_view.num_batches);
+                    p.quot_byte_col4.resize(static_cast<size_t>(p.quot_view.num_batches) * 4u);
+                    if (p.quot_view.all_byte) {
+                        p.quot_tw_col4.clear();
+                        p.quot_tw_col4.shrink_to_fit();
+                    } else {
+                        p.quot_tw_col4.resize(static_cast<size_t>(p.quot_view.num_batches) * 4u);
+                    }
+                    p.quot_view.dirty_slots = p.quot_dirty_slots.data();
+                    p.quot_view.clean_slots = p.quot_clean_slots.data();
+                    p.quot_view.batch_off = p.quot_batch_off.data();
+                    p.quot_view.batch_cnt = p.quot_batch_cnt.data();
+                    p.quot_view.q_byte_col4 = p.quot_byte_col4.data();
+                    p.quot_view.q_tw_col4 = p.quot_view.all_byte ? nullptr : p.quot_tw_col4.data();
+                    p.use_quotient_bary = true;
+                    return handle;
+                }
+                p.quot_dirty_slots.clear();
+                p.quot_clean_slots.clear();
+                p.quot_batch_off.clear();
+                p.quot_batch_cnt.clear();
+                p.quot_byte_col4.clear();
+                p.quot_tw_col4.clear();
+            }
+        }
 
         if (im.should_use_direct_bary(e_d)) {
             p.use_direct_bary = true;
@@ -8914,6 +9175,11 @@ struct Regime2BTowerLCH::DecodePlanHandle::Impl {
         if (p.erased_data_cnt + p.erased_par_cnt == 0u) return 0u;
         if (p.erased_data_cnt == 0u && mode == DecodeMode::RecoverDataOnly) return 0u;
         if (p.use_single_xor || (im->profile == LCHProfile::HighRate && im->M == 1u)) return 0u;
+        if (p.use_quotient_bary &&
+            (mode == DecodeMode::RecoverDataOnly || p.erased_par_cnt == 0u ||
+             !p.quot_view.needs_parity_reencode)) {
+            return 0u;
+        }
         if (p.use_direct_bary && (mode == DecodeMode::RecoverDataOnly || p.erased_par_cnt == 0u)) {
             return 0u;
         }
@@ -8936,8 +9202,28 @@ struct Regime2BTowerLCH::DecodePlanHandle::Impl {
 
         const bool rec_all = (mode == DecodeMode::RecoverAllErased);
         auto pay = std::make_shared<PreparedRepairPayload>();
-        pay->handle = build_decode_plan(*im, out_plan.desc.erased_mask.data(), rec_all);
+        pay->handle = build_decode_plan(*im, out_plan.desc.erased_mask.data(), rec_all, rec_all);
         const auto& p = *pay->handle.impl;
+
+        if (p.use_quotient_bary) {
+            out_plan.desc.selected_survivor_indices.clear();
+            out_plan.desc.selected_survivor_indices.reserve(
+                p.quot_dirty_slots.size() + p.quot_clean_slots.size());
+            out_plan.desc.selected_survivor_indices.insert(
+                out_plan.desc.selected_survivor_indices.end(),
+                p.quot_dirty_slots.begin(), p.quot_dirty_slots.end());
+            out_plan.desc.selected_survivor_indices.insert(
+                out_plan.desc.selected_survivor_indices.end(),
+                p.quot_clean_slots.begin(), p.quot_clean_slots.end());
+            std::sort(out_plan.desc.selected_survivor_indices.begin(),
+                      out_plan.desc.selected_survivor_indices.end());
+            out_plan.desc.selected_survivor_indices.erase(
+                std::unique(out_plan.desc.selected_survivor_indices.begin(),
+                            out_plan.desc.selected_survivor_indices.end()),
+                out_plan.desc.selected_survivor_indices.end());
+            out_plan.desc.survivor_count =
+                static_cast<uint32_t>(out_plan.desc.selected_survivor_indices.size());
+        }
 
         const uint32_t ed = out_plan.desc.erased_data_count;
         const uint32_t total_e = out_plan.desc.total_erased_count;
@@ -8945,7 +9231,7 @@ struct Regime2BTowerLCH::DecodePlanHandle::Impl {
             out_plan.desc.strategy = RepairStrategy::ZeroLoss;
         } else if (p.use_single_xor || (im->profile == LCHProfile::HighRate && im->M == 1u)) {
             out_plan.desc.strategy = RepairStrategy::SingleXor;
-        } else if (p.use_direct_bary) {
+        } else if (p.use_quotient_bary || p.use_direct_bary) {
             out_plan.desc.strategy = RepairStrategy::ScaledCauchy;
         } else if (ed > 0u && im->profile == LCHProfile::HighRate && p.single_erased_blk == 0u) {
             if (p.high_can_crop_bulk) {
@@ -8960,7 +9246,9 @@ struct Regime2BTowerLCH::DecodePlanHandle::Impl {
         }
 
         size_t cbytes = 0u;
-        if (p.use_direct_bary) {
+        if (p.use_quotient_bary) {
+            cbytes = p.quot_byte_col4.size() + p.quot_tw_col4.size() * sizeof(TowerTwiddle);
+        } else if (p.use_direct_bary) {
             for (uint32_t m = 0u; m < p.erased_data_cnt; ++m) {
                 cbytes += p.bary_tw[m].size() * sizeof(TowerTwiddle);
             }
@@ -9005,6 +9293,13 @@ struct Regime2BTowerLCH::DecodePlanHandle::Impl {
         if (p.erased_data_cnt == 0u && mode == DecodeMode::RecoverDataOnly) return CodecStatus::Ok;
         if (p.use_single_xor || (im->profile == LCHProfile::HighRate && im->M == 1u)) {
             return im->exec_raid5_decode(shards, p.raid5_target, shard_bytes, pool);
+        }
+        if (p.use_quotient_bary &&
+            (mode == DecodeMode::RecoverDataOnly || p.erased_par_cnt == 0u ||
+             !p.quot_view.needs_parity_reencode)) {
+            return im->exec_quotient_schedule(
+                shards, plan.desc.erased_mask.data(), p.quot_view, p.erased_par_cnt, shard_bytes,
+                workspace, pool, mode);
         }
         if (p.use_direct_bary && (mode == DecodeMode::RecoverDataOnly || p.erased_par_cnt == 0u)) {
             return im->exec_direct_bary_planned(
@@ -9504,6 +9799,10 @@ CodecStatus Regime2BTowerLCH::decode_with_plan(const DecodePlanHandle& plan,
                                       workspace, pool);
     }
 
+    if (p.use_quotient_bary) {
+        return impl_->exec_quotient_schedule(
+            shards, erased_mask, p.quot_view, p.erased_par_cnt, shard_bytes, workspace, pool, mode);
+    }
     if (p.use_direct_bary) {
         return impl_->exec_direct_bary_planned(
             shards, erased_mask, p.bary_d_erased.data(), p.bary_surv_idx.data(), p.bary_tw.data(),

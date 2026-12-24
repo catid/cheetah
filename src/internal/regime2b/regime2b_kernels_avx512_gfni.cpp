@@ -6838,6 +6838,272 @@ void sfence_x86() noexcept {
     _mm_sfence();
 }
 
+
+CHEETAH_NOINLINE void quotient_strip_byte_gfni(uint8_t* const dsts[4],
+                              uint32_t num_dst,
+                              const uint8_t* const* shards,
+                              const uint32_t* dirty_slots,
+                              const uint16_t dirty_off[4],
+                              const uint16_t dirty_cnt[4],
+                              const uint32_t* clean_slots,
+                              const uint32_t* batch_off,
+                              const uint8_t* batch_cnt,
+                              const uint8_t* q_byte_col4,
+                              uint32_t num_batches,
+                              size_t sub,
+                              size_t slen) noexcept {
+    if (num_dst == 0u || num_dst > 4u || slen == 0u) return;
+
+    for (uint32_t ei = 0u; ei < num_dst; ++ei) {
+        uint8_t* dp = dsts[ei] + sub;
+        const uint32_t dcnt = dirty_cnt[ei];
+        if (dcnt == 0u) {
+            std::memset(dp, 0, slen);
+            continue;
+        }
+        const uint32_t base_d = dirty_off[ei];
+        for (uint32_t p = 0u; p < dcnt; p += 16u) {
+            const uint32_t c = ((dcnt - p) < 16u) ? (dcnt - p) : 16u;
+            const uint8_t* sb[16];
+            for (uint32_t k = 0u; k < c; ++k) sb[k] = shards[dirty_slots[base_d + p + k]] + sub;
+            for (size_t off = 0u; off < slen; off += 64u) {
+                const uint8_t* const* sbp = sb;
+                CHEETAH_ASM_KEEP("+r"(sbp));
+                __m512i u = loadu512(sbp[0] + off);
+                uint32_t k = 1u;
+                for (; k + 1u < c; k += 2u) {
+                    u = xor3_512(u, loadu512(sbp[k] + off), loadu512(sbp[k + 1u] + off));
+                }
+                if (k < c) u = _mm512_xor_si512(u, loadu512(sbp[k] + off));
+                if (p == 0u) storeu512(dp + off, u);
+                else storeu512(dp + off, _mm512_xor_si512(loadu512(dp + off), u));
+            }
+        }
+    }
+
+    uint8_t* const d0 = dsts[0] + sub;
+    uint8_t* const d1 = (num_dst > 1u) ? (dsts[1] + sub) : nullptr;
+    uint8_t* const d2 = (num_dst > 2u) ? (dsts[2] + sub) : nullptr;
+    uint8_t* const d3 = (num_dst > 3u) ? (dsts[3] + sub) : nullptr;
+
+    for (uint32_t b = 0u; b < num_batches; ++b) {
+        const uint32_t cnt = batch_cnt[b];
+        const uint32_t boff = batch_off[b];
+        const uint8_t* fb[32];
+        for (uint32_t k = 0u; k < cnt; ++k) fb[k] = shards[clean_slots[boff + k]] + sub;
+        const uint8_t* qb = q_byte_col4 + static_cast<size_t>(b) * 4u;
+
+        const __m512i m0 = bcast_u8_512(qb[0]);
+        const __m512i m1 = (num_dst > 1u) ? bcast_u8_512(qb[1]) : _mm512_setzero_si512();
+        const __m512i m2 = (num_dst > 2u) ? bcast_u8_512(qb[2]) : _mm512_setzero_si512();
+        const __m512i m3 = (num_dst > 3u) ? bcast_u8_512(qb[3]) : _mm512_setzero_si512();
+
+        const size_t slen128 = slen & ~size_t{127u};
+        size_t off = 0u;
+        for (; off < slen128; off += 128u) {
+            const uint8_t* const* fbp = fb;
+            CHEETAH_ASM_KEEP("+r"(fbp));
+            __m512i fa = loadu512(fbp[0] + off);
+            __m512i fbv = loadu512(fbp[0] + off + 64u);
+            uint32_t k = 1u;
+            for (; k + 1u < cnt; k += 2u) {
+                fa = xor3_512(fa, loadu512(fbp[k] + off), loadu512(fbp[k + 1u] + off));
+                fbv = xor3_512(fbv, loadu512(fbp[k] + off + 64u), loadu512(fbp[k + 1u] + off + 64u));
+            }
+            if (k < cnt) {
+                fa = _mm512_xor_si512(fa, loadu512(fbp[k] + off));
+                fbv = _mm512_xor_si512(fbv, loadu512(fbp[k] + off + 64u));
+            }
+
+            storeu512(d0 + off, _mm512_xor_si512(loadu512(d0 + off), gf256_mul_m512(fa, m0)));
+            storeu512(d0 + off + 64u, _mm512_xor_si512(loadu512(d0 + off + 64u), gf256_mul_m512(fbv, m0)));
+            if (num_dst > 1u) {
+                storeu512(d1 + off, _mm512_xor_si512(loadu512(d1 + off), gf256_mul_m512(fa, m1)));
+                storeu512(d1 + off + 64u, _mm512_xor_si512(loadu512(d1 + off + 64u), gf256_mul_m512(fbv, m1)));
+            }
+            if (num_dst > 2u) {
+                storeu512(d2 + off, _mm512_xor_si512(loadu512(d2 + off), gf256_mul_m512(fa, m2)));
+                storeu512(d2 + off + 64u, _mm512_xor_si512(loadu512(d2 + off + 64u), gf256_mul_m512(fbv, m2)));
+            }
+            if (num_dst > 3u) {
+                storeu512(d3 + off, _mm512_xor_si512(loadu512(d3 + off), gf256_mul_m512(fa, m3)));
+                storeu512(d3 + off + 64u, _mm512_xor_si512(loadu512(d3 + off + 64u), gf256_mul_m512(fbv, m3)));
+            }
+        }
+        if (off < slen) {
+            const uint8_t* const* fbp = fb;
+            CHEETAH_ASM_KEEP("+r"(fbp));
+            __m512i f = loadu512(fbp[0] + off);
+            uint32_t k = 1u;
+            for (; k + 1u < cnt; k += 2u) {
+                f = xor3_512(f, loadu512(fbp[k] + off), loadu512(fbp[k + 1u] + off));
+            }
+            if (k < cnt) f = _mm512_xor_si512(f, loadu512(fbp[k] + off));
+
+            storeu512(d0 + off, _mm512_xor_si512(loadu512(d0 + off), gf256_mul_m512(f, m0)));
+            if (num_dst > 1u) {
+                storeu512(d1 + off, _mm512_xor_si512(loadu512(d1 + off), gf256_mul_m512(f, m1)));
+            }
+            if (num_dst > 2u) {
+                storeu512(d2 + off, _mm512_xor_si512(loadu512(d2 + off), gf256_mul_m512(f, m2)));
+            }
+            if (num_dst > 3u) {
+                storeu512(d3 + off, _mm512_xor_si512(loadu512(d3 + off), gf256_mul_m512(f, m3)));
+            }
+        }
+    }
+}
+
+void quotient_strip_tower_gfni(uint8_t* const dsts[4],
+                               uint32_t num_dst,
+                               const uint8_t* const* shards,
+                               const uint32_t* dirty_slots,
+                               const uint16_t dirty_off[4],
+                               const uint16_t dirty_cnt[4],
+                               const uint32_t* clean_slots,
+                               const uint32_t* batch_off,
+                               const uint8_t* batch_cnt,
+                               const TowerTwiddle* q_tw_col4,
+                               uint32_t num_batches,
+                               size_t sub,
+                               size_t slen) noexcept {
+    if (num_dst == 0u || num_dst > 4u || slen == 0u) return;
+
+    const size_t slen128 = slen & ~size_t{127u};
+    const bool has_tail64 = ((slen & size_t{64u}) != 0u);
+
+    // Step 1: Dirty sibling XOR-fold (keep internal 128B-planar if num_batches > 0!).
+    for (uint32_t ei = 0u; ei < num_dst; ++ei) {
+        uint8_t* dp = dsts[ei] + sub;
+        const uint32_t dcnt = dirty_cnt[ei];
+        if (dcnt == 0u) {
+            std::memset(dp, 0, slen);
+            continue;
+        }
+        const uint32_t base_d = dirty_off[ei];
+        for (uint32_t p = 0u; p < dcnt; p += 16u) {
+            const uint32_t c = ((dcnt - p) < 16u) ? (dcnt - p) : 16u;
+            const bool is_last_dirty = (p + c >= dcnt);
+            const uint8_t* sb[16];
+            for (uint32_t k = 0u; k < c; ++k) sb[k] = shards[dirty_slots[base_d + p + k]] + sub;
+
+            for (size_t off = 0u; off < slen128; off += 128u) {
+                const uint8_t* const* sbp = sb;
+                CHEETAH_ASM_KEEP("+r"(sbp));
+                __m512i u0 = loadu512(sbp[0] + off);
+                __m512i u1 = loadu512(sbp[0] + off + 64u);
+                uint32_t k = 1u;
+                for (; k + 1u < c; k += 2u) {
+                    u0 = xor3_512(u0, loadu512(sbp[k] + off), loadu512(sbp[k + 1u] + off));
+                    u1 = xor3_512(u1, loadu512(sbp[k] + off + 64u), loadu512(sbp[k + 1u] + off + 64u));
+                }
+                if (k < c) {
+                    u0 = _mm512_xor_si512(u0, loadu512(sbp[k] + off));
+                    u1 = _mm512_xor_si512(u1, loadu512(sbp[k] + off + 64u));
+                }
+                PlanarVec64 pv{_mm512_shuffle_i64x2(u0, u1, 0x44),
+                               _mm512_shuffle_i64x2(u0, u1, 0xEE)};
+                if (p > 0u) {
+                    pv.lo = _mm512_xor_si512(pv.lo, loadu512(dp + off));
+                    pv.hi = _mm512_xor_si512(pv.hi, loadu512(dp + off + 64u));
+                }
+                if (num_batches == 0u && is_last_dirty) {
+                    store_planar_128B(dp + off, pv);
+                } else {
+                    storeu512(dp + off, pv.lo);
+                    storeu512(dp + off + 64u, pv.hi);
+                }
+            }
+            if (has_tail64) {
+                const uint8_t* const* sbp = sb;
+                CHEETAH_ASM_KEEP("+r"(sbp));
+                __m512i u = loadu512(sbp[0] + slen128);
+                uint32_t k = 1u;
+                for (; k + 1u < c; k += 2u) {
+                    u = xor3_512(u, loadu512(sbp[k] + slen128), loadu512(sbp[k + 1u] + slen128));
+                }
+                if (k < c) u = _mm512_xor_si512(u, loadu512(sbp[k] + slen128));
+                if (p == 0u) storeu512(dp + slen128, u);
+                else storeu512(dp + slen128, _mm512_xor_si512(loadu512(dp + slen128), u));
+            }
+        }
+    }
+
+    uint8_t* dst_sub[4] = {
+        dsts[0] + sub,
+        (num_dst > 1u) ? (dsts[1] + sub) : nullptr,
+        (num_dst > 2u) ? (dsts[2] + sub) : nullptr,
+        (num_dst > 3u) ? (dsts[3] + sub) : nullptr,
+    };
+
+    for (uint32_t b = 0u; b < num_batches; ++b) {
+        const uint32_t cnt = batch_cnt[b];
+        const bool is_last = (b + 1u == num_batches);
+        const uint32_t boff = batch_off[b];
+        const uint8_t* fb[32];
+        for (uint32_t k = 0u; k < cnt; ++k) fb[k] = shards[clean_slots[boff + k]] + sub;
+        const TowerTwiddle* tw = q_tw_col4 + static_cast<size_t>(b) * 4u;
+
+        for (size_t off = 0u; off < slen128; off += 128u) {
+            const uint8_t* const* fbp = fb;
+            CHEETAH_ASM_KEEP("+r"(fbp));
+            __m512i f0 = loadu512(fbp[0] + off);
+            __m512i f1 = loadu512(fbp[0] + off + 64u);
+            uint32_t k = 1u;
+            for (; k + 1u < cnt; k += 2u) {
+                f0 = xor3_512(f0, loadu512(fbp[k] + off), loadu512(fbp[k + 1u] + off));
+                f1 = xor3_512(f1, loadu512(fbp[k] + off + 64u), loadu512(fbp[k + 1u] + off + 64u));
+            }
+            if (k < cnt) {
+                f0 = _mm512_xor_si512(f0, loadu512(fbp[k] + off));
+                f1 = _mm512_xor_si512(f1, loadu512(fbp[k] + off + 64u));
+            }
+            const PlanarVec64 x{_mm512_shuffle_i64x2(f0, f1, 0x44),
+                                _mm512_shuffle_i64x2(f0, f1, 0xEE)};
+            const __m512i sx = _mm512_xor_si512(x.lo, x.hi);
+
+            uint8_t* const* dp_arr = dst_sub;
+            const TowerTwiddle* twp = tw;
+            CHEETAH_ASM_KEEP("+r"(dp_arr), "+r"(twp));
+            for (uint32_t ei = 0u; ei < num_dst; ++ei) {
+                uint8_t* dp = dp_arr[ei] + off;
+                PlanarVec64 a{loadu512(dp), loadu512(dp + 64u)};
+                const TowerTwiddle te = twp[ei];
+                tower_mul_xor_presum_512(a, x, sx, bcast_u8_512(te.k0),
+                                         bcast_u8_512(te.k1), bcast_u8_512(te.k2));
+                if (!is_last) {
+                    storeu512(dp, a.lo);
+                    storeu512(dp + 64u, a.hi);
+                } else {
+                    store_planar_128B(dp, a);
+                }
+            }
+        }
+
+        if (has_tail64) {
+            const uint8_t* const* fbp = fb;
+            CHEETAH_ASM_KEEP("+r"(fbp));
+            __m256i xlo = loadu256(fbp[0] + slen128);
+            __m256i xhi = loadu256(fbp[0] + slen128 + 32u);
+            for (uint32_t k = 1u; k < cnt; ++k) {
+                xlo = _mm256_xor_si256(xlo, loadu256(fbp[k] + slen128));
+                xhi = _mm256_xor_si256(xhi, loadu256(fbp[k] + slen128 + 32u));
+            }
+            const PlanarVec32 x{xlo, xhi};
+            const __m256i sx = _mm256_xor_si256(x.lo, x.hi);
+            for (uint32_t ei = 0u; ei < num_dst; ++ei) {
+                uint8_t* dp = dst_sub[ei] + slen128;
+                PlanarVec32 a{loadu256(dp), loadu256(dp + 32u)};
+                const TowerTwiddle te = tw[ei];
+                tower_mul_xor_presum_256(a, x, sx, gf256_mulmat_256(te.k0),
+                                         gf256_mulmat_256(te.k1), gf256_mulmat_256(te.k2));
+                storeu256(dp, a.lo);
+                storeu256(dp + 32u, a.hi);
+            }
+        }
+    }
+}
+
 }  // namespace cheetah_core::r2b_avx512_gfni
 
 #endif  // defined(CHEETAH_HAS_AVX512_GFNI) && (defined(__x86_64__) || defined(_M_X64))

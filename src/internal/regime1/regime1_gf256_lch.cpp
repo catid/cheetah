@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "core/nothrow_vec.hpp"
+#include "core/quotient_repair.hpp"
 #include "core/topology.hpp"
 
 namespace cheetah_core {
@@ -6007,6 +6008,63 @@ struct Regime1GF256LCH::Impl {
         // Pure multi-parity erasures under RecoverAllErased: masked parity re-encode!
         if (erased_data_cnt == 0) {
             return encode_internal(shards, shards + K, erased_mask + K, shard_bytes, workspace, pool);
+        }
+
+        // CH-ALG-R4-01: Erasure-Adaptive Quotient Decoding (g = 8, 1-pass mixed D+P or K >= 192 2..4-loss).
+        if (profile == Regime1Profile::HighRate && !has_spillover && !has_gl8_conj &&
+            M >= 32u && K >= 96u && block >= 32u &&
+            erased_data_cnt >= 1u && erased_data_cnt <= quotient_repair::kMaxQuotientTargets &&
+            ((K >= 192u && erased_data_cnt >= 2u) ||
+             (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u &&
+              (erased_data_cnt + erased_par_cnt) <= quotient_repair::kMaxQuotientTargets))) {
+            quotient_repair::QuotientScratchBuffers qbuf{};
+            quotient_repair::QuotientScheduleView qv{};
+            if (quotient_repair::carve_quotient_workspace(
+                    workspace.data(), workspace.capacity_bytes(), K, 8u, /*need_tw16=*/false, qbuf) &&
+                quotient_repair::build_quotient_schedule_gf8(
+                    K, M, block, n_par, n_dim, block_dim, erased_mask, erased_data_cnt,
+                    erased_par_cnt, mode == DecodeMode::RecoverAllErased, subspace_pt.data(), qbuf,
+                    qv)) {
+                auto run_r1_q_range = [&](size_t roff, size_t rlen) noexcept {
+                    uint8_t* dsts[4] = {
+                        shards[qv.target_slots[0]],
+                        (qv.e_target > 1u) ? shards[qv.target_slots[1]] : nullptr,
+                        (qv.e_target > 2u) ? shards[qv.target_slots[2]] : nullptr,
+                        (qv.e_target > 3u) ? shards[qv.target_slots[3]] : nullptr,
+                    };
+                    const uint8_t* const* s_ro = shards;
+                    constexpr size_t kQStrip = 4096u;
+                    for (size_t sub = 0u; sub < rlen; sub += kQStrip) {
+                        const size_t slen = std::min<size_t>(kQStrip, rlen - sub);
+                        quotient_strip_gf8_gfni(dsts, qv.e_target, s_ro, qv.dirty_slots,
+                                                qv.dirty_off, qv.dirty_cnt, qv.clean_slots,
+                                                qv.batch_off, qv.batch_cnt, qv.q_byte_col4,
+                                                qv.num_batches, roff + sub, slen);
+                    }
+                };
+                const size_t num_stripes = shard_bytes / 64u;
+                if (!pool || pool->num_threads() <= 1u || num_stripes <= 1u ||
+                    strategy == ParallelStrategy::SingleThread) {
+                    run_r1_q_range(0u, shard_bytes);
+                } else {
+                    if (!r1_pool_dispatch_chunks(
+                            pool, num_stripes,
+                            [&](const ThreadContext&, size_t sb, size_t se) noexcept {
+                                if (sb < se) run_r1_q_range(sb * 64u, (se - sb) * 64u);
+                            })) {
+                        return CodecStatus::InternalError;
+                    }
+                    if (const size_t rtail = shard_bytes & size_t{63u}; rtail > 0u) {
+                        run_r1_q_range(num_stripes * 64u, rtail);
+                    }
+                }
+                if (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u &&
+                    qv.needs_parity_reencode) {
+                    return encode_internal(shards, shards + K, erased_mask + K, shard_bytes,
+                                           workspace, pool);
+                }
+                return CodecStatus::Ok;
+            }
         }
 
         // Stage-3 #6A: Wider Zero-FWHT Barycentric Streaming (1 <= E_d <= 12, all 4 profiles!).
