@@ -1,4 +1,4 @@
-> **Navigation:** [← Prev: Ch. 1 — RS & Towers](01-reed-solomon-and-towers.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 2 — Additive FFTs & LCH Basis →](02-additive-fft-lch-basis.md)
+> **Navigation:** [← Prev: Ch. 1 — RS & Towers](01-reed-solomon-and-towers.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 2 — Additive FFTs & LCH Basis →](02-additive-fft-lch-basis.md)
 
 # Chapter 1b: Proofs of Schechter–Cauchy Inversion & 7-Point Toom-2.5
 
@@ -95,4 +95,4 @@ Because $`t \mapsto t \oplus 1`$ leaves $`U(t)`$ invariant while shifting $`P(t)
 
 ---
 
-> **Navigation:** [← Prev: Ch. 1 — RS & Towers](01-reed-solomon-and-towers.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 2 — Additive FFTs & LCH Basis →](02-additive-fft-lch-basis.md)
+> **Navigation:** [← Prev: Ch. 1 — RS & Towers](01-reed-solomon-and-towers.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 2 — Additive FFTs & LCH Basis →](02-additive-fft-lch-basis.md)

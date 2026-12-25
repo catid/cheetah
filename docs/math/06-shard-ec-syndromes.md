@@ -1,4 +1,4 @@
-> **Navigation:** [← Prev: Ch. 5b — PhiLCH32 Transposed Cauchy Proof](05b-philch32-transposed-cauchy-proof.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 7 — Solvers, Root Finders & Repair →](07-shard-ec-solvers-and-repair.md)
+> **Navigation:** [← Prev: Ch. 5b — PhiLCH32 Transposed Cauchy Proof](05b-philch32-transposed-cauchy-proof.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 7 — Solvers, Root Finders & Repair →](07-shard-ec-solvers-and-repair.md)
 
 # Chapter 6: Shard-Level Errors-and-Erasures — GRS Duals & Fast Syndrome Extraction
 
@@ -102,4 +102,4 @@ costing **zero multiplies** — and **zero XORs** for all $`t \lt M - 1`$ whenev
 
 ---
 
-> **Navigation:** [← Prev: Ch. 5b — PhiLCH32 Transposed Cauchy Proof](05b-philch32-transposed-cauchy-proof.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 7 — Solvers, Root Finders & Repair →](07-shard-ec-solvers-and-repair.md)
+> **Navigation:** [← Prev: Ch. 5b — PhiLCH32 Transposed Cauchy Proof](05b-philch32-transposed-cauchy-proof.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 7 — Solvers, Root Finders & Repair →](07-shard-ec-solvers-and-repair.md)

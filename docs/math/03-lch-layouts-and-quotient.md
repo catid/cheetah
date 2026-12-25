@@ -1,4 +1,4 @@
-> **Navigation:** [← Prev: Ch. 2 — Additive FFTs & LCH Basis](02-additive-fft-lch-basis.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 3b — LCH Decoding Proofs →](03b-lch-decoding-proofs.md)
+> **Navigation:** [← Prev: Ch. 2 — Additive FFTs & LCH Basis](02-additive-fft-lch-basis.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 3b — LCH Decoding Proofs →](03b-lch-decoding-proofs.md)
 
 # Chapter 3: Two-Profile LCH Layouts, Fast Interpolation & Deferred-Shear Quotient
 
@@ -122,4 +122,4 @@ selected when $`c \, e_{\mathrm{bulk}} E \le n_{\mathrm{dirty}} T \max(1, t)`$ (
 
 ---
 
-> **Navigation:** [← Prev: Ch. 2 — Additive FFTs & LCH Basis](02-additive-fft-lch-basis.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 3b — LCH Decoding Proofs →](03b-lch-decoding-proofs.md)
+> **Navigation:** [← Prev: Ch. 2 — Additive FFTs & LCH Basis](02-additive-fft-lch-basis.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 3b — LCH Decoding Proofs →](03b-lch-decoding-proofs.md)

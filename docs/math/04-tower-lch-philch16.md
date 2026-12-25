@@ -1,4 +1,4 @@
-> **Navigation:** [← Prev: Ch. 3b — LCH Decoding Proofs](03b-lch-decoding-proofs.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 5 — 32-Bit Tower-LCH (PhiLCH32) →](05-tower-lch-philch32.md)
+> **Navigation:** [← Prev: Ch. 3b — LCH Decoding Proofs](03b-lch-decoding-proofs.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 5 — 32-Bit Tower-LCH (PhiLCH32) →](05-tower-lch-philch32.md)
 
 # Chapter 4: Subfield-Collapsed 16-Bit Tower-LCH (`PhiLCH16`)
 
@@ -69,4 +69,4 @@ flowchart LR
 
 ---
 
-> **Navigation:** [← Prev: Ch. 3b — LCH Decoding Proofs](03b-lch-decoding-proofs.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 5 — 32-Bit Tower-LCH (PhiLCH32) →](05-tower-lch-philch32.md)
+> **Navigation:** [← Prev: Ch. 3b — LCH Decoding Proofs](03b-lch-decoding-proofs.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 5 — 32-Bit Tower-LCH (PhiLCH32) →](05-tower-lch-philch32.md)

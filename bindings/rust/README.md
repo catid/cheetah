@@ -1,12 +1,12 @@
 # `purrfec-cheetah` & `purrfec-cheetah-sys` — Safe Rust Bindings for Cheetah-RS (`CHEETAH_2.0`)
 
-Safe, zero-copy Rust bindings (`v3.0.0`, `27`-symbol `CHEETAH_2.0` ABI) for [Cheetah-RS](https://github.com/catid/cheetah) MDS Reed-Solomon erasure coding, shard-level error correction (`Shard-EC`), and incremental `O(R * S)` parity updates.
+Safe, zero-copy Rust bindings (`v3.1.0`, `CHEETAH_2.0` / `CHEETAH_2.1` ABI) for [Cheetah-RS](https://github.com/catid/cheetah) MDS Reed-Solomon erasure coding, shard-level error correction (`Shard-EC`), and incremental `O(R * S)` parity updates.
 
 ## Quick Start
 
 ```toml
 [dependencies]
-purrfec-cheetah = "3.0"
+purrfec-cheetah = "3.1"
 ```
 
 ```rust,no_run

@@ -1,4 +1,4 @@
-> **Navigation:** [← Prev: Ch. 1b — Cauchy & Tower Proofs](01b-cauchy-and-tower-proofs.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 3 — LCH Layouts & Quotient →](03-lch-layouts-and-quotient.md)
+> **Navigation:** [← Prev: Ch. 1b — Cauchy & Tower Proofs](01b-cauchy-and-tower-proofs.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 3 — LCH Layouts & Quotient →](03-lch-layouts-and-quotient.md)
 
 # Chapter 2: Additive FFTs, the LCH Novel Basis & Radix-2/4/8 Butterflies
 
@@ -114,4 +114,4 @@ Whenever **$`\delta_j = \kappa_j / \rho_j = 1`$** for every active stage $`j \lt
 
 ---
 
-> **Navigation:** [← Prev: Ch. 1b — Cauchy & Tower Proofs](01b-cauchy-and-tower-proofs.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 3 — LCH Layouts & Quotient →](03-lch-layouts-and-quotient.md)
+> **Navigation:** [← Prev: Ch. 1b — Cauchy & Tower Proofs](01b-cauchy-and-tower-proofs.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 3 — LCH Layouts & Quotient →](03-lch-layouts-and-quotient.md)

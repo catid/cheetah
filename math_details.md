@@ -28,7 +28,7 @@ Every chapter below is kept compact (`< 22 KiB`) for fast GitHub MathJax renderi
 | **[07 — Shard-EC Solvers & Repair](docs/math/07-shard-ec-solvers-and-repair.md)** | §6.1–§6.4 | Zero-silent-miscorrection (Thm. 6.1), $`p=0`$-only upfront projection, shifted Forney key equation, Tiers 0–2 (Möbius, Narrow-Prefix Hankel, SIMD Prefix-BM `64/256/1024`, Prefix-HGCD `4096+`, Half-GCD), root-finder dispatch, Zero-Tail Degree Theorem (Thm. 6.2) & strip-major Path B. | ~8 min |
 | **[07b — Solvers & Root-Finder Proofs](docs/math/07b-shard-ec-solvers-and-roots-proofs.md)** | §6.2–§6.4 Proofs | Full proofs of Prop. 6.2 (erase-annihilated stacked Hankel), Frobenius Newton-reciprocal doubling, closed-form char-2 cubic/quartic solvers, Subspace-GCD & Subfield-GCD ($`\mathrm{Frob}_{16}`$), basis-escape Cantor–Zassenhaus, and Theorem 6.2. | ~8 min |
 | **[08 — References & Lean Formalization](docs/math/08-references.md)** | §7–§8 | Complete bibliography with DOIs/arXiv links (`#ref-as1927` through `#ref-wb1986`) and full 38-theorem Lean 4 formalization table. | ~4 min |
-| **[09 — Sub-Block Witness Scrubbing & Singleton Bounds](docs/math/09-subblock-witness-scrub.md)** | §9 | `4 KiB` `AES128-MMO` sub-block witness tags (`0.39%` NVMe `4096+16 B`), beyond-$`\lfloor R/2 \rfloor`$ unique recovery up to $`e_{\mathrm{data}} + e_{\mathrm{tag}} \le R`$, tag-only `0 B` data-rewrite theorem, Singleton $`R+1`$ converse, `0%`-tag Cross-LBA fallback, and `6` Zero-Mathlib Lean 4 theorems. | ~5 min |
+| **[09 — Sub-Block Witness Scrubbing & Singleton Bounds](docs/math/09-subblock-witness-scrub.md)** | §9 | `4 KiB` `AES128-MMO` sub-block witness tags (`0.39%` NVMe `4096+16 B`), beyond $`\lfloor R/2 \rfloor`$ unique recovery up to $`e_{\mathrm{data}} + e_{\mathrm{tag}} \le R`$, tag-only `0 B` data-rewrite theorem, Singleton $`R+1`$ converse, `0%`-tag Cross-LBA fallback, and `6` Zero-Mathlib Lean 4 theorems. | ~5 min |
 
 ### Suggested Reading Paths
 
@@ -58,6 +58,16 @@ To avoid symbol collisions across finite fields, additive FFTs, and error-correc
 | $`\mathcal{I}_{\mathrm{er}},\; \mathcal{E}_{\mathrm{true}},\; \mathcal{U}`$ | In Shard-EC (§5–§6): known erased indices (size $`s`$), unknown corrupted indices (size $`e_{\mathrm{true}}`$; scalar-column unknown support denoted $`E_{\mathrm{col}}`$), and combined dirty shard support $`\mathcal{U} = \mathcal{U}_D \cup \{K + r : r \in \mathcal{U}_P\}`$ (size $`u = u_D + u_P`$). |
 | $`\Lambda(X),\; \sigma(z),\; \tilde{S}(z)`$ | Monic forward locator $`\Lambda(X) = \prod(X \oplus \xi_i)`$, reciprocal key-equation locator $`\sigma(z) = \prod_{\xi_i \ne 0}(1 \oplus \xi_i z)`$ with $`\sigma(0) = 1`$, and shifted modified syndrome $`\tilde{S}(z)`$. |
 | Algebraic conventions | Empty sums equal $`0`$; empty products equal $`1`$; $`0^0 = 1`$ in formal power series; $`\deg(0) = -\infty`$; `xor` denotes bitwise integer XOR while $`\oplus`$ denotes field addition in characteristic $`2`$. |
+
+---
+
+## Credits & Foundational Prior Art
+
+- **Lin, Chung, Han, Al-Naffouri, Chen, Tang, Cai, Yu, Li, Bai, et al.** — Novel polynomial basis LCH-FFT, fast erasure decoding, and FWHT vanishing polynomials (`FOCS 2014`, `IEEE TIT 2016`, `IEEE TIT 2026`, `arXiv:2611.39008`), plus **Chen, Chien, Chiu, Huang, Lin, Peng & Yang** (`IACR ePrint 2026/1588`).
+- **Artin & Schreier** (`1927`), **Cantor** (`1989`), and **Gao & Mateer** (`2010`) — Artin–Schreier towers and additive FFTs over binary extension fields.
+- **Schechter** (`1959`), **Reed & Solomon** (`1960`), **Forney** (`1965`), **Berlekamp & Massey** (`1968–1969`), **Cantor & Zassenhaus** (`1981`), **Welch & Berlekamp** (`1986`), **Montgomery** (`1987`), **Schmidt, Sidorenko & Bossert** (`2009`), and **von zur Gathen & Gerhard** (`2013`) — Cauchy inversion, bounded-distance and collaborative IRS decoding, batch inversion, and Half-GCD solvers.
+- **Jeff Reid** (`Correspondence with Jeff Reid, 2026`) — Direct `GF(2^8)` kernel optimization insights (`R = 1, 2, 5, 7` single-pass GFNI, zero-spill AVX2 tiling, hoisted read-modify-write parity updates) and guarded Cantor `GF(2^16)` parity updates.
+- **Christopher A. Taylor (`catid`)** — [Leopard-RS](https://github.com/catid/leopard) API heritage; **Intel Corporation** — [Intel ISA-L](https://github.com/intel/isa-l) Cauchy Reed–Solomon benchmark baseline. Full DOIs live in **[Ch. 8 — References](docs/math/08-references.md)**.
 
 ---
 

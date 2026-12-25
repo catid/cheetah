@@ -4,6 +4,13 @@ All notable changes to Cheetah-RS are documented in this file.
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-24
+
+### Added
+- **Sub-Block `AES128-MMO` Witness Scrubbing & Beyond-`floor(R/2)` Bit-Rot Healing (`include/cheetah/scrub.h`, `CHEETAH_2.1` ABI Extension):** Adds `cheetah_plan_scrub_scratch_bytes`, `cheetah_plan_witness_generate`, and `cheetah_plan_scrub_extents` (`3` versioned `CHEETAH_2.1` exports alongside the `27` `CHEETAH_2.0` exports; `30` total exports in `libcheetah.so.3`). Attaching `16 B` hardware-accelerated (`AVX-512+VAES`, `AES-NI`, `ARMv8-AES`, portable scalar) witness tags per `4 KiB` sector (`0.3906%`, matching native NVMe `4096+16 B` metadata) heals up to **`e_data + e_tag <= R` (`2x floor(R/2)`)** silently corrupted drives per LBA with `0 B` shard data rewrite on tag-only bit-rot, fail-closed refusal at `>= R + 1` mismatches, and a `0%`-tag Mode B Cross-LBA suspect-to-erasure promotion fallback.
+- **6 New Zero-Mathlib Lean 4 Sub-Block Witness Theorems (`proofs/subblock_witness_bounds/`):** Machine-checks beyond-half-distance unique recovery (`e_data + e_tag <= R`), tag-only zero-rewrite safety, and the `R + 1` Singleton converse, bringing Cheetah's formal verification suite to **`44` machine-checked Lean 4 theorems** (`38` in `proofs/tower_lch_shard_ec/` + `6` in `proofs/subblock_witness_bounds/`).
+- **Unified `purrfec-cheetah` (`3.1.0`) Cross-Language & Edge Packaging:** Aligns PyPI (`pip install purrfec-cheetah`, `import cheetah_rs`), crates.io (`purrfec-cheetah` + `purrfec-cheetah-sys` `3.1.0`), Go (`bindings/go/`), freestanding zero-import WebAssembly `SIMD128` (`bindings/wasm/`), Apple SwiftPM (`Package.swift` + XCFramework), and Android 15+ `16 KiB`-page NDK builds.
+
 ## [3.0.0] - 2026-12-21
 
 ### Breaking Wire & ABI Changes

@@ -1,4 +1,4 @@
-> **Navigation:** [← Prev: Ch. 4 — 16-Bit Tower-LCH (PhiLCH16)](04-tower-lch-philch16.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 5b — PhiLCH32 Transposed Cauchy Proof →](05b-philch32-transposed-cauchy-proof.md)
+> **Navigation:** [← Prev: Ch. 4 — 16-Bit Tower-LCH (PhiLCH16)](04-tower-lch-philch16.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 5b — PhiLCH32 Transposed Cauchy Proof →](05b-philch32-transposed-cauchy-proof.md)
 
 # Chapter 5: Double-Subfield-Collapsed 32-Bit Tower-LCH (`PhiLCH32`) & Transposed Cauchy
 
@@ -112,4 +112,4 @@ When $`b`$ erased or dirty data shards scatter across many bulk blocks ($`n_{\ma
 
 ---
 
-> **Navigation:** [← Prev: Ch. 4 — 16-Bit Tower-LCH (PhiLCH16)](04-tower-lch-philch16.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 5b — PhiLCH32 Transposed Cauchy Proof →](05b-philch32-transposed-cauchy-proof.md)
+> **Navigation:** [← Prev: Ch. 4 — 16-Bit Tower-LCH (PhiLCH16)](04-tower-lch-philch16.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 5b — PhiLCH32 Transposed Cauchy Proof →](05b-philch32-transposed-cauchy-proof.md)

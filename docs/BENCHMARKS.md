@@ -238,7 +238,7 @@ Closed-form degree-3/4 solvers and deterministic Subspace-GCD / Subfield-GCD roo
 | `65,537+1,000` (`256 B`, `1T`) | **11.64 / 10.88** | 9.95 / 9.43 | 9.73 / 9.18 | 6.75 / 6.45 | 7.43 / 5.53 | **5.11 / 3.81** |
 | `65,537+1,000` (`4 KiB`, `64T`) | **112.74 / 105.68** | 105.56 / 98.46 | 104.43 / 96.85 | 91.13 / 85.59 | 63.98 / 26.88 | **51.30 / 19.92** |
 
-For derivations and repair-engine internals, see [math_details.md §5](math/06-shard-ec-syndromes.md#5-shard-level-errors-and-erasures-grs-duals-syndrome-only-equivalence--fast-syndrome-extraction), [§6](math/07-shard-ec-solvers-and-repair.md#6-native-packet-projection-adaptive-key-equation-solvers--2-phase-syndrome-domain-repair), and [code_details.md §5](../code_details.md#5-shard-ec-execution-engine-workspace-overlays--repair-paths).
+For derivations and repair-engine internals, see [math_details.md §5](math/06-shard-ec-syndromes.md#5-shard-level-errors-and-erasures-grs-duals-syndrome-only-equivalence--fast-syndrome-extraction), [§6](math/07-shard-ec-solvers-and-repair.md#6-native-packet-projection-adaptive-key-equation-solvers--2-phase-syndrome-domain-repair), and [code_details.md §3.3](../code_details.md#33-silent-bit-rot-whole-shard-shard-ec-2e--s--r-vs-4-kib-witness-grid-e--r).
 
 ---
 

@@ -1,4 +1,4 @@
-# Chapter 9 — Sub-Block Witness Scrubbing & Beyond-$`\lfloor R/2 \rfloor`$ Silent Bit-Rot Bounds
+# Chapter 9 — Sub-Block Witness Scrubbing & Beyond $`\lfloor R/2 \rfloor`$ Silent Bit-Rot Bounds
 
 > Part of **[Cheetah-RS Mathematical Reference](../../math_details.md)** · Previous: **[Ch. 8 — References & Lean Formalization](08-references.md)** · Lean 4 Proofs: **[proofs/subblock_witness_bounds/](../../proofs/subblock_witness_bounds/README.md)** (`6` Zero-Mathlib `Init`-only theorems)
 
@@ -64,7 +64,7 @@ Because $`(\mathrm{id}, j, b, B, \ell)`$ is mixed through two full AES diffusion
 
 ---
 
-## 9.3 Mode A Theorems: Beyond-$`\lfloor R/2 \rfloor`$ Unique Recovery, Post-Decode Authentication & Singleton Converse
+## 9.3 Mode A Theorems: Beyond $`\lfloor R/2 \rfloor`$ Unique Recovery, Post-Decode Authentication & Singleton Converse
 
 Fix a single sub-block LBA $`b \in \{0, \dots, M-1\}`$ across the $`N = K + R`$ shards. Because every Cheetah linear MDS code acts lane-wise in lockstep across bytes, the true sub-block tuple $`c = (c_0, \dots, c_{N-1}) \in \Sigma^N`$ ($`\Sigma = \{0,1\}^{8B}`$) belongs to an $`(N, K)`$ MDS code $`\mathcal{C} \subseteq \Sigma^N`$ of minimum Hamming distance $`d_{\min} = R + 1`$. Let $`(\tilde{x}_0, \dots, \tilde{x}_{N-1})`$ and $`(\tilde{\tau}_0, \dots, \tilde{\tau}_{N-1})`$ denote the observed sub-blocks and observed `128`-bit witness tags on disk, and define:
 
@@ -76,7 +76,7 @@ E_{\mathrm{tag}} = \{j : \tilde{\tau}_j \ne W_{j,b}(c_j)\}, \qquad
 
 Say **witness soundness** holds on LBA $`b`$ when no corrupted data sub-block collides with its observed `128`-bit tag ($`\forall j \in E_{\mathrm{data}},\; \tilde{\tau}_j \ne W_{j,b}(\tilde{x}_j)`$; under the `128`-bit random-oracle witness model, false collision probability is at most $`\lvert E_{\mathrm{data}}\rvert \cdot 2^{-128} \le N \cdot 2^{-128}`$).
 
-### Theorem 9.1 (Beyond-$`\lfloor R/2 \rfloor`$ Sub-Block Witness Unique Recovery — Lean: `mds_subblock_witness_unique_recovery`)
+### Theorem 9.1 (Beyond $`\lfloor R/2 \rfloor`$ Sub-Block Witness Unique Recovery — Lean: `mds_subblock_witness_unique_recovery`)
 
 Suppose $`\mathcal{C}`$ is an $`(N, K)`$ MDS code ($`N = K + R`$), $`c \in \mathcal{C}`$, witness soundness holds on LBA $`b`$, and $`\lvert E_{\mathrm{data}}\rvert + \lvert E_{\mathrm{tag}}\rvert \le R`$. Then:
 1. $`\lvert\mathrm{Flagged}\rvert \le R`$; and
@@ -105,7 +105,7 @@ For every $`(K + 1 + R, K + 1)`$ MDS code $`\mathcal{C}`$ over an alphabet $`\Si
 When legacy stripes carry no `16 B` sub-block witness tags (`tags_inout == NULL`), `cheetah_plan_scrub_extents` exploits sub-block spatial sparsity across the $`M = S / B`$ LBAs in two passes:
 
 1. **Pass 1 (Sub-LBA Verify & Bounded-Distance Localization):** Each LBA $`b \in \{0, \dots, M-1\}`$ is checked via `execute_plan_verify`. Clean LBAs increment `blocks_verified_clean`. Dirty LBAs run read-only sub-block localization (`execute_plan_correct` with `locate_only = true`); whenever $`1 \le e_b \le \lfloor R/2 \rfloor`$ and post-repair parity verification succeeds across all $`R`$ parity rows, in-scope corrupted sub-blocks are healed in place and culprit indices are merged into the stripe-wide suspect mask $`\mathcal{S} \subseteq \{0, \dots, N-1\}`$ (as with any tagless MDS syndrome decoder, single-LBA corruptions with $`e_b \gt \lfloor R/2 \rfloor`$ that land within distance $`\lfloor R/2 \rfloor`$ of another codeword resolve to that codeword). Unlocated multi-hit LBAs ($`e_b \gt \lfloor R/2 \rfloor`$) are queued for Pass 2.
-2. **Pass 2 (Cross-LBA Suspect-to-Erasure Promotion — Lean: `cross_lba_promotion_soundness`):** By default, Pass 2 promotes $`\mathcal{S}`$ when $`1 \le \lvert\mathcal{S}\rvert \le R - 1`$, leaving $`R - \lvert\mathcal{S}\rvert \ge 1`$ spare parity checks so `execute_plan_verify` genuinely verifies every promoted LBA and rejects out-of-$`\mathcal{S}`$ corruptions with `0` false writes. Callers under a stationary-drive fault model ($`E_b \subseteq \mathcal{S}`$) may opt into $`\lvert\mathcal{S}\rvert = R`$ promotion via `CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION`, where $`\{j : c_{\mathrm{rec}, j} \ne c^{(b)}_j\} \subseteq \mathcal{S}`$ has size $`\le R`$ and MDS uniqueness guarantees $`c_{\mathrm{rec}} = c^{(b)}`$ whenever $`E_b \subseteq \mathcal{S}`$.
+2. **Pass 2 (Cross-LBA Suspect-to-Erasure Promotion — Lean: `cross_lba_promotion_soundness`):** By default, Pass 2 promotes $`\mathcal{S}`$ when $`1 \le \lvert\mathcal{S}\rvert \le R - 1`$, leaving $`R - \lvert\mathcal{S}\rvert \ge 1`$ spare parity checks so `execute_plan_verify` genuinely verifies every promoted LBA and rejects corruptions outside $`\mathcal{S}`$ with `0` false writes. Callers under a stationary-drive fault model ($`E_b \subseteq \mathcal{S}`$) may opt into $`\lvert\mathcal{S}\rvert = R`$ promotion via `CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION`, where $`\{j : c_{\mathrm{rec}, j} \ne c^{(b)}_j\} \subseteq \mathcal{S}`$ has size $`\le R`$ and MDS uniqueness guarantees $`c_{\mathrm{rec}} = c^{(b)}`$ whenever $`E_b \subseteq \mathcal{S}`$.
 
 ---
 

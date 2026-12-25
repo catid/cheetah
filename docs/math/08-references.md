@@ -1,4 +1,4 @@
-> **Navigation:** [← Prev: Ch. 7b — Solvers & Root-Finder Proofs](07b-shard-ec-solvers-and-roots-proofs.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Chapter Index →](../../math_details.md)
+> **Navigation:** [← Prev: Ch. 7b — Solvers & Root-Finder Proofs](07b-shard-ec-solvers-and-roots-proofs.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Chapter Index →](../../math_details.md)
 
 # Chapter 8: Primary Literature, References & Lean 4 Formalization
 
@@ -73,4 +73,4 @@ The companion Palomar formalization in **[proofs/tower_lch_shard_ec/](../../proo
 
 ---
 
-> **Navigation:** [← Prev: Ch. 7b — Solvers & Root-Finder Proofs](07b-shard-ec-solvers-and-roots-proofs.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Chapter Index →](../../math_details.md)
+> **Navigation:** [← Prev: Ch. 7b — Solvers & Root-Finder Proofs](07b-shard-ec-solvers-and-roots-proofs.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Chapter Index →](../../math_details.md)

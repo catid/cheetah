@@ -1,4 +1,4 @@
-> **Navigation:** [← Chapter Index](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 1b — Cauchy & Tower Proofs →](01b-cauchy-and-tower-proofs.md)
+> **Navigation:** [← Chapter Index](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 1b — Cauchy & Tower Proofs →](01b-cauchy-and-tower-proofs.md)
 
 # Chapter 1: Reed–Solomon Erasure Coding & Artin–Schreier Finite-Field Towers
 
@@ -181,4 +181,4 @@ Nested $`3 \times 3`$ Karatsuba in $`\mathbb{F}_{2^{32}}`$ costs $`9`$ byte mult
 
 ---
 
-> **Navigation:** [← Chapter Index](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 1b — Cauchy & Tower Proofs →](01b-cauchy-and-tower-proofs.md)
+> **Navigation:** [← Chapter Index](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 1b — Cauchy & Tower Proofs →](01b-cauchy-and-tower-proofs.md)

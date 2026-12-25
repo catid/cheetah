@@ -1,4 +1,4 @@
-> **Navigation:** [← Prev: Ch. 3 — LCH Layouts & Quotient](03-lch-layouts-and-quotient.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 4 — 16-Bit Tower-LCH (PhiLCH16) →](04-tower-lch-philch16.md)
+> **Navigation:** [← Prev: Ch. 3 — LCH Layouts & Quotient](03-lch-layouts-and-quotient.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 4 — 16-Bit Tower-LCH (PhiLCH16) →](04-tower-lch-philch16.md)
 
 # Chapter 3b: Complete Proofs for LCH Decoding, Reduced Quotient & Deferred Shear
 
@@ -99,4 +99,4 @@ P(\omega_i) = \frac{\kappa_t}{s_t(v(\mathrm{blk}(i)\, T))\,\Lambda'(\omega_i)} \
 
 ---
 
-> **Navigation:** [← Prev: Ch. 3 — LCH Layouts & Quotient](03-lch-layouts-and-quotient.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [7-ISA Implementation](../../code_details.md) · [Next: Ch. 4 — 16-Bit Tower-LCH (PhiLCH16) →](04-tower-lch-philch16.md)
+> **Navigation:** [← Prev: Ch. 3 — LCH Layouts & Quotient](03-lch-layouts-and-quotient.md) · [Chapter Index & Notation](../../math_details.md) · [5-Min Overview](../../math.md) · [10-ISA Implementation](../../code_details.md) · [Next: Ch. 4 — 16-Bit Tower-LCH (PhiLCH16) →](04-tower-lch-philch16.md)
