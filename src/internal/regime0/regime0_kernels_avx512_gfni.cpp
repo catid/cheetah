@@ -269,13 +269,13 @@ CHEETAH_NOINLINE void gf256_matmul_tile_wide(uint8_t* const* __restrict dsts,
         if (preload_src0) {
             const uint8_t* s0 = srcs[0] + cur;
             if constexpr (PrefetchSrc) {
-                constexpr size_t kPfDist = (kStep < size_t{256u}) ? size_t{512u} : (kStep * 2u);
+                constexpr size_t kPfDist = kStep * 2u;
                 if (len - pos >= kPfDist + kStep) {
                     CHEETAH_UNROLL_FULL
                     for (int v = 0; v < Vecs; ++v) {
                         _mm_prefetch(
                             reinterpret_cast<const char*>(s0 + kPfDist + static_cast<size_t>(v) * 64u),
-                            _MM_HINT_T0);
+                            _MM_HINT_NTA);
                     }
                 }
             }
@@ -318,14 +318,14 @@ CHEETAH_NOINLINE void gf256_matmul_tile_wide(uint8_t* const* __restrict dsts,
             const uint8_t* sa = srcs[j] + cur;
             const uint8_t* sb = srcs[j + 1u] + cur;
             if constexpr (PrefetchSrc) {
-                constexpr size_t kPfDist = (kStep < size_t{256u}) ? size_t{512u} : (kStep * 2u);
+                constexpr size_t kPfDist = kStep * 2u;
                 if (len - pos >= kPfDist + kStep) {
                     CHEETAH_UNROLL_FULL
                     for (int v = 0; v < Vecs; ++v) {
                         _mm_prefetch(reinterpret_cast<const char*>(sa + kPfDist + static_cast<size_t>(v) * 64u),
-                                     _MM_HINT_T0);
+                                     _MM_HINT_NTA);
                         _mm_prefetch(reinterpret_cast<const char*>(sb + kPfDist + static_cast<size_t>(v) * 64u),
-                                     _MM_HINT_T0);
+                                     _MM_HINT_NTA);
                     }
                 }
             }
@@ -359,13 +359,13 @@ CHEETAH_NOINLINE void gf256_matmul_tile_wide(uint8_t* const* __restrict dsts,
         if (j < num_src) {
             const uint8_t* sj = srcs[j] + cur;
             if constexpr (PrefetchSrc) {
-                constexpr size_t kPfDist = (kStep < size_t{256u}) ? size_t{512u} : (kStep * 2u);
+                constexpr size_t kPfDist = kStep * 2u;
                 if (len - pos >= kPfDist + kStep) {
                     CHEETAH_UNROLL_FULL
                     for (int v = 0; v < Vecs; ++v) {
                         _mm_prefetch(
                             reinterpret_cast<const char*>(sj + kPfDist + static_cast<size_t>(v) * 64u),
-                            _MM_HINT_T0);
+                            _MM_HINT_NTA);
                     }
                 }
             }
@@ -2293,7 +2293,7 @@ CHEETAH_NOINLINE void gf256_matmul_aliased_small_512(uint8_t* const* dsts,
                                                      bool row0_is_ones,
                                                      bool col0_is_ones) noexcept {
     constexpr uint32_t kAliasedJb = 8u;
-    const size_t c_step = (chunk_bytes > 0) ? min_sz(chunk_bytes, size_t{4096u}) : size_t{4096u};
+    const size_t c_step = (chunk_bytes > 0) ? chunk_bytes : len;
     uint8_t col_buf[8u * kAliasedJb];
     auto run_row_block = [&](uint32_t r0, uint32_t rcnt) {
         const bool blk_row0 = row0_is_ones && (r0 == 0u);
@@ -2636,8 +2636,7 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
     const bool aliased =
         (num_src >= 12u && len >= 1024u &&
          matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3])) ||
-        (!row0_is_ones && num_dst >= 9u && num_src > 8u && num_src + num_dst >= 16u &&
-         len >= 16384u &&
+        (!row0_is_ones && num_src > 8u && num_src + num_dst >= 16u && len >= 16384u &&
          ((num_dst >= 16u && matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3])) ||
           matmul_ptrs_l2_64k_aliased(srcs[0], srcs[1], srcs[2], srcs[3])));
     // For single-pass NT writes with <= 8 dst rows (e.g. 16+4 cold DRAM encode/decode),
@@ -2655,7 +2654,8 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
     }
     const bool single_pass_tile =
         (num_src <= kSourceBatch) &&
-        (num_dst <= 8u || num_dst == 12u || num_dst == 16u);
+        (num_dst <= 4u || num_dst == 6u || num_dst == 8u || num_dst == 12u || num_dst == 16u ||
+         (nt_store && (num_dst == 5u || num_dst == 7u)));
     const size_t c_step = (single_pass_tile || chunk_bytes == 0u) ? len : chunk_bytes;
     const bool allow_nt = nt_store;
     bool did_nt = false;
@@ -2757,9 +2757,9 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
     while (r + 16u <= num_dst) { run_row_block(r, 16u); r += 16u; }
     while (r + 12u <= num_dst) { run_row_block(r, 12u); r += 12u; }
     while (r + 8u <= num_dst)  { run_row_block(r, 8u);  r += 8u;  }
-    while (r + 7u <= num_dst)  { run_row_block(r, 7u);  r += 7u;  }
+    while (allow_nt && r + 7u <= num_dst) { run_row_block(r, 7u); r += 7u; }
     while (r + 6u <= num_dst)  { run_row_block(r, 6u);  r += 6u;  }
-    while (r + 5u <= num_dst)  { run_row_block(r, 5u);  r += 5u;  }
+    while (allow_nt && r + 5u <= num_dst) { run_row_block(r, 5u);  r += 5u; }
     while (r + 4u <= num_dst)  { run_row_block(r, 4u);  r += 4u;  }
     while (r + 3u <= num_dst)  { run_row_block(r, 3u);  r += 3u;  }
     while (r + 2u <= num_dst)  { run_row_block(r, 2u);  r += 2u;  }
