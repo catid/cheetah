@@ -941,13 +941,17 @@ if(CHEETAH_ARCH_X86_64)
         if(NOT MSVC)
             check_cxx_compiler_flag("-falign-functions=64" _cheetah_has_align_fn64)
             if(_cheetah_has_align_fn64)
-                set_property(SOURCE ${CHEETAH_AVX2_LEAF_SOURCES} ${CHEETAH_GFNI_LEAF_SOURCES}
+                set_property(SOURCE
+                    src/internal/regime1/regime1_gf256_lch.cpp
+                    ${CHEETAH_AVX2_LEAF_SOURCES}
+                    ${CHEETAH_GFNI_LEAF_SOURCES}
                     APPEND PROPERTY COMPILE_OPTIONS -falign-functions=64
                 )
                 if(_cheetah_has_avx512_gfni_flags)
                     set_property(SOURCE
                         src/internal/regime0/regime0_direct_avx512.cpp
                         src/internal/regime0/regime0_kernels_avx512_gfni.cpp
+                        src/internal/regime1/regime1_gf256_lch_avx512.cpp
                         APPEND PROPERTY COMPILE_OPTIONS -falign-functions=64
                     )
                 endif()

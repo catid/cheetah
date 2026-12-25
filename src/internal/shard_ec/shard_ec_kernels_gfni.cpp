@@ -1210,6 +1210,9 @@ CHEETAH_NOINLINE void gf32_scale_tail64_gfni(
     _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 48u), r3);
 }
 
+CHEETAH_NOINLINE_COLD void scale_gf32_whi0_cold(uint8_t* dst, const uint8_t* src, size_t len, uint16_t w_lo, uint8_t alpha, bool xor_acc) noexcept;
+CHEETAH_NOINLINE_COLD void scale_gf32_interleaved_whi0_cold(uint8_t* dst, const uint8_t* src, size_t len, uint16_t w_lo, uint8_t alpha, bool xor_acc) noexcept;
+
 CHEETAH_NOINLINE void scale_gf32_gfni(uint8_t* dst,
                                       const uint8_t* src,
                                       size_t len,
@@ -1233,6 +1236,10 @@ CHEETAH_NOINLINE void scale_gf32_gfni(uint8_t* dst,
         scale_gf8_gfni(dst, src, len, static_cast<uint8_t>(w_lo), xor_acc);
         return;
     }
+    if (w_hi == 0u) [[unlikely]] {
+        scale_gf32_whi0_cold(dst, src, len, w_lo, alpha, xor_acc);
+        return;
+    }
 
     Scale32Consts sc{};
     fill_m16(w_lo, alpha, sc.m0_k0, sc.m0_k1, sc.m0_k2);
@@ -1240,15 +1247,6 @@ CHEETAH_NOINLINE void scale_gf32_gfni(uint8_t* dst,
     fill_m16(static_cast<uint16_t>(w_lo ^ w_hi), alpha, sc.m2_k0, sc.m2_k1, sc.m2_k2);
 
     const size_t full_len = len & ~size_t{127u};
-    if (w_hi == 0u) {
-        if (full_len > 0u) {
-            scale_gf16_gfni(dst, src, full_len, w_lo, alpha, true, xor_acc);
-        }
-        if (full_len + 64u <= len) {
-            gf32_scale_tail64_gfni(dst + full_len, src + full_len, sc, xor_acc);
-        }
-        return;
-    }
     if (xor_acc) {
         for (size_t i = 0u; i < full_len; i += 128u) {
             const Scale32Consts* cp = pin_ptr(&sc);
@@ -1405,8 +1403,8 @@ CHEETAH_NOINLINE void scale_gf32_interleaved_gfni(uint8_t* dst,
         scale_gf8_gfni(dst, src, len, static_cast<uint8_t>(w_lo), xor_acc);
         return;
     }
-    if (w_hi == 0u) {
-        scale_gf16_gfni(dst, src, len, w_lo, alpha, false, xor_acc);
+    if (w_hi == 0u) [[unlikely]] {
+        scale_gf32_interleaved_whi0_cold(dst, src, len, w_lo, alpha, xor_acc);
         return;
     }
 
@@ -2770,6 +2768,26 @@ static constexpr ShardECKernelTable kShardECGfniTable = {
     &r2_bfly_gf8_gfni,
     &r2_bfly_gf16_gfni,
 };
+
+CHEETAH_NOINLINE_COLD void scale_gf32_whi0_cold(
+    uint8_t* dst, const uint8_t* src, size_t len, uint16_t w_lo, uint8_t alpha, bool xor_acc) noexcept {
+    const size_t full_len = len & ~size_t{127u};
+    if (full_len > 0u) {
+        scale_gf16_gfni(dst, src, full_len, w_lo, alpha, true, xor_acc);
+    }
+    if (full_len + 64u <= len) {
+        Scale32Consts sc{};
+        fill_m16(w_lo, alpha, sc.m0_k0, sc.m0_k1, sc.m0_k2);
+        fill_m16(0u, alpha, sc.m1_k0, sc.m1_k1, sc.m1_k2);
+        fill_m16(w_lo, alpha, sc.m2_k0, sc.m2_k1, sc.m2_k2);
+        gf32_scale_tail64_gfni(dst + full_len, src + full_len, sc, xor_acc);
+    }
+}
+
+CHEETAH_NOINLINE_COLD void scale_gf32_interleaved_whi0_cold(
+    uint8_t* dst, const uint8_t* src, size_t len, uint16_t w_lo, uint8_t alpha, bool xor_acc) noexcept {
+    scale_gf16_gfni(dst, src, len, w_lo, alpha, false, xor_acc);
+}
 
 }  // namespace
 
