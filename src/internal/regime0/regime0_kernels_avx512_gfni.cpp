@@ -1500,82 +1500,15 @@ CHEETAH_NOINLINE void raid5_xor_stripe(uint8_t* __restrict dst,
         if (first_batch && len > 0) std::memset(dst + offset, 0, len);
         return;
     }
-    if (num_src > 8u && len >= 1024u &&
+    if (!nt_store && num_src > 8u && len >= 1024u &&
         matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3])) [[unlikely]] {
-        const bool use_nt64 =
-            nt_store && (((reinterpret_cast<uintptr_t>(dst) + offset) & size_t{63u}) == 0u);
-        if (use_nt64 && first_batch) {
-            size_t sub = 0u;
-            for (; sub + 512u <= len; sub += 512u) {
-                const size_t cur = offset + sub;
-                const uint8_t* s0p = srcs[0] + cur;
-                __m512i a0 = _mm512_loadu_si512(s0p +   0u);
-                __m512i a1 = _mm512_loadu_si512(s0p +  64u);
-                __m512i a2 = _mm512_loadu_si512(s0p + 128u);
-                __m512i a3 = _mm512_loadu_si512(s0p + 192u);
-                __m512i a4 = _mm512_loadu_si512(s0p + 256u);
-                __m512i a5 = _mm512_loadu_si512(s0p + 320u);
-                __m512i a6 = _mm512_loadu_si512(s0p + 384u);
-                __m512i a7 = _mm512_loadu_si512(s0p + 448u);
-                if (sub + 1024u <= len) {
-                    _mm_prefetch(reinterpret_cast<const char*>(s0p + 512u), _MM_HINT_T0);
-                }
-                for (uint32_t j = 1u; j < num_src; ++j) {
-                    const uint8_t* sjp = srcs[j] + cur;
-                    if (sub + 1024u <= len) {
-                        _mm_prefetch(reinterpret_cast<const char*>(sjp + 512u), _MM_HINT_T0);
-                    }
-                    a0 = _mm512_xor_si512(a0, _mm512_loadu_si512(sjp +   0u));
-                    a1 = _mm512_xor_si512(a1, _mm512_loadu_si512(sjp +  64u));
-                    a2 = _mm512_xor_si512(a2, _mm512_loadu_si512(sjp + 128u));
-                    a3 = _mm512_xor_si512(a3, _mm512_loadu_si512(sjp + 192u));
-                    a4 = _mm512_xor_si512(a4, _mm512_loadu_si512(sjp + 256u));
-                    a5 = _mm512_xor_si512(a5, _mm512_loadu_si512(sjp + 320u));
-                    a6 = _mm512_xor_si512(a6, _mm512_loadu_si512(sjp + 384u));
-                    a7 = _mm512_xor_si512(a7, _mm512_loadu_si512(sjp + 448u));
-                }
-                uint8_t* dp = dst + cur;
-                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp +   0u), a0);
-                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp +  64u), a1);
-                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 128u), a2);
-                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 192u), a3);
-                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 256u), a4);
-                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 320u), a5);
-                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 384u), a6);
-                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 448u), a7);
-            }
-            for (; sub + 64u <= len; sub += 64u) {
-                const size_t cur = offset + sub;
-                __m512i a0 = _mm512_loadu_si512(srcs[0] + cur);
-                for (uint32_t j = 1u; j < num_src; ++j) {
-                    a0 = _mm512_xor_si512(a0, _mm512_loadu_si512(srcs[j] + cur));
-                }
-                _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + cur), a0);
-            }
-            _mm_sfence();
-            if (sub < len) {
-                for (uint32_t jb = 0u; jb < num_src; ) {
-                    const uint32_t jcnt = min_u32(8u, num_src - jb);
-                    raid5_xor_stripe_core(dst, srcs + jb, jcnt, offset + sub, len - sub,
-                                          jb == 0u, false);
-                    jb += jcnt;
-                }
-            }
-            return;
+        for (uint32_t jb = 0u; jb < num_src; ) {
+            const uint32_t jcnt = min_u32(8u, num_src - jb);
+            raid5_xor_stripe_core(dst, srcs + jb, jcnt, offset, len, first_batch && (jb == 0u),
+                                  false);
+            jb += jcnt;
         }
-        if (!nt_store) {
-            constexpr size_t kL1Strip = 4096u;
-            for (size_t sub = 0u; sub < len; sub += kL1Strip) {
-                const size_t slen = min_sz(kL1Strip, len - sub);
-                for (uint32_t jb = 0u; jb < num_src; ) {
-                    const uint32_t jcnt = min_u32(8u, num_src - jb);
-                    raid5_xor_stripe_core(dst, srcs + jb, jcnt, offset + sub, slen,
-                                          first_batch && (jb == 0u), false);
-                    jb += jcnt;
-                }
-            }
-            return;
-        }
+        return;
     }
     raid5_xor_stripe_core(dst, srcs, num_src, offset, len, first_batch, nt_store);
 }

@@ -2892,7 +2892,7 @@ public:
         if (ed_cnt == 0u) {
             return encode_internal(shards, shards + K_, erased_mask + K_, shard_bytes, workspace, pool);
         }
-        if (!has_gl8_ && M_ > 1u && K_ <= 32u && ed_cnt <= 8u &&
+        if (!has_gl8_ && M_ > 1u && K_ <= 32u && ed_cnt <= 4u &&
             (mode == DecodeMode::RecoverDataOnly || ep_cnt == 0u)) {
             const uint32_t num_blocks = std::max<uint32_t>(1u, n_par_ / block_);
             const uint32_t log2_t = std::max<uint32_t>(1u, block_dim_);
