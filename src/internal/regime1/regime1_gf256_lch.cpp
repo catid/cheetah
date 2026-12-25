@@ -5152,8 +5152,19 @@ struct Regime1GF256LCH::Impl {
         size_t len,
         bool eff_nt) const noexcept {
         uint8_t* dst = shards[erased_idx];
-        const size_t cb = chunk_bytes;
         const uint8_t* batch[32];
+        if (N <= 33u) {
+            uint32_t cnt = 0u;
+            for (uint32_t i = 0u; i < N; ++i) {
+                if (i != erased_idx) batch[cnt++] = shards[i];
+            }
+            if (cnt > 0u) {
+                r1_raid5_xor_batch(dst, batch, cnt, off, len, true, eff_nt);
+                if (eff_nt) sfence_x86();
+            }
+            return;
+        }
+        const size_t cb = chunk_bytes;
         for (size_t sub = 0; sub < len; sub += cb) {
             const size_t slen = std::min(cb, len - sub);
             bool first = true;
@@ -5186,9 +5197,24 @@ struct Regime1GF256LCH::Impl {
             decode_raid5_range(shards, erased_idx, 0, shard_bytes, eff_nt);
         } else {
             if (!pool->dispatch_shard_chunk_parallel(
-                    num_stripes, [&](const ThreadContext&, size_t sb, size_t se) noexcept {
+                    num_stripes, [&](const ThreadContext& tctx, size_t sb, size_t se) noexcept {
                         if (sb < se) {
-                            decode_raid5_range(shards, erased_idx, sb * 64u, (se - sb) * 64u, eff_nt);
+                            const size_t n_st = se - sb;
+                            const bool ptrs_64k_al =
+                                (N >= 4u) &&
+                                (((reinterpret_cast<uintptr_t>(shards[0]) ^
+                                   reinterpret_cast<uintptr_t>(shards[1])) & uintptr_t{0xFFC0u}) == 0u);
+                            if (ptrs_64k_al && tctx.global_tid > 0u && n_st >= size_t{512u}) {
+                                const size_t st_off =
+                                    (static_cast<size_t>(tctx.global_tid) * size_t{320u}) % n_st;
+                                const size_t sm = sb + st_off;
+                                decode_raid5_range(shards, erased_idx, sm * 64u, (se - sm) * 64u, eff_nt);
+                                if (sm > sb) {
+                                    decode_raid5_range(shards, erased_idx, sb * 64u, (sm - sb) * 64u, eff_nt);
+                                }
+                            } else {
+                                decode_raid5_range(shards, erased_idx, sb * 64u, n_st * 64u, eff_nt);
+                            }
                         }
                     })) {
                 return CodecStatus::InternalError;
@@ -5545,11 +5571,23 @@ struct Regime1GF256LCH::Impl {
 
         const size_t strip_cap = (e_d <= 4u) ? size_t{4096u} : size_t{2048u};
         const size_t strip = std::min(shard_bytes, strip_cap) & ~size_t(63u);
+        const bool is_mt_pool = (pool != nullptr && pool->num_threads() > 1u &&
+                                 strategy != ParallelStrategy::SingleThread);
+        const bool bary_nt =
+            (nt_policy != 1u) &&
+            (effective_nt_for(shard_bytes, pool) ||
+             (!is_mt_pool && shard_bytes >= size_t{262144u} && N >= 12u));
         const bool eff_nt = (mode == DecodeMode::RecoverAllErased && erased_par_cnt > 0u)
                                 ? false
-                                : effective_nt_for(shard_bytes, pool);
+                                : bary_nt;
+        const bool bary_aliased =
+            (!eff_nt && hoisted_small && s_pos > 8u && shard_bytes >= size_t{8192u}) &&
+            ((((reinterpret_cast<uintptr_t>(surv_ptrs_small[0]) ^
+                reinterpret_cast<uintptr_t>(surv_ptrs_small[1])) & uintptr_t{0xFFFFu}) == 0u) &&
+             (((reinterpret_cast<uintptr_t>(surv_ptrs_small[1]) ^
+                reinterpret_cast<uintptr_t>(surv_ptrs_small[2])) & uintptr_t{0xFFFFu}) == 0u));
         bws->s_pos = s_pos;
-        bws->sb_step = (s_pos <= 16u) ? 16u : 8u;
+        bws->sb_step = (bary_aliased || s_pos > 16u) ? 8u : 16u;
         bws->eff_strip = std::max<size_t>(64u, strip);
         bws->hoisted_small = hoisted_small;
         bws->eff_nt = eff_nt;

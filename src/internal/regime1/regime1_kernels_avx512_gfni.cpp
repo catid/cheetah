@@ -2829,6 +2829,20 @@ CHEETAH_NOINLINE void raid5_xor_batch_512_t(uint8_t* __restrict dst,
     }
 }
 
+static CHEETAH_FORCE_INLINE bool r1_ptrs_l2_aliased_512(const uint8_t* p0,
+                                                        const uint8_t* p1,
+                                                        const uint8_t* p2,
+                                                        const uint8_t* p3) noexcept {
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(p0);
+    const uintptr_t a1 = reinterpret_cast<uintptr_t>(p1);
+    const uintptr_t a2 = reinterpret_cast<uintptr_t>(p2);
+    const uintptr_t a3 = reinterpret_cast<uintptr_t>(p3);
+    const uint32_t c01 = (((a0 ^ a1) & uintptr_t{0xFFFFu}) == 0u) ? 1u : 0u;
+    const uint32_t c12 = (((a1 ^ a2) & uintptr_t{0xFFFFu}) == 0u) ? 1u : 0u;
+    const uint32_t c23 = (((a2 ^ a3) & uintptr_t{0xFFFFu}) == 0u) ? 1u : 0u;
+    return (c01 + c12 + c23) >= 2u;
+}
+
 template <uint32_t NOut, bool FirstBatch, bool DoNt>
 CHEETAH_NOINLINE void bary_accum_gf8_512_t(uint8_t* const* __restrict dsts,
                                            const uint8_t* const* __restrict srcs,
@@ -2838,6 +2852,7 @@ CHEETAH_NOINLINE void bary_accum_gf8_512_t(uint8_t* const* __restrict dsts,
                                            size_t len) noexcept {
     size_t idx = off;
     const size_t end = off + len;
+    [[maybe_unused]] const bool use_pf = DoNt && (len >= size_t{4096u});
 
     for (; idx + 128 <= end; idx += 128) {
         __m512i a0_0 = FirstBatch ? _mm512_setzero_si512()
@@ -2864,9 +2879,18 @@ CHEETAH_NOINLINE void bary_accum_gf8_512_t(uint8_t* const* __restrict dsts,
         }
 
         uint32_t j = 0;
+        const bool pf_bary = use_pf && (idx + 640u <= end);
         for (; j + 2u <= count; j += 2u) {
             const uint8_t* spa = srcs[j] + idx;
             const uint8_t* spb = srcs[j + 1u] + idx;
+            if constexpr (DoNt) {
+                if (pf_bary) {
+                    _mm_prefetch(reinterpret_cast<const char*>(spa + 512u), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(spa + 576u), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(spb + 512u), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(spb + 576u), _MM_HINT_T0);
+                }
+            }
             const __m512i sa0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spa));
             const __m512i sa1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spa + 64));
             const __m512i sb0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(spb));
@@ -3403,9 +3427,99 @@ CHEETAH_NOINLINE void gf256_scale_gl8_store_gfni(uint8_t* __restrict dst, const 
     }
 }
 
+static CHEETAH_NOINLINE void raid5_xor_batch_aliased_512(uint8_t* __restrict dst,
+                                                         const uint8_t* const* srcs,
+                                                         uint32_t count,
+                                                         size_t off,
+                                                         size_t len,
+                                                         bool first_batch,
+                                                         bool do_nt) noexcept {
+    if (do_nt && first_batch) {
+        size_t sub = 0u;
+        for (; sub + 512u <= len; sub += 512u) {
+            const size_t cur = off + sub;
+            const uint8_t* s0p = srcs[0] + cur;
+            __m512i a0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s0p +   0u));
+            __m512i a1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s0p +  64u));
+            __m512i a2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s0p + 128u));
+            __m512i a3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s0p + 192u));
+            __m512i a4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s0p + 256u));
+            __m512i a5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s0p + 320u));
+            __m512i a6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s0p + 384u));
+            __m512i a7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(s0p + 448u));
+            if (sub + 1024u <= len) {
+                _mm_prefetch(reinterpret_cast<const char*>(s0p + 512u), _MM_HINT_T0);
+            }
+            for (uint32_t j = 1u; j < count; ++j) {
+                const uint8_t* sjp = srcs[j] + cur;
+                if (sub + 1024u <= len) {
+                    _mm_prefetch(reinterpret_cast<const char*>(sjp + 512u), _MM_HINT_T0);
+                }
+                a0 = _mm512_xor_si512(a0, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sjp +   0u)));
+                a1 = _mm512_xor_si512(a1, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sjp +  64u)));
+                a2 = _mm512_xor_si512(a2, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sjp + 128u)));
+                a3 = _mm512_xor_si512(a3, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sjp + 192u)));
+                a4 = _mm512_xor_si512(a4, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sjp + 256u)));
+                a5 = _mm512_xor_si512(a5, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sjp + 320u)));
+                a6 = _mm512_xor_si512(a6, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sjp + 384u)));
+                a7 = _mm512_xor_si512(a7, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(sjp + 448u)));
+            }
+            uint8_t* dp = dst + cur;
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dp +   0u), a0);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dp +  64u), a1);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 128u), a2);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 192u), a3);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 256u), a4);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 320u), a5);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 384u), a6);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 448u), a7);
+        }
+        for (; sub + 64u <= len; sub += 64u) {
+            const size_t cur = off + sub;
+            __m512i a0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(srcs[0] + cur));
+            for (uint32_t j = 1u; j < count; ++j) {
+                a0 = _mm512_xor_si512(a0, _mm512_loadu_si512(reinterpret_cast<const __m512i*>(srcs[j] + cur)));
+            }
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + cur), a0);
+        }
+        return;
+    }
+    constexpr size_t kL1Strip = 4096u;
+    for (size_t sub = 0u; sub < len; sub += kL1Strip) {
+        const size_t slen = (len - sub < kL1Strip) ? (len - sub) : kL1Strip;
+        if (sub + kL1Strip < len) {
+            const size_t nxt = off + sub + kL1Strip;
+            for (uint32_t k = 0u; k < count; ++k) {
+                _mm_prefetch(reinterpret_cast<const char*>(srcs[k] + nxt), _MM_HINT_T0);
+            }
+            if (!do_nt) {
+                _mm_prefetch(reinterpret_cast<const char*>(dst + nxt), _MM_HINT_T0);
+            }
+        }
+        for (uint32_t jb = 0u; jb < count; ) {
+            const uint32_t jcnt = (count - jb > 8u) ? 8u : (count - jb);
+            const bool fb = first_batch && (jb == 0u);
+            const bool last_nt = do_nt && (jb + jcnt == count);
+            if (fb) {
+                if (last_nt) raid5_xor_batch_512_t<true, true>(dst, srcs + jb, jcnt, off + sub, slen);
+                else raid5_xor_batch_512_t<true, false>(dst, srcs + jb, jcnt, off + sub, slen);
+            } else {
+                if (last_nt) raid5_xor_batch_512_t<false, true>(dst, srcs + jb, jcnt, off + sub, slen);
+                else raid5_xor_batch_512_t<false, false>(dst, srcs + jb, jcnt, off + sub, slen);
+            }
+            jb += jcnt;
+        }
+    }
+}
+
 void raid5_xor_batch_avx2(uint8_t* __restrict dst, const uint8_t* const* srcs, uint32_t count, size_t off, size_t len, bool first_batch, bool nt_store) noexcept {
     if (count == 0 || len == 0) return;
     const bool do_nt = nt_store && ((reinterpret_cast<uintptr_t>(dst + off) & 63u) == 0u);
+    if (count > 8u && len >= 1024u &&
+        r1_ptrs_l2_aliased_512(srcs[0], srcs[1], srcs[2], srcs[3])) [[unlikely]] {
+        raid5_xor_batch_aliased_512(dst, srcs, count, off, len, first_batch, do_nt);
+        return;
+    }
     if (first_batch) {
         if (do_nt) raid5_xor_batch_512_t<true, true>(dst, srcs, count, off, len);
         else raid5_xor_batch_512_t<true, false>(dst, srcs, count, off, len);

@@ -269,13 +269,13 @@ CHEETAH_NOINLINE void gf256_matmul_tile_wide(uint8_t* const* __restrict dsts,
         if (preload_src0) {
             const uint8_t* s0 = srcs[0] + cur;
             if constexpr (PrefetchSrc) {
-                constexpr size_t kPfDist = kStep * 2u;
+                constexpr size_t kPfDist = (kStep < size_t{256u}) ? size_t{512u} : (kStep * 2u);
                 if (len - pos >= kPfDist + kStep) {
                     CHEETAH_UNROLL_FULL
                     for (int v = 0; v < Vecs; ++v) {
                         _mm_prefetch(
                             reinterpret_cast<const char*>(s0 + kPfDist + static_cast<size_t>(v) * 64u),
-                            _MM_HINT_NTA);
+                            _MM_HINT_T0);
                     }
                 }
             }
@@ -318,14 +318,14 @@ CHEETAH_NOINLINE void gf256_matmul_tile_wide(uint8_t* const* __restrict dsts,
             const uint8_t* sa = srcs[j] + cur;
             const uint8_t* sb = srcs[j + 1u] + cur;
             if constexpr (PrefetchSrc) {
-                constexpr size_t kPfDist = kStep * 2u;
+                constexpr size_t kPfDist = (kStep < size_t{256u}) ? size_t{512u} : (kStep * 2u);
                 if (len - pos >= kPfDist + kStep) {
                     CHEETAH_UNROLL_FULL
                     for (int v = 0; v < Vecs; ++v) {
                         _mm_prefetch(reinterpret_cast<const char*>(sa + kPfDist + static_cast<size_t>(v) * 64u),
-                                     _MM_HINT_NTA);
+                                     _MM_HINT_T0);
                         _mm_prefetch(reinterpret_cast<const char*>(sb + kPfDist + static_cast<size_t>(v) * 64u),
-                                     _MM_HINT_NTA);
+                                     _MM_HINT_T0);
                     }
                 }
             }
@@ -359,13 +359,13 @@ CHEETAH_NOINLINE void gf256_matmul_tile_wide(uint8_t* const* __restrict dsts,
         if (j < num_src) {
             const uint8_t* sj = srcs[j] + cur;
             if constexpr (PrefetchSrc) {
-                constexpr size_t kPfDist = kStep * 2u;
+                constexpr size_t kPfDist = (kStep < size_t{256u}) ? size_t{512u} : (kStep * 2u);
                 if (len - pos >= kPfDist + kStep) {
                     CHEETAH_UNROLL_FULL
                     for (int v = 0; v < Vecs; ++v) {
                         _mm_prefetch(
                             reinterpret_cast<const char*>(sj + kPfDist + static_cast<size_t>(v) * 64u),
-                            _MM_HINT_NTA);
+                            _MM_HINT_T0);
                     }
                 }
             }
@@ -1500,15 +1500,82 @@ CHEETAH_NOINLINE void raid5_xor_stripe(uint8_t* __restrict dst,
         if (first_batch && len > 0) std::memset(dst + offset, 0, len);
         return;
     }
-    if (!nt_store && num_src > 8u && len >= 1024u &&
+    if (num_src > 8u && len >= 1024u &&
         matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3])) [[unlikely]] {
-        for (uint32_t jb = 0u; jb < num_src; ) {
-            const uint32_t jcnt = min_u32(8u, num_src - jb);
-            raid5_xor_stripe_core(dst, srcs + jb, jcnt, offset, len, first_batch && (jb == 0u),
-                                  false);
-            jb += jcnt;
+        const bool use_nt64 =
+            nt_store && (((reinterpret_cast<uintptr_t>(dst) + offset) & size_t{63u}) == 0u);
+        if (use_nt64 && first_batch) {
+            size_t sub = 0u;
+            for (; sub + 512u <= len; sub += 512u) {
+                const size_t cur = offset + sub;
+                const uint8_t* s0p = srcs[0] + cur;
+                __m512i a0 = _mm512_loadu_si512(s0p +   0u);
+                __m512i a1 = _mm512_loadu_si512(s0p +  64u);
+                __m512i a2 = _mm512_loadu_si512(s0p + 128u);
+                __m512i a3 = _mm512_loadu_si512(s0p + 192u);
+                __m512i a4 = _mm512_loadu_si512(s0p + 256u);
+                __m512i a5 = _mm512_loadu_si512(s0p + 320u);
+                __m512i a6 = _mm512_loadu_si512(s0p + 384u);
+                __m512i a7 = _mm512_loadu_si512(s0p + 448u);
+                if (sub + 1024u <= len) {
+                    _mm_prefetch(reinterpret_cast<const char*>(s0p + 512u), _MM_HINT_T0);
+                }
+                for (uint32_t j = 1u; j < num_src; ++j) {
+                    const uint8_t* sjp = srcs[j] + cur;
+                    if (sub + 1024u <= len) {
+                        _mm_prefetch(reinterpret_cast<const char*>(sjp + 512u), _MM_HINT_T0);
+                    }
+                    a0 = _mm512_xor_si512(a0, _mm512_loadu_si512(sjp +   0u));
+                    a1 = _mm512_xor_si512(a1, _mm512_loadu_si512(sjp +  64u));
+                    a2 = _mm512_xor_si512(a2, _mm512_loadu_si512(sjp + 128u));
+                    a3 = _mm512_xor_si512(a3, _mm512_loadu_si512(sjp + 192u));
+                    a4 = _mm512_xor_si512(a4, _mm512_loadu_si512(sjp + 256u));
+                    a5 = _mm512_xor_si512(a5, _mm512_loadu_si512(sjp + 320u));
+                    a6 = _mm512_xor_si512(a6, _mm512_loadu_si512(sjp + 384u));
+                    a7 = _mm512_xor_si512(a7, _mm512_loadu_si512(sjp + 448u));
+                }
+                uint8_t* dp = dst + cur;
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp +   0u), a0);
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp +  64u), a1);
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 128u), a2);
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 192u), a3);
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 256u), a4);
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 320u), a5);
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 384u), a6);
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(dp + 448u), a7);
+            }
+            for (; sub + 64u <= len; sub += 64u) {
+                const size_t cur = offset + sub;
+                __m512i a0 = _mm512_loadu_si512(srcs[0] + cur);
+                for (uint32_t j = 1u; j < num_src; ++j) {
+                    a0 = _mm512_xor_si512(a0, _mm512_loadu_si512(srcs[j] + cur));
+                }
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + cur), a0);
+            }
+            _mm_sfence();
+            if (sub < len) {
+                for (uint32_t jb = 0u; jb < num_src; ) {
+                    const uint32_t jcnt = min_u32(8u, num_src - jb);
+                    raid5_xor_stripe_core(dst, srcs + jb, jcnt, offset + sub, len - sub,
+                                          jb == 0u, false);
+                    jb += jcnt;
+                }
+            }
+            return;
         }
-        return;
+        if (!nt_store) {
+            constexpr size_t kL1Strip = 4096u;
+            for (size_t sub = 0u; sub < len; sub += kL1Strip) {
+                const size_t slen = min_sz(kL1Strip, len - sub);
+                for (uint32_t jb = 0u; jb < num_src; ) {
+                    const uint32_t jcnt = min_u32(8u, num_src - jb);
+                    raid5_xor_stripe_core(dst, srcs + jb, jcnt, offset + sub, slen,
+                                          first_batch && (jb == 0u), false);
+                    jb += jcnt;
+                }
+            }
+            return;
+        }
     }
     raid5_xor_stripe_core(dst, srcs, num_src, offset, len, first_batch, nt_store);
 }
@@ -2293,7 +2360,7 @@ CHEETAH_NOINLINE void gf256_matmul_aliased_small_512(uint8_t* const* dsts,
                                                      bool row0_is_ones,
                                                      bool col0_is_ones) noexcept {
     constexpr uint32_t kAliasedJb = 8u;
-    const size_t c_step = (chunk_bytes > 0) ? chunk_bytes : len;
+    const size_t c_step = (chunk_bytes > 0) ? min_sz(chunk_bytes, size_t{4096u}) : size_t{4096u};
     uint8_t col_buf[8u * kAliasedJb];
     auto run_row_block = [&](uint32_t r0, uint32_t rcnt) {
         const bool blk_row0 = row0_is_ones && (r0 == 0u);
@@ -2636,7 +2703,8 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
     const bool aliased =
         (num_src >= 12u && len >= 1024u &&
          matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3])) ||
-        (!row0_is_ones && num_src > 8u && num_src + num_dst >= 16u && len >= 16384u &&
+        (!row0_is_ones && num_dst >= 9u && num_src > 8u && num_src + num_dst >= 16u &&
+         len >= 16384u &&
          ((num_dst >= 16u && matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3])) ||
           matmul_ptrs_l2_64k_aliased(srcs[0], srcs[1], srcs[2], srcs[3])));
     // For single-pass NT writes with <= 8 dst rows (e.g. 16+4 cold DRAM encode/decode),
@@ -2654,8 +2722,7 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
     }
     const bool single_pass_tile =
         (num_src <= kSourceBatch) &&
-        (num_dst <= 4u || num_dst == 6u || num_dst == 8u || num_dst == 12u || num_dst == 16u ||
-         (nt_store && (num_dst == 5u || num_dst == 7u)));
+        (num_dst <= 8u || num_dst == 12u || num_dst == 16u);
     const size_t c_step = (single_pass_tile || chunk_bytes == 0u) ? len : chunk_bytes;
     const bool allow_nt = nt_store;
     bool did_nt = false;
@@ -2757,9 +2824,9 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
     while (r + 16u <= num_dst) { run_row_block(r, 16u); r += 16u; }
     while (r + 12u <= num_dst) { run_row_block(r, 12u); r += 12u; }
     while (r + 8u <= num_dst)  { run_row_block(r, 8u);  r += 8u;  }
-    while (allow_nt && r + 7u <= num_dst) { run_row_block(r, 7u); r += 7u; }
+    while (r + 7u <= num_dst)  { run_row_block(r, 7u);  r += 7u;  }
     while (r + 6u <= num_dst)  { run_row_block(r, 6u);  r += 6u;  }
-    while (allow_nt && r + 5u <= num_dst) { run_row_block(r, 5u);  r += 5u; }
+    while (r + 5u <= num_dst)  { run_row_block(r, 5u);  r += 5u;  }
     while (r + 4u <= num_dst)  { run_row_block(r, 4u);  r += 4u;  }
     while (r + 3u <= num_dst)  { run_row_block(r, 3u);  r += 3u;  }
     while (r + 2u <= num_dst)  { run_row_block(r, 2u);  r += 2u;  }

@@ -121,7 +121,7 @@ CHEETAH_NOINLINE void gf256_matmul_tile_wide(uint8_t* const* __restrict dsts,
                                                       size_t len,
                                                       bool first_batch,
                                                       bool col0_is_ones) noexcept {
-    static_assert(Rows * Vecs <= 10);
+    static_assert(Rows * Vecs <= 12);
     constexpr size_t kStep = static_cast<size_t>(Vecs) * 32u;
     const bool preload_src0 = (col0_is_ones && first_batch);
     const uint32_t j_start = preload_src0 ? 1u : 0u;
@@ -136,7 +136,7 @@ CHEETAH_NOINLINE void gf256_matmul_tile_wide(uint8_t* const* __restrict dsts,
                 if (len - pos >= kPfDist + kStep) {
                     for (size_t pv = 0u; pv < kStep; pv += 64u) {
                         _mm_prefetch(reinterpret_cast<const char*>(s0 + kPfDist + pv),
-                                     _MM_HINT_NTA);
+                                     _MM_HINT_T0);
                     }
                 }
             }
@@ -172,7 +172,7 @@ CHEETAH_NOINLINE void gf256_matmul_tile_wide(uint8_t* const* __restrict dsts,
                 if (len - pos >= kPfDist + kStep) {
                     for (size_t pv = 0u; pv < kStep; pv += 64u) {
                         _mm_prefetch(reinterpret_cast<const char*>(sj + kPfDist + pv),
-                                     _MM_HINT_NTA);
+                                     _MM_HINT_T0);
                     }
                 }
             }
@@ -894,7 +894,7 @@ CHEETAH_NOINLINE void gf256_matmul_aliased_small_avx2(uint8_t* const* dsts,
                                                       bool row0_is_ones,
                                                       bool col0_is_ones) noexcept {
     constexpr uint32_t kAliasedJb = 8u;
-    const size_t c_step = (chunk_bytes > 0) ? chunk_bytes : len;
+    const size_t c_step = (chunk_bytes > 0) ? min_sz(chunk_bytes, size_t{4096u}) : size_t{4096u};
     uint8_t col_buf[8u * kAliasedJb];
     auto run_row_block = [&](uint32_t r0, uint32_t rcnt) {
         const bool blk_row0 = row0_is_ones && (r0 == 0u);
@@ -1108,6 +1108,9 @@ static CHEETAH_FORCE_INLINE void dispatch_nt_avx2_helper(
             case 12: gf256_matmul_tile_32B<12, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
             case 10: gf256_matmul_tile_32B<10, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
             case 8:  gf256_matmul_tile_32B<8, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 7:  gf256_matmul_tile_32B<7, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 6:  gf256_matmul_tile_wide<6, 2, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 5:  gf256_matmul_tile_wide<5, 2, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
             case 4:  gf256_matmul_tile_wide<4, 2, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
             case 3:  gf256_matmul_tile_wide<3, 2, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
             case 2:  gf256_matmul_tile_wide<2, 4, true, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
@@ -1119,6 +1122,9 @@ static CHEETAH_FORCE_INLINE void dispatch_nt_avx2_helper(
             case 12: gf256_matmul_tile_32B<12, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
             case 10: gf256_matmul_tile_32B<10, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
             case 8:  gf256_matmul_tile_32B<8, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 7:  gf256_matmul_tile_32B<7, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 6:  gf256_matmul_tile_wide<6, 2, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
+            case 5:  gf256_matmul_tile_wide<5, 2, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
             case 4:  gf256_matmul_tile_wide<4, 2, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
             case 3:  gf256_matmul_tile_wide<3, 2, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
             case 2:  gf256_matmul_tile_wide<2, 4, false, true>(d_ptr, s_ptr, col_buf, jcnt, off, nt_len, fb, col0_is_ones); break;
@@ -1158,7 +1164,7 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
     }
     const bool single_pass_tile =
         (num_src <= kSourceBatch) &&
-        (num_dst <= 4u || num_dst == 8u || num_dst == 10u || num_dst == 12u);
+        (num_dst <= 8u || num_dst == 10u || num_dst == 12u);
     const size_t c_step = (single_pass_tile || chunk_bytes == 0u) ? len : chunk_bytes;
     const bool allow_nt = nt_store;
     bool did_nt = false;
@@ -1213,6 +1219,9 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                             case 12: gf256_matmul_tile_32B<12, true>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
                             case 10: gf256_matmul_tile_32B<10, true>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
                             case 8:  gf256_matmul_tile_32B<8, true>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
+                            case 7:  gf256_matmul_tile_32B<7, true>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
+                            case 6:  gf256_matmul_tile_wide<6, 2, true>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
+                            case 5:  gf256_matmul_tile_wide<5, 2, true>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
                             case 4:  gf256_matmul_tile_wide<4, 2, true>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
                             case 3:  gf256_matmul_tile_wide<3, 2, true>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
                             case 2:  gf256_matmul_tile_wide<2, 4, true>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
@@ -1224,6 +1233,9 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
                             case 12: gf256_matmul_tile_32B<12, false>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
                             case 10: gf256_matmul_tile_32B<10, false>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
                             case 8:  gf256_matmul_tile_32B<8, false>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
+                            case 7:  gf256_matmul_tile_32B<7, false>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
+                            case 6:  gf256_matmul_tile_wide<6, 2, false>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
+                            case 5:  gf256_matmul_tile_wide<5, 2, false>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
                             case 4:  gf256_matmul_tile_wide<4, 2, false>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
                             case 3:  gf256_matmul_tile_wide<3, 2, false>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
                             case 2:  gf256_matmul_tile_wide<2, 4, false>(d_ptr, s_ptr, col_buf, jcnt, rem_off, rem_vec, first, col0_is_ones); break;
@@ -1249,7 +1261,8 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
     // L1D-strip-fused 4 + rem (num_dst in 5..7, single_jb): process both full-cache-line
     // row blocks (<4, 2> 64B + <rem, 2/4> 64B/128B) inside each 2 KiB L1D strip so Pass 2
     // hits 100% in L1D (`<= 32 * 2 KiB`) with zero L3/DRAM re-reads!
-    if ((num_dst >= 5u && num_dst <= 7u) && (num_src <= kSourceBatch) && (len >= size_t{2048u})) {
+    if (num_dst == 7u && (num_src <= kSourceBatch) && (len >= size_t{2048u}) &&
+        !(num_src >= 9u && matmul_ptrs_l2_aliased(srcs[0], srcs[1], srcs[2], srcs[3]))) {
         const uint32_t rem_r = num_dst - 4u;
         uint8_t col_buf_b[4u * kSourceBatch];
         transpose_col_block_avx2_outofline(col_buf, row_major_mat, num_src, 0u, 4u, 0u, num_src);
@@ -1322,6 +1335,9 @@ void gf256_matmul_dispatch_range(uint8_t* const* dsts,
     while (r + 12u <= num_dst) { run_row_block(r, 12u); r += 12u; }
     while (r + 10u <= num_dst) { run_row_block(r, 10u); r += 10u; }
     while (r + 8u <= num_dst)  { run_row_block(r, 8u);  r += 8u;  }
+    while (r + 7u <= num_dst)  { run_row_block(r, 7u);  r += 7u;  }
+    while (r + 6u <= num_dst)  { run_row_block(r, 6u);  r += 6u;  }
+    while (r + 5u <= num_dst)  { run_row_block(r, 5u);  r += 5u;  }
     while (r + 4u <= num_dst)  { run_row_block(r, 4u);  r += 4u;  }
     while (r + 3u <= num_dst)  { run_row_block(r, 3u);  r += 3u;  }
     while (r + 2u <= num_dst)  { run_row_block(r, 2u);  r += 2u;  }

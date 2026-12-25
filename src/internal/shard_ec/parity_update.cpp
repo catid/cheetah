@@ -684,13 +684,13 @@ CHEETAH_NOINLINE bool try_execute_bulk_panel_1src_gf8(const PuPanelExecCtx* c,
         (worker_bytes < c->bulk_bytes) && (c->r_cnt > 4u) && (c->bulk_bytes >= size_t{262144u});
     const CheetahParityUpdate& d0 = c->base_updates[c->src_map[0]];
     const bool is_rep = ((d0.old_data != nullptr));
-    if (mt_large_multirow && !is_rep) {
+    if (mt_large_multirow && !is_rep && c->isa_tier != 3u) {
         return false;
     }
 
     const uint8_t* base_a = static_cast<const uint8_t*>(is_rep ? d0.old_data : d0.new_data);
     const uint8_t* base_b = is_rep ? static_cast<const uint8_t*>(d0.new_data) : nullptr;
-    if (!is_rep && c->r_cnt > 4u &&
+    if (!is_rep && c->isa_tier != 3u && c->r_cnt > 4u &&
         (static_cast<size_t>(c->r_cnt) + 1u) * worker_bytes > size_t{786432u}) {
         for (size_t pos = off_begin; pos < off_end; pos += kUpdateTileBytes) {
             const size_t tile4k = std::min<size_t>(kUpdateTileBytes, off_end - pos);
@@ -1311,7 +1311,18 @@ CHEETAH_NOINLINE void execute_small_tier_updates(const PuTierRunArgs* a) noexcep
                 a->eff_nt, [&](uint32_t tid, uint32_t nthr, const ThreadContext&) noexcept {
                     const size_t t_lo = mul_div_size_safe(a->num_bulk_tiles, tid, nthr);
                     const size_t t_hi = mul_div_size_safe(a->num_bulk_tiles, tid + 1u, nthr);
-                    run_small_tiles(t_lo, t_hi);
+                    const size_t n_wt = (t_hi > t_lo) ? (t_hi - t_lo) : size_t{0u};
+                    const bool rec_64k_al =
+                        (a->R >= 2u) &&
+                        (((reinterpret_cast<uintptr_t>(a->recovery_data[0]) ^
+                           reinterpret_cast<uintptr_t>(a->recovery_data[1])) & uintptr_t{0xFFC0u}) == 0u);
+                    if (rec_64k_al && tid > 0u && n_wt >= size_t{16u}) {
+                        const size_t t_mid = t_lo + ((static_cast<size_t>(tid) * 5u) % n_wt);
+                        run_small_tiles(t_mid, t_hi);
+                        run_small_tiles(t_lo, t_mid);
+                    } else {
+                        run_small_tiles(t_lo, t_hi);
+                    }
                 });
         } else {
             run_small_tiles(0u, a->num_bulk_tiles);

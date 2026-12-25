@@ -15019,6 +15019,9 @@ struct Regime2BTowerLCH32::Impl {
         }
     }
 
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((aligned(64)))
+#endif
     static CHEETAH_NOINLINE bool accum_stack_lch_1pass_chunk_t16(const Impl* impl,
                                                                  const PreparedPayload* p,
                                                                  const uint8_t* em,
@@ -15092,6 +15095,10 @@ struct Regime2BTowerLCH32::Impl {
                     const uint8_t w02_c = static_cast<uint8_t>(impl->twiddle_raw(1u, lo + 12u));
                     const uint8_t w01_c = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 12u));
                     const uint8_t w23_c = static_cast<uint8_t>(impl->twiddle_raw(0u, lo + 14u));
+                    const uint8_t st2_w02 = static_cast<uint8_t>(impl->twiddle_raw(3u, lo));
+                    const uint8_t st2_w01 = static_cast<uint8_t>(impl->twiddle_raw(2u, lo));
+                    const uint8_t st2_w23 = static_cast<uint8_t>(impl->twiddle_raw(2u, lo + 8u));
+                    constexpr size_t kQStep = 4u * kLeafStep;
                     const auto* sbase = reinterpret_cast<const uint8_t* const*>(shards + pos);
                     for (uint32_t t = 0u; t < 16u; ++t) {
                         const size_t cur_off = c_off + static_cast<size_t>(t) * kLeafStep;
@@ -15100,20 +15107,39 @@ struct Regime2BTowerLCH32::Impl {
                         impl->kt->sub_r4_inv_from_ptrs(work + 4u * kLeafStep, kLeafStep, sbase + 4u, cur_off, kLeafStep, w02_4, w01_4, w23_4);
                         impl->kt->sub_r4_inv_from_ptrs(work + 8u * kLeafStep, kLeafStep, sbase + 8u, cur_off, kLeafStep, w02_8, w01_8, w23_8);
                         impl->kt->sub_r4_inv_from_ptrs(work + 12u * kLeafStep, kLeafStep, sbase + 12u, cur_off, kLeafStep, w02_c, w01_c, w23_c);
-                        if (!out_init) impl->apply_gf8_stages(out_dsts[t], 2u, t_dim, lo, kLeafStep);
-                        else impl->apply_gf8_stages_xor_acc(out_dsts[t], leaf_buf, 2u, t_dim, lo, kLeafStep);
+                        if (!out_init) {
+                            uint8_t* p0 = out_dsts[t];
+                            impl->kt->sub_r4_inv(p0, p0 + kQStep, p0 + 2u * kQStep, p0 + 3u * kQStep,
+                                                 st2_w02, st2_w01, st2_w23, kQStep);
+                        } else {
+                            impl->kt->sub_r4_inv_xor_acc(out_dsts[t], leaf_buf, kQStep,
+                                                         st2_w02, st2_w01, st2_w23, kQStep);
+                        }
                     }
                 } else if (use_gfni_ds && clean) {
                     const r2b32::LinTw32 tw0 =
                         impl->make_lin_tw32_fast(impl->twiddle_raw(0u, blk_shift));
+                    const uint8_t tw7[7] = {
+                        static_cast<uint8_t>(impl->twiddle_raw(3u, lo)),
+                        static_cast<uint8_t>(impl->twiddle_raw(2u, lo)),
+                        static_cast<uint8_t>(impl->twiddle_raw(2u, lo + 8u)),
+                        static_cast<uint8_t>(impl->twiddle_raw(1u, lo)),
+                        static_cast<uint8_t>(impl->twiddle_raw(1u, lo + 4u)),
+                        static_cast<uint8_t>(impl->twiddle_raw(1u, lo + 8u)),
+                        static_cast<uint8_t>(impl->twiddle_raw(1u, lo + 12u)),
+                    };
+                    constexpr size_t kEighthStep = 2u * kLeafStep;
                     const auto* sbase = reinterpret_cast<const uint8_t* const*>(shards + pos);
                     for (uint32_t t = 0u; t < 16u; ++t) {
                         const size_t cur_off = c_off + static_cast<size_t>(t) * kLeafStep;
                         uint8_t* work = out_init ? leaf_buf : out_dsts[t];
                         ds_ops->tower32_st0_inv_from_ptrs(work, T, kLeafStep, sbase, cur_off,
                                                           tw0, impl->tw32_diff_lin[0]);
-                        if (!out_init) impl->apply_gf8_stages(out_dsts[t], 1u, t_dim, lo, kLeafStep);
-                        else impl->apply_gf8_stages_xor_acc(out_dsts[t], leaf_buf, 1u, t_dim, lo, kLeafStep);
+                        if (!out_init) {
+                            ds_ops->sub_r8_rows(out_dsts[t], kEighthStep, 2u, kLeafStep, tw7, false);
+                        } else {
+                            impl->kt->sub_r8_inv_xor_acc(out_dsts[t], leaf_buf, kEighthStep, tw7, kEighthStep);
+                        }
                     }
                 } else {
                     for (uint32_t t = 0u; t < 16u; ++t) {

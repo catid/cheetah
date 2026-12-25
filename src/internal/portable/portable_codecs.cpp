@@ -714,7 +714,7 @@ public:
             target_cb = !stripe_exceeds_1536k ? size_t{8192u} : size_t{16384u};
         } else if (is_avx2_kt && shard_bytes > size_t{4096u} &&
                    (wide_stripe_exceeds_1024k ||
-                    ((((ed == 0u && ep <= 4u) || ed == 1u) || cfg_.K > 11u) && stripe_exceeds_1536k))) {
+                    ((((ed == 0u && ep <= 4u) || ed <= 2u) || cfg_.K > 11u) && stripe_exceeds_1536k))) {
             target_cb = size_t{4608u};
         }
         const size_t cb = std::max<size_t>(s.tile_cap, target_cb);
@@ -2597,6 +2597,18 @@ public:
         for (uint32_t i = 0u; i < n_par_; ++i) {
             fwht_log_g32_[i] = static_cast<int32_t>(fwht_log_g_[i]);
         }
+        bary_w_logs_.fill(0u);
+        if (M_ > 0u && !(profile_ == PortableProfile::HighRate && M_ == 1u)) {
+            uint8_t bmask[256]{};
+            if (profile_ == PortableProfile::HighRate) {
+                const uint32_t start = has_spillover_ ? M_ : block_;
+                for (uint32_t i = start; i < n_par_; ++i) bmask[i] = 1u;
+            } else {
+                const uint32_t end = has_spillover_ ? K_ : block_;
+                for (uint32_t i = 0u; i < end; ++i) bmask[i] = 1u;
+            }
+            eval_locator_logs(bmask, bary_w_logs_.data());
+        }
 
         if (M_ > 0u && has_spillover_) {
             const uint32_t primary_dim = (profile_ == PortableProfile::HighRate) ? M_ : K_;
@@ -2852,13 +2864,25 @@ public:
         if (mode == DecodeMode::RecoverDataOnly && ed_cnt == 0u) return CodecStatus::Ok;
         if (has_zero_punctured_ && tot == 1u) {
             uint32_t eidx = 0u;
-            for (uint32_t i = 0; i < N_; ++i) if (erased_mask[i] != 0) { eidx = i; break; }
-            if (!run_stripe_parallel(shard_bytes, pool, [&](size_t off, size_t len) {
-                bool first = true;
-                for (uint32_t i = 0; i < N_; ++i) {
-                    if (i == eidx) continue;
-                    if (first) { std::memcpy(shards[eidx] + off, shards[i] + off, len); first = false; }
-                    else kt_->xor_buf(shards[eidx] + off, shards[i] + off, len);
+            const uint8_t* surv_srcs[256];
+            uint32_t nsrc = 0u;
+            for (uint32_t i = 0; i < N_; ++i) {
+                if (erased_mask[i] != 0) eidx = i;
+                else surv_srcs[nsrc++] = shards[i];
+            }
+            uint8_t* dst_e = shards[eidx];
+            static constexpr uint8_t kOne = 1u;
+            PinnedThreadPool* eff_pool =
+                (cfg_.parallel_strategy == ParallelStrategy::SingleThread) ? nullptr : pool;
+            if (!run_stripe_parallel(shard_bytes, eff_pool, [&](size_t off, size_t len) {
+                uint8_t* dst1[1] = {dst_e};
+                constexpr size_t kXorStrip = 4096u;
+                for (size_t sub = 0u; sub < len; sub += kXorStrip) {
+                    const size_t slen = std::min<size_t>(kXorStrip, len - sub);
+                    const size_t pos = off + sub;
+                    kt_->gf8_matmul_4out(dst1, 1u, surv_srcs, nsrc, &kOne,
+                                         /*row0_is_ones=*/true, /*col0_is_ones=*/true,
+                                         pos, slen);
                 }
             })) {
                 return CodecStatus::InternalError;
@@ -2867,6 +2891,17 @@ public:
         }
         if (ed_cnt == 0u) {
             return encode_internal(shards, shards + K_, erased_mask + K_, shard_bytes, workspace, pool);
+        }
+        if (!has_gl8_ && M_ > 1u && K_ <= 32u && ed_cnt <= 8u &&
+            (mode == DecodeMode::RecoverDataOnly || ep_cnt == 0u)) {
+            const uint32_t num_blocks = std::max<uint32_t>(1u, n_par_ / block_);
+            const uint32_t log2_t = std::max<uint32_t>(1u, block_dim_);
+            if (static_cast<uint64_t>(ed_cnt) * static_cast<uint64_t>(K_) * 2u <=
+                static_cast<uint64_t>(num_blocks) * static_cast<uint64_t>(block_) *
+                    static_cast<uint64_t>(log2_t) * 3u) {
+                return decode_direct_bary_small(shards, erased_mask, ed_cnt, shard_bytes,
+                                                workspace, pool);
+            }
         }
         if (profile_ == PortableProfile::HighRate) {
             return decode_high_alg5(shards, erased_mask, ep_cnt, shard_bytes, workspace, pool, mode);
@@ -4253,6 +4288,138 @@ private:
                                  shard_bytes, ws, pool);
     }
 
+    inline uint32_t coord_of_shard_lch(uint32_t s) const noexcept {
+        if (M_ == 0u) return s;
+        if (profile_ == PortableProfile::HighRate) {
+            if (s < K_) {
+                if (has_spillover_ && s >= bulk_k_) return M_ + (s - bulk_k_);
+                return block_ + s;
+            }
+            return s - K_;
+        }
+        if (s < K_) return s;
+        const uint32_t r = s - K_;
+        if (has_spillover_ && r >= bulk_r_) return K_ + (r - bulk_r_);
+        return block_ + r;
+    }
+
+    CHEETAH_NOINLINE CodecStatus decode_direct_bary_small(uint8_t* const* shards,
+                                                          const uint8_t* erased_mask,
+                                                          uint32_t ed_cnt,
+                                                          size_t shard_bytes,
+                                                          CodecWorkspace& ws,
+                                                          PinnedThreadPool* pool) const {
+        const size_t min_ws = workspace_bytes(size_t{64u});
+        if (ws.capacity_bytes() < min_ws) return CodecStatus::WorkspaceTooSmall;
+        if (!ws.data() || !is_aligned64_ptr(ws.data())) return CodecStatus::UnalignedBuffer;
+
+        uint32_t c_erased[8];
+        uint8_t* dst_ptrs[8];
+        uint32_t di = 0u;
+        for (uint32_t j = 0u; j < K_ && di < ed_cnt; ++j) {
+            if (erased_mask[j] != 0u) {
+                dst_ptrs[di] = shards[j];
+                c_erased[di] = coord_of_shard_lch(j);
+                ++di;
+            }
+        }
+        uint32_t c_psurv[8];
+        uint32_t pi = 0u;
+        for (uint32_t r = 0u; r < M_ && pi < ed_cnt; ++r) {
+            if (erased_mask[K_ + r] == 0u) {
+                c_psurv[pi] = coord_of_shard_lch(K_ + r);
+                ++pi;
+            }
+        }
+        auto sub_log = [&](uint32_t cdiff) noexcept -> uint32_t {
+            return static_cast<uint32_t>(kGF256Tables.log_table[subspace_pt_[cdiff]]);
+        };
+        uint32_t log_N[8];
+        for (uint32_t m = 0u; m < ed_cnt; ++m) {
+            const uint32_t ce = c_erased[m];
+            uint32_t sum = bary_w_logs_[ce];
+            for (uint32_t u = 0u; u < ed_cnt; ++u) sum += sub_log(ce ^ c_psurv[u]);
+            for (uint32_t t = 0u; t < ed_cnt; ++t) {
+                if (t != m) sum += (kModulus8 - sub_log(ce ^ c_erased[t]));
+            }
+            log_N[m] = sum % kModulus8;
+        }
+        auto compute_log_D = [&](uint32_t cs, bool is_parity) noexcept -> uint32_t {
+            uint32_t sum = bary_w_logs_[cs];
+            for (uint32_t u = 0u; u < ed_cnt; ++u) {
+                if (!is_parity || c_psurv[u] != cs) sum += sub_log(cs ^ c_psurv[u]);
+            }
+            for (uint32_t m = 0u; m < ed_cnt; ++m) {
+                sum += (kModulus8 - sub_log(cs ^ c_erased[m]));
+            }
+            return sum % kModulus8;
+        };
+        const uint8_t* surv_ptrs[32];
+        uint32_t surv_coords[32];
+        uint32_t inv_log_D[32];
+        uint32_t s_pos = 0u;
+        for (uint32_t j = 0u; j < K_; ++j) {
+            if (erased_mask[j] != 0u) continue;
+            const uint32_t cs = coord_of_shard_lch(j);
+            surv_ptrs[s_pos] = shards[j];
+            surv_coords[s_pos] = cs;
+            inv_log_D[s_pos] = (kModulus8 - compute_log_D(cs, false)) % kModulus8;
+            ++s_pos;
+        }
+        uint32_t p_added = 0u;
+        for (uint32_t r = 0u; r < M_ && p_added < ed_cnt; ++r) {
+            if (erased_mask[K_ + r] != 0u) continue;
+            const uint32_t cs = c_psurv[p_added];
+            surv_ptrs[s_pos] = shards[K_ + r];
+            surv_coords[s_pos] = cs;
+            inv_log_D[s_pos] = (kModulus8 - compute_log_D(cs, true)) % kModulus8;
+            ++s_pos;
+            ++p_added;
+        }
+        alignas(64) uint8_t bary_mat[8u * 32u];
+        for (uint32_t m = 0u; m < ed_cnt; ++m) {
+            const uint32_t ce = c_erased[m];
+            const uint32_t lnm = log_N[m];
+            uint8_t* mrow = bary_mat + static_cast<size_t>(m) * s_pos;
+            for (uint32_t s = 0u; s < s_pos; ++s) {
+                const uint32_t lg =
+                    (lnm + inv_log_D[s] + (kModulus8 - sub_log(ce ^ surv_coords[s]))) % kModulus8;
+                mrow[s] = kGF256Tables.exp_table[lg];
+            }
+        }
+
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        const bool is_avx2_kt = (kt_ == &get_portable_kernels_avx2());
+#else
+        constexpr bool is_avx2_kt = false;
+#endif
+        const bool stripe_gt_1536k =
+            (N_ > 0u) && (static_cast<uint64_t>(shard_bytes) >
+                          (uint64_t{1572864u} / static_cast<uint64_t>(N_)));
+        const size_t cb =
+            (is_avx2_kt && shard_bytes > size_t{4096u} && stripe_gt_1536k)
+                ? size_t{4608u}
+                : size_t{4096u};
+        PinnedThreadPool* eff_pool =
+            (cfg_.parallel_strategy == ParallelStrategy::SingleThread) ? nullptr : pool;
+        if (!run_stripe_parallel(shard_bytes, eff_pool, [&](size_t off, size_t len) {
+            for (size_t sub = 0u; sub < len; sub += cb) {
+                const size_t slen = std::min<size_t>(cb, len - sub);
+                const size_t pos = off + sub;
+                for (uint32_t r0 = 0u; r0 < ed_cnt; r0 += 4u) {
+                    const uint32_t rcnt = std::min<uint32_t>(4u, ed_cnt - r0);
+                    kt_->gf8_matmul_4out(dst_ptrs + r0, rcnt, surv_ptrs, s_pos,
+                                         bary_mat + static_cast<size_t>(r0) * s_pos,
+                                         /*row0_is_ones=*/false, /*col0_is_ones=*/false,
+                                         pos, slen);
+                }
+            }
+        })) {
+            return CodecStatus::InternalError;
+        }
+        return CodecStatus::Ok;
+    }
+
     CodecStatus decode_high_alg5(uint8_t* const* shards, const uint8_t* erased_mask, uint32_t ep_cnt,
                                  size_t shard_bytes, CodecWorkspace& ws, PinnedThreadPool* pool,
                                  DecodeMode mode) const {
@@ -4826,6 +4993,7 @@ private:
     std::array<std::array<uint8_t, 8>, 8> sbar_basis_{};
     std::array<std::array<uint8_t, 128>, 8> stage_tw_{};
     std::array<uint8_t, 256> subspace_pt_{};
+    std::array<uint8_t, 256> bary_w_logs_{};
     std::array<int64_t, 256> fwht_log_g_{};
     std::array<int32_t, 256> fwht_log_g32_{};
     NothrowVec<uint8_t> spill_cauchy_, mini_lam_surv_, mini_inv_lam_d_, block_factor_;
