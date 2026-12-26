@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -738,6 +739,246 @@ func TestVersionParityAndSubBlockScrub(t *testing.T) {
 	for i := range tags {
 		if tags[i] != origTags[i] {
 			t.Fatalf("tag %d mismatch after scrub", i)
+		}
+	}
+}
+
+
+func TestOptionsDefaultSingleThreadedVsAutoThreads(t *testing.T) {
+	// 1. nil Options -> 1T default
+	pNil, err := cheetah.NewPlan(10, 6, nil)
+	if err != nil {
+		t.Fatalf("NewPlan(nil): %v", err)
+	}
+	defer pNil.Close()
+	if got := pNil.NumThreads(); got != 1 {
+		t.Fatalf("NewPlan(nil).NumThreads() = %d, want 1", got)
+	}
+
+	// 2. Zero-initialized &Options{Engine: ..., HintShardBytes: 1<<20} with omitted NumThreads: 0
+	//    MUST preserve single-threaded default (1) and never clobber cOpts.num_threads to 0!
+	pZero, err := cheetah.NewPlan(10, 6, &cheetah.Options{
+		Engine:         cheetah.EngineAuto,
+		HintShardBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("NewPlan(&Options{}): %v", err)
+	}
+	defer pZero.Close()
+	if got := pZero.NumThreads(); got != 1 {
+		t.Fatalf("NewPlan(&Options{HintShardBytes: 1MiB}).NumThreads() = %d, want 1 (zero-init clobber!)", got)
+	}
+
+	// 3. DefaultOptions() -> 1T
+	defOpts := cheetah.DefaultOptions()
+	if defOpts.NumThreads != 1 || defOpts.AutoThreads {
+		t.Fatalf("DefaultOptions() = %+v, want NumThreads=1 AutoThreads=false", defOpts)
+	}
+	pDef, err := cheetah.NewPlan(10, 6, &defOpts)
+	if err != nil {
+		t.Fatalf("NewPlan(&defOpts): %v", err)
+	}
+	defer pDef.Close()
+	if got := pDef.NumThreads(); got != 1 {
+		t.Fatalf("NewPlan(&defOpts).NumThreads() = %d, want 1", got)
+	}
+
+	// 4. Explicit AutoThreads: true -> opts into C num_threads = 0 auto-pool
+	pAuto, err := cheetah.NewPlan(10, 6, &cheetah.Options{
+		AutoThreads:    true,
+		HintShardBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("NewPlan(AutoThreads: true): %v", err)
+	}
+	defer pAuto.Close()
+	if runtime.NumCPU() > 1 && pAuto.NumThreads() <= 1 {
+		t.Fatalf("NewPlan(AutoThreads: true, HintShardBytes: 1MiB).NumThreads() = %d on %d-CPU host, want > 1",
+			pAuto.NumThreads(), runtime.NumCPU())
+	}
+
+	// 5. Starting from DefaultOptions() and setting AutoThreads = true must also enable auto-pool
+	defAuto := cheetah.DefaultOptions()
+	defAuto.AutoThreads = true
+	defAuto.HintShardBytes = 1 << 20
+	pDefAuto, err := cheetah.NewPlan(10, 6, &defAuto)
+	if err != nil {
+		t.Fatalf("NewPlan(defAuto): %v", err)
+	}
+	defer pDefAuto.Close()
+	if pDefAuto.NumThreads() != pAuto.NumThreads() {
+		t.Fatalf("defAuto.NumThreads() = %d != %d", pDefAuto.NumThreads(), pAuto.NumThreads())
+	}
+
+	// 6. Conflicting AutoThreads: true + NumThreads > 1 must fail closed with ErrInvalidArgument
+	if pBad, err := cheetah.NewPlan(10, 6, &cheetah.Options{
+		AutoThreads: true,
+		NumThreads:  4,
+	}); err == nil {
+		pBad.Close()
+		t.Fatalf("expected ErrInvalidArgument for AutoThreads=true + NumThreads=4")
+	} else if !errors.Is(err, cheetah.ErrInvalidArgument) {
+		t.Fatalf("got err = %v, want ErrInvalidArgument", err)
+	}
+}
+
+func TestScrubTaglessAutoHealAndPrevalidated(t *testing.T) {
+	p, err := cheetah.NewPlan(6, 3, nil)
+	if err != nil {
+		t.Fatalf("NewPlan: %v", err)
+	}
+	defer p.Close()
+
+	const s = 512
+	const blk = 128
+	const numBlocks = s / blk
+	sc := cheetah.NewEmptyScratch()
+	defer sc.Close()
+
+	orig := make([][]byte, 9)
+	for i := range orig {
+		orig[i] = make([]byte, s)
+		if i < 6 {
+			fillBuf(orig[i], i, 29)
+		}
+	}
+	if err := p.EncodeBytes(orig[:6], orig[6:], sc); err != nil {
+		t.Fatalf("EncodeBytes: %v", err)
+	}
+	cloneShards := func() [][]byte {
+		cp := make([][]byte, len(orig))
+		for i := range orig {
+			cp[i] = append([]byte(nil), orig[i]...)
+		}
+		return cp
+	}
+
+	// 1. Tagless Mode B (tagsInOut == nil): |S| = 2 <= R - 1 = 2 parity-verified promotion
+	shardsB := cloneShards()
+	shardsB[0][0*blk+7] ^= 0x11   // block 0: 1 error -> locates suspect 0
+	shardsB[2][1*blk+19] ^= 0x22  // block 1: 1 error -> locates suspect 2
+	shardsB[0][2*blk+31] ^= 0x44  // block 2: 2 errors in S={0,2} (> floor(R/2)=1) -> Pass 2 heals!
+	shardsB[2][2*blk+63] ^= 0x88
+
+	repVerifyB, err := p.ScrubExtentsBytes(0x1111, blk, shardsB, nil, cheetah.ScrubVerifyOnly, sc)
+	if err != nil {
+		t.Fatalf("ScrubExtentsBytes(Mode B VerifyOnly): %v", err)
+	}
+	if repVerifyB.WitnessMode != 0 || repVerifyB.BlocksHealed != 3 || repVerifyB.BytesRewritten != 0 {
+		t.Fatalf("unexpected Mode B VerifyOnly report: %+v", repVerifyB)
+	}
+	if shardsB[0][2*blk+31] == orig[0][2*blk+31] {
+		t.Fatalf("VerifyOnly unexpectedly mutated shardsB")
+	}
+
+	repHealB, err := p.ScrubExtentsBytes(0x1111, blk, shardsB, nil, cheetah.ScrubNone, sc)
+	if err != nil {
+		t.Fatalf("ScrubExtentsBytes(Mode B AutoHeal): %v", err)
+	}
+	if repHealB.WitnessMode != 0 || repHealB.BlocksHealed != 3 || repHealB.UncorrectableBlocks != 0 || repHealB.BytesRewritten == 0 {
+		t.Fatalf("unexpected Mode B AutoHeal report: %+v", repHealB)
+	}
+	for i := range shardsB {
+		if !bytes.Equal(shardsB[i], orig[i]) {
+			t.Fatalf("Mode B shard %d mismatch after heal", i)
+		}
+	}
+
+	// 2. Tagless Mode B boundary |S| == R = 3: fails closed by default, heals with ScrubAllowUnverifiedRPromotion
+	shardsB3 := cloneShards()
+	shardsB3[0][0*blk+3] ^= 0xA1  // block 0 -> suspect 0
+	shardsB3[2][1*blk+5] ^= 0xA2  // block 1 -> suspect 2
+	shardsB3[4][2*blk+9] ^= 0xA3  // block 2 -> suspect 4
+	shardsB3[0][3*blk+1] ^= 0xB1  // block 3 -> all 3 suspects {0,2,4} corrupted
+	shardsB3[2][3*blk+2] ^= 0xB2
+	shardsB3[4][3*blk+3] ^= 0xB3
+
+	repRefused, err := p.ScrubExtentsBytes(0x2222, blk, shardsB3, nil, cheetah.ScrubNone, sc)
+	if !errors.Is(err, cheetah.ErrUncorrectable) || repRefused.BlocksHealed != 3 || repRefused.UncorrectableBlocks != 1 {
+		t.Fatalf("Mode B |S|==R without opt-in: err=%v rep=%+v, want ErrUncorrectable, BlocksHealed=3 & UncorrectableBlocks=1", err, repRefused)
+	}
+	// Re-create freshstripe with the same |S| == R = 3 Cross-LBA pattern for opt-in promotion
+	shardsB3 = cloneShards()
+	shardsB3[0][0*blk+3] ^= 0xA1
+	shardsB3[2][1*blk+5] ^= 0xA2
+	shardsB3[4][2*blk+9] ^= 0xA3
+	shardsB3[0][3*blk+1] ^= 0xB1
+	shardsB3[2][3*blk+2] ^= 0xB2
+	shardsB3[4][3*blk+3] ^= 0xB3
+	repPromoted, err := p.ScrubExtentsBytes(0x2222, blk, shardsB3, nil, cheetah.ScrubAllowUnverifiedRPromotion, sc)
+	if err != nil || repPromoted.UncorrectableBlocks != 0 {
+		t.Fatalf("Mode B |S|==R with ScrubAllowUnverifiedRPromotion: err=%v rep=%+v", err, repPromoted)
+	}
+	for i := range shardsB3 {
+		if !bytes.Equal(shardsB3[i], orig[i]) {
+			t.Fatalf("Mode B |S|==R shard %d mismatch after opt-in promotion", i)
+		}
+	}
+
+	// 3. Mode A witness SCRUB_AUTO_HEAL + ScrubDataOnly + ScrubVerifyOnly
+	tags := make([]cheetah.Witness128, 9*numBlocks)
+	if err := p.WitnessGenerateBytes(0x3333, blk, orig, tags, sc); err != nil {
+		t.Fatalf("WitnessGenerateBytes: %v", err)
+	}
+	origTags := append([]cheetah.Witness128(nil), tags...)
+	shardsA := cloneShards()
+	shardsA[1][1*blk+10] ^= 0x55
+	shardsA[4][1*blk+20] ^= 0xAA
+	shardsA[7][1*blk+30] ^= 0xFF // parity shard 7 also corrupted (3 == R total!)
+
+	repDataOnly, err := p.ScrubExtentsBytes(0x3333, blk, shardsA, tags, cheetah.ScrubDataOnly, sc)
+	if err != nil || repDataOnly.BlocksHealed != 1 || !bytes.Equal(shardsA[1], orig[1]) || !bytes.Equal(shardsA[4], orig[4]) {
+		t.Fatalf("Mode A ScrubDataOnly failed: err=%v rep=%+v", err, repDataOnly)
+	}
+	if bytes.Equal(shardsA[7], orig[7]) {
+		t.Fatalf("Mode A ScrubDataOnly unexpectedly rewrote parity shard 7")
+	}
+	repFullA, err := p.ScrubExtentsBytes(0x3333, blk, shardsA, tags, cheetah.ScrubNone, sc)
+	if err != nil || repFullA.UncorrectableBlocks != 0 {
+		t.Fatalf("Mode A full heal after DataOnly failed: err=%v rep=%+v", err, repFullA)
+	}
+	for i := range shardsA {
+		if !bytes.Equal(shardsA[i], orig[i]) {
+			t.Fatalf("Mode A shard %d mismatch", i)
+		}
+	}
+	for i := range tags {
+		if tags[i] != origTags[i] {
+			t.Fatalf("Mode A tag %d mismatch", i)
+		}
+	}
+
+	// 4. PREVALIDATED on RecoverBytes & CorrectBytes
+	shardsRec := cloneShards()
+	erased := make([]bool, 9)
+	for _, idx := range []int{0, 3, 7} {
+		erased[idx] = true
+		clear(shardsRec[idx])
+	}
+	if err := p.RecoverBytes(shardsRec, erased, cheetah.RecoverAll|cheetah.RecoverFlagPrevalidated, sc); err != nil {
+		t.Fatalf("RecoverBytes(PREVALIDATED): %v", err)
+	}
+	for i := range shardsRec {
+		if !bytes.Equal(shardsRec[i], orig[i]) {
+			t.Fatalf("RecoverBytes(PREVALIDATED) shard %d mismatch", i)
+		}
+	}
+
+	shardsCor := cloneShards()
+	erasedCor := make([]bool, 9)
+	erasedCor[5] = true
+	clear(shardsCor[5])
+	shardsCor[2][77] ^= 0xEE // 2*1 + 1 == 3 <= R
+	locRep, err := p.CorrectBytes(shardsCor, erasedCor, cheetah.CorrectAll|cheetah.CorrectFlagPrevalidated, sc)
+	if err != nil {
+		t.Fatalf("CorrectBytes(PREVALIDATED): %v", err)
+	}
+	if locRep.NumErrors != 1 || locRep.NumErasures != 1 || len(locRep.ErrorIndices) != 1 || locRep.ErrorIndices[0] != 2 {
+		t.Fatalf("CorrectBytes(PREVALIDATED) report = %+v", locRep)
+	}
+	for i := range shardsCor {
+		if !bytes.Equal(shardsCor[i], orig[i]) {
+			t.Fatalf("CorrectBytes(PREVALIDATED) shard %d mismatch", i)
 		}
 	}
 }

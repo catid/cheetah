@@ -1,4 +1,4 @@
-//! Safe, zero-copy Rust bindings for Cheetah-RS (`CHEETAH_2.0`) MDS Reed-Solomon erasure coding,
+//! Safe, zero-copy Rust bindings for Cheetah-RS (`CHEETAH_2.0` / `CHEETAH_2.1`) MDS Reed-Solomon erasure coding,
 //! shard-level error correction (`Shard-EC`), and incremental `O(R * S)` parity updates.
 //!
 //! - Zero third-party runtime dependencies (wraps [`purrfec_cheetah_sys`] directly).
@@ -49,14 +49,24 @@ pub const RECOVER_ALL: u32 = sys::CHEETAH_RECOVER_ALL;
 pub const CORRECT_DATA_ONLY: u32 = sys::CHEETAH_CORRECT_DATA_ONLY;
 pub const CORRECT_ALL: u32 = sys::CHEETAH_CORRECT_ALL;
 pub const CORRECT_COLLABORATIVE_IRS: u32 = sys::CHEETAH_CORRECT_COLLABORATIVE_IRS;
+/// Trusted-caller fastpath flag for [`Plan::recover_with_flags`] and [`Plan::correct`]:
+/// skips C's `O(N log N)` pairwise shard-pointer overlap check (still checking `NULL`, 64B
+/// scratch alignment/capacity, and `s <= R`). Safe Rust `&mut [S]` slices of distinct owned
+/// `Vec<u8>` / `AlignedBuf` shards are disjoint by construction; callers wrapping custom `AsMut`
+/// views MUST ensure writable shard slices never alias one another.
 pub const FLAG_PREVALIDATED: u32 = sys::CHEETAH_FLAG_PREVALIDATED;
 
 // Sub-block witness & beyond-floor(R/2) scrub constants (`include/cheetah/scrub.h`, `CHEETAH_2.1`).
 pub const SCRUB_DEFAULT_BLOCK_BYTES: usize = sys::CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES;
 pub const SCRUB_MIN_BLOCK_BYTES: usize = sys::CHEETAH_SCRUB_MIN_BLOCK_BYTES;
 pub const SCRUB_MAX_BLOCK_BYTES: usize = sys::CHEETAH_SCRUB_MAX_BLOCK_BYTES;
+/// Default scrub policy (`0`): heal verified corrupted data + parity sub-blocks and witness tags.
+pub const SCRUB_DEFAULT: u32 = 0;
 pub const SCRUB_VERIFY_ONLY: u32 = sys::CHEETAH_SCRUB_VERIFY_ONLY;
 pub const SCRUB_DATA_ONLY: u32 = sys::CHEETAH_SCRUB_DATA_ONLY;
+/// Opt-in full-radius `|S| == R` tagless Mode B suspect promotion (`0` spare parity equations;
+/// default Mode B promotes `1 <= |S| <= R - 1` with `>= 1` parity verification check) and
+/// unauthenticated `n_bad == R` Mode A simultaneous data+tag corruption healing.
 pub const SCRUB_ALLOW_UNVERIFIED_R_PROMOTION: u32 = sys::CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION;
 
 /// 16-byte domain-separated sub-block witness tag (`CheetahWitness128`).
@@ -133,7 +143,12 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Engine selection policy (`CHEETAH_2.0`).
+/// Reed-Solomon wire-format engine selection policy (`CHEETAH_2.0`).
+///
+/// **Wire-format warning:** Explicit variants (`Direct`, `Gf256Lch`, `PhiLch16`, `PhiLch32`) use
+/// distinct generator matrices for `R >= 3` (and `R == 2, K >= 2`) and are **not**
+/// wire-interchangeable. Cooperating encoders and decoders must resolve to the same engine and
+/// exact `shard_bytes` (prefer [`Engine::Auto`] unless pinning an explicit persisted format).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub enum Engine {
     #[default]
@@ -180,7 +195,7 @@ impl fmt::Display for Engine {
     }
 }
 
-/// CPU SIMD/scalar execution backend (`CHEETAH_3.0`, 10 concrete ISAs + `Auto`).
+/// CPU SIMD/scalar execution backend (`CHEETAH_2.0`, 10 concrete ISAs + `Auto`).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub enum CpuIsa {
     #[default]
@@ -360,6 +375,11 @@ impl Options {
         self
     }
 
+    /// Configure worker concurrency (`1` = default single-threaded, `0` = auto-tuned, `>1` = explicit).
+    ///
+    /// Note: when `num_threads == 0`, `pool == None`, and `hint_shard_bytes == 0`, C permanently
+    /// caps the plan-owned worker pool assuming `4 KiB` shards; set [`Self::with_hint_shard_bytes`]
+    /// to the maximum target shard size or share a [`ThreadPool`] via [`Self::with_pool`].
     pub fn with_num_threads(mut self, num_threads: u32) -> Self {
         self.num_threads = num_threads;
         self
@@ -3219,5 +3239,143 @@ mod tests {
         assert_eq!(rep.witness_mode, 1);
         assert_eq!(shards, orig);
         assert_eq!(tags, orig_tags);
+    }
+
+    #[test]
+    fn test_scrub_tagless_auto_heal_and_prevalidated() {
+        let k = 6usize;
+        let r = 3usize;
+        let n = k + r;
+        let s = 512usize;
+        let blk = 128usize;
+        let num_blocks = s / blk;
+        let plan = Plan::new(k as u32, r as u32).unwrap();
+        let mut scratch = Scratch::for_plan(&plan, s).unwrap();
+        scratch.ensure_for_scrub(&plan, s, blk, SCRUB_DEFAULT).unwrap();
+
+        let mut orig: Vec<Vec<u8>> = (0..n)
+            .map(|i| (0..s).map(|b| ((i * 53 + b * 23 + 13) & 0xFF) as u8).collect())
+            .collect();
+        {
+            let (data_part, par_part) = orig.split_at_mut(k);
+            plan.encode_mut_inputs(data_part, par_part, &mut scratch).unwrap();
+        }
+
+        // 1. Tagless Mode B (None tags): |S| = 2 <= R - 1 parity-verified suspect promotion
+        let mut shards_b = orig.clone();
+        shards_b[1][0 * blk + 9] ^= 0x11;
+        shards_b[4][1 * blk + 21] ^= 0x22;
+        shards_b[1][2 * blk + 33] ^= 0x44;
+        shards_b[4][2 * blk + 65] ^= 0x88;
+
+        let rep_verify = plan
+            .scrub_extents(0x9999, blk, &mut shards_b, None, SCRUB_VERIFY_ONLY, &mut scratch)
+            .unwrap();
+        assert_eq!(rep_verify.witness_mode, 0);
+        assert_eq!(rep_verify.blocks_healed, 3);
+        assert_eq!(rep_verify.bytes_rewritten, 0);
+        assert_ne!(shards_b[1][2 * blk + 33], orig[1][2 * blk + 33]);
+
+        let rep_heal = plan
+            .scrub_extents(0x9999, blk, &mut shards_b, None, SCRUB_DEFAULT, &mut scratch)
+            .unwrap();
+        assert_eq!(rep_heal.witness_mode, 0);
+        assert_eq!(rep_heal.blocks_healed, 3);
+        assert_eq!(rep_heal.uncorrectable_blocks, 0);
+        assert!(rep_heal.bytes_rewritten > 0);
+        assert_eq!(shards_b, orig);
+
+        // 2. Tagless Mode B boundary |S| == R = 3 requires SCRUB_ALLOW_UNVERIFIED_R_PROMOTION
+        let mut shards_b3 = orig.clone();
+        shards_b3[0][0 * blk + 5] ^= 0x10;
+        shards_b3[2][1 * blk + 5] ^= 0x20;
+        shards_b3[5][2 * blk + 5] ^= 0x40;
+        shards_b3[0][3 * blk + 5] ^= 0x81;
+        shards_b3[2][3 * blk + 6] ^= 0x82;
+        shards_b3[5][3 * blk + 7] ^= 0x83;
+
+        let mut fail_rep = ScrubReport::default();
+        let err = plan
+            .scrub_extents_with_report(
+                0xAAAA,
+                blk,
+                &mut shards_b3,
+                None,
+                SCRUB_DEFAULT,
+                &mut fail_rep,
+                &mut scratch,
+            )
+            .expect_err("Mode B |S| == R must fail closed without SCRUB_ALLOW_UNVERIFIED_R_PROMOTION");
+        assert_eq!(err, Error::Uncorrectable);
+        assert_eq!(fail_rep.blocks_healed, 3);
+        assert_eq!(fail_rep.uncorrectable_blocks, 1);
+
+        let mut shards_b3 = orig.clone();
+        shards_b3[0][0 * blk + 5] ^= 0x10;
+        shards_b3[2][1 * blk + 5] ^= 0x20;
+        shards_b3[5][2 * blk + 5] ^= 0x40;
+        shards_b3[0][3 * blk + 5] ^= 0x81;
+        shards_b3[2][3 * blk + 6] ^= 0x82;
+        shards_b3[5][3 * blk + 7] ^= 0x83;
+        let rep_promo = plan
+            .scrub_extents(
+                0xAAAA,
+                blk,
+                &mut shards_b3,
+                None,
+                SCRUB_ALLOW_UNVERIFIED_R_PROMOTION,
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(rep_promo.uncorrectable_blocks, 0);
+        assert_eq!(shards_b3, orig);
+
+        // 3. Mode A SCRUB_AUTO_HEAL + SCRUB_DATA_ONLY + SCRUB_VERIFY_ONLY
+        let mut tags = vec![Witness128::default(); n * num_blocks];
+        plan.witness_generate(0xBBBB, blk, &orig, &mut tags, &mut scratch).unwrap();
+        let orig_tags = tags.clone();
+        let mut shards_a = orig.clone();
+        shards_a[0][1 * blk + 3] ^= 0x3C;
+        shards_a[3][1 * blk + 7] ^= 0xC3;
+        shards_a[8][1 * blk + 11] ^= 0xFF;
+
+        let rep_data = plan
+            .scrub_extents(0xBBBB, blk, &mut shards_a, Some(&mut tags), SCRUB_DATA_ONLY, &mut scratch)
+            .unwrap();
+        assert_eq!(rep_data.blocks_healed, 1);
+        assert_eq!(shards_a[0], orig[0]);
+        assert_eq!(shards_a[3], orig[3]);
+        assert_ne!(shards_a[8], orig[8]);
+
+        let rep_full_a = plan
+            .scrub_extents(0xBBBB, blk, &mut shards_a, Some(&mut tags), SCRUB_DEFAULT, &mut scratch)
+            .unwrap();
+        assert_eq!(rep_full_a.uncorrectable_blocks, 0);
+        assert_eq!(shards_a, orig);
+        assert_eq!(tags, orig_tags);
+
+        // 4. FLAG_PREVALIDATED on recover_with_flags and correct
+        let mut shards_rec = orig.clone();
+        let mut erased = vec![false; n];
+        for &idx in &[1usize, 4, 6] {
+            erased[idx] = true;
+            shards_rec[idx].fill(0);
+        }
+        plan.recover_with_flags(&mut shards_rec, &erased, RECOVER_ALL | FLAG_PREVALIDATED, &mut scratch)
+            .unwrap();
+        assert_eq!(shards_rec, orig);
+
+        let mut shards_cor = orig.clone();
+        let mut erased_cor = vec![false; n];
+        erased_cor[7] = true;
+        shards_cor[7].fill(0);
+        shards_cor[2][123] ^= 0x7E;
+        let loc_rep = plan
+            .correct(&mut shards_cor, &erased_cor, CORRECT_ALL | FLAG_PREVALIDATED, &mut scratch)
+            .unwrap();
+        assert_eq!(loc_rep.num_errors, 1);
+        assert_eq!(loc_rep.num_erasures, 1);
+        assert_eq!(loc_rep.error_indices, &[2]);
+        assert_eq!(shards_cor, orig);
     }
 }

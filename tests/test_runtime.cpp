@@ -8,7 +8,7 @@
 //   3. BUG-05: Dynamic EINVAL-growing cpu_set_t query & non-broadening 1T fallback on error.
 //   4. BUG-06: Pre-allocated ReusableCpuSet pinning & pinning_ok status tracking.
 //   5. BUG-13 + XFER-05: Synthetic x86-64 CPUID matrices + CHEETAH_ISA_AVX512 = 7 API plumbing.
-//   6. BUG-18/19: 618-entry optimal dispatch table + saturating analytic_fallback & clamp_chunk_64.
+//   6. BUG-18/19: Compact 272-entry optimal dispatch table + saturating analytic_fallback & clamp_chunk_64.
 //   7. POLISH-02/03: Multi-CCD dispatch_ccd0_team (slot 0 on CCD 1 != 0), subset wakeups,
 //      2D-hybrid CCD subset wakeups, and concurrent shared-plan stress (TSan-clean).
 //   8. T0.2 / 7.5a: PreparedRepairPlan & SharedDecodePlan fallback, foreign-codec rejection,
@@ -942,10 +942,23 @@ void test_bug13_xfer05_cpuid_and_avx512_api() {
 // 6. BUG-18/19: Saturating Dispatch Fallback & 618-Entry Table Invariants
 // ============================================================================
 void test_bug18_19_dispatch_saturation() {
-    std::printf("[6/8] BUG-18/19 618-entry dispatch table & saturating fallback...\n");
+    std::printf("[6/8] BUG-18/19 compact 272-entry dispatch table (5,440 B .rodata) & saturating fallback...\n");
     using namespace cheetah_core::dispatch;
-    CHECK(kOptimalDispatchCount == 618u);
-    CHECK(kOptimalDispatchTable.size() == 618u);
+    CHECK(sizeof(OptimalDispatchEntry) == 20u);
+    CHECK(kOptimalDispatchCount == 272u);
+    CHECK(kOptimalDispatchTable.size() == 272u);
+    CHECK(sizeof(kOptimalDispatchTable) == 5440u);
+    size_t r2b_cnt = 0u;
+    size_t r0_16_cnt = 0u;
+    for (const auto& e : kOptimalDispatchTable) {
+        CHECK(e.n() >= 257u && e.n() <= 65536u);
+        CHECK(e.k() >= 1u && e.k() <= e.n());
+        CHECK(e.symbol_bits() == 16u);
+        if (e.family == cheetah_core::CodecFamily::Regime2B_TowerLCH) ++r2b_cnt;
+        if (e.family == cheetah_core::CodecFamily::Regime0_AffineGFNI) ++r0_16_cnt;
+    }
+    CHECK(r2b_cnt == 251u);
+    CHECK(r0_16_cnt == 21u);
 
     // Test BOTH a 64B-aligned near-zero wraparound size (16 * wrap_s < 64 KiB mod 2^64)
     // and a massive size to prove analytic_fallback saturates instead of wrapping.

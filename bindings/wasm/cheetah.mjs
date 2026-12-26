@@ -20,6 +20,12 @@ export const CHEETAH_RESULT = Object.freeze({
   UNCORRECTABLE: -11,
 });
 
+/**
+ * Wire-format Reed-Solomon engine selector (`CheetahEngine`).
+ * Warning: explicit engines (`DIRECT`, `GF256_LCH`, `PHILCH16`, `PHILCH32`) use distinct generator
+ * matrices for `R >= 3` (and `R == 2, K >= 2`) and are not wire-interchangeable; cooperating
+ * encoders and decoders must resolve to the same engine and exact `shardBytes`.
+ */
 export const CHEETAH_ENGINE = Object.freeze({
   AUTO: 0,
   DIRECT: 1,
@@ -78,8 +84,12 @@ export const CHEETAH_SCRUB_FLAGS = Object.freeze({
   ALLOW_UNVERIFIED_R_PROMOTION: 1 << 2,
 });
 
+export const CHEETAH_REPORT_TRUNCATED = 1;
+export const CHEETAH_SPIN_HOLD_OFF = 0xffffffff;
+
 export const CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES = 4096;
 export const CHEETAH_SCRUB_MIN_BLOCK_BYTES = 64;
+export const CHEETAH_SCRUB_MAX_BLOCK_BYTES = 0x40000000;
 
 export const CHEETAH_ALIGNMENT = 64;
 const MAX_WASM_ALLOC_BYTES = 0x7fffff00;
@@ -246,6 +256,39 @@ export class CheetahStripeSession {
     ) {
       throw new RangeError(`options.maxUpdates (${options.maxUpdates}) must be a positive integer`);
     }
+    if (
+      options.numThreads !== undefined &&
+      (!Number.isSafeInteger(options.numThreads) ||
+        options.numThreads < 0 ||
+        options.numThreads > 0xffffffff)
+    ) {
+      throw new RangeError(`options.numThreads (${options.numThreads}) must be a uint32 >= 0`);
+    }
+    if (
+      options.spinHoldUs !== undefined &&
+      (!Number.isSafeInteger(options.spinHoldUs) ||
+        options.spinHoldUs < 0 ||
+        options.spinHoldUs > 0xffffffff)
+    ) {
+      throw new RangeError(`options.spinHoldUs (${options.spinHoldUs}) must be a uint32 >= 0`);
+    }
+    if (
+      options.hintShardBytes !== undefined &&
+      (!Number.isSafeInteger(options.hintShardBytes) ||
+        options.hintShardBytes < 0 ||
+        options.hintShardBytes > MAX_WASM_SHARD_BYTES)
+    ) {
+      throw new RangeError(
+        `options.hintShardBytes (${options.hintShardBytes}) must be an integer in [0, 0x3fffffff]`
+      );
+    }
+    if (
+      options.pool !== undefined &&
+      options.pool !== null &&
+      (!Number.isSafeInteger(options.pool) || options.pool < 0 || options.pool > 0xffffffff)
+    ) {
+      throw new RangeError(`options.pool (${options.pool}) must be a 32-bit WASM pointer or 0`);
+    }
 
     this.wasm = wasm;
     this.K = K;
@@ -317,11 +360,11 @@ export class CheetahStripeSession {
 
       dv.setUint32(this._metaPtr + 0, options.engine ?? CHEETAH_ENGINE.AUTO, true);
       dv.setUint32(this._metaPtr + 4, options.cpuIsa ?? CHEETAH_ISA.AUTO, true);
-      dv.setUint32(this._metaPtr + 8, 1, true); // 1T WASM
-      dv.setUint32(this._metaPtr + 12, 0, true);
+      dv.setUint32(this._metaPtr + 8, (options.numThreads ?? 1) >>> 0, true);
+      dv.setUint32(this._metaPtr + 12, (options.spinHoldUs ?? 0) >>> 0, true);
       dv.setUint32(this._metaPtr + 16, options.ntPolicy ?? CHEETAH_NT.AUTO, true);
-      dv.setUint32(this._metaPtr + 20, this.shardBytes, true);
-      dv.setUint32(this._metaPtr + 24, 0, true);
+      dv.setUint32(this._metaPtr + 20, (options.hintShardBytes ?? this.shardBytes) >>> 0, true);
+      dv.setUint32(this._metaPtr + 24, (options.pool ?? 0) >>> 0, true);
 
       const rc =
         wasm.exports.cheetah_plan_create(this.K, this.R, this._metaPtr, this._metaPtr + 32) | 0;
@@ -405,6 +448,11 @@ export class CheetahStripeSession {
     );
   }
 
+  get numThreads() {
+    this._assertAlive();
+    return this.wasm.exports.cheetah_plan_num_threads(this._planPtr) >>> 0;
+  }
+
   get granularity() {
     this._assertAlive();
     return this.wasm.exports.cheetah_plan_granularity(this._planPtr) >>> 0;
@@ -476,11 +524,21 @@ export class CheetahStripeSession {
     return this.wasm.heapU8[this._validPtr] === 1;
   }
 
-  locate(hasErasures = true) {
+  _validateMaxLocations(maxLocations) {
+    if (!Number.isSafeInteger(maxLocations) || maxLocations < 0 || maxLocations > this.N) {
+      throw new RangeError(
+        `maxLocations (${maxLocations}) must be an integer in [0, ${this.N}]`
+      );
+    }
+    return maxLocations >>> 0;
+  }
+
+  locate(hasErasures = true, maxLocations = this.N) {
     this._assertAlive();
+    const maxLoc = this._validateMaxLocations(maxLocations);
     const dv = this.wasm.dataView;
-    dv.setUint32(this._reportPtr + 0, this._errIdxPtr, true);
-    dv.setUint32(this._reportPtr + 4, this.N, true);
+    dv.setUint32(this._reportPtr + 0, maxLoc > 0 ? this._errIdxPtr : 0, true);
+    dv.setUint32(this._reportPtr + 4, maxLoc, true);
     dv.setUint32(this._reportPtr + 8, 0, true);
     dv.setUint32(this._reportPtr + 12, 0, true);
     dv.setUint32(this._reportPtr + 16, 0, true);
@@ -497,25 +555,48 @@ export class CheetahStripeSession {
     const dv2 = this.wasm.dataView;
     const numErasures =
       rc !== CHEETAH_RESULT.INVALID_ARGUMENT
-        ? dv2.getUint32(this._reportPtr + 12, true)
+        ? dv2.getUint32(this._reportPtr + 12, true) >>> 0
+        : 0;
+    const flagsOut =
+      rc !== CHEETAH_RESULT.INVALID_ARGUMENT
+        ? dv2.getUint32(this._reportPtr + 16, true) >>> 0
         : 0;
     if (rc !== CHEETAH_RESULT.SUCCESS) {
-      return { ok: false, status: rc, numErrors: 0, numErasures, errorIndices: [] };
+      return {
+        ok: false,
+        status: rc,
+        numErrors: 0,
+        numErasures,
+        maxLocations: maxLoc,
+        flagsOut,
+        truncated: (flagsOut & CHEETAH_REPORT_TRUNCATED) !== 0,
+        errorIndices: [],
+      };
     }
-    const numErrors = dv2.getUint32(this._reportPtr + 8, true);
-    const count = Math.min(numErrors, this.N);
+    const numErrors = dv2.getUint32(this._reportPtr + 8, true) >>> 0;
+    const count = Math.min(numErrors, maxLoc);
     const errorIndices = [];
     for (let i = 0; i < count; i++) {
-      errorIndices.push(dv2.getUint32(this._errIdxPtr + i * 4, true));
+      errorIndices.push(dv2.getUint32(this._errIdxPtr + i * 4, true) >>> 0);
     }
-    return { ok: true, status: rc, numErrors, numErasures, errorIndices };
+    return {
+      ok: true,
+      status: rc,
+      numErrors,
+      numErasures,
+      maxLocations: maxLoc,
+      flagsOut,
+      truncated: (flagsOut & CHEETAH_REPORT_TRUNCATED) !== 0,
+      errorIndices,
+    };
   }
 
-  correct(flags = CHEETAH_CORRECT_FLAGS.ALL, hasErasures = true) {
+  correct(flags = CHEETAH_CORRECT_FLAGS.ALL, hasErasures = true, maxLocations = this.N) {
     this._assertAlive();
+    const maxLoc = this._validateMaxLocations(maxLocations);
     const dv = this.wasm.dataView;
-    dv.setUint32(this._reportPtr + 0, this._errIdxPtr, true);
-    dv.setUint32(this._reportPtr + 4, this.N, true);
+    dv.setUint32(this._reportPtr + 0, maxLoc > 0 ? this._errIdxPtr : 0, true);
+    dv.setUint32(this._reportPtr + 4, maxLoc, true);
     dv.setUint32(this._reportPtr + 8, 0, true);
     dv.setUint32(this._reportPtr + 12, 0, true);
     dv.setUint32(this._reportPtr + 16, 0, true);
@@ -533,18 +614,40 @@ export class CheetahStripeSession {
     const dv2 = this.wasm.dataView;
     const numErasures =
       rc !== CHEETAH_RESULT.INVALID_ARGUMENT
-        ? dv2.getUint32(this._reportPtr + 12, true)
+        ? dv2.getUint32(this._reportPtr + 12, true) >>> 0
+        : 0;
+    const flagsOut =
+      rc !== CHEETAH_RESULT.INVALID_ARGUMENT
+        ? dv2.getUint32(this._reportPtr + 16, true) >>> 0
         : 0;
     if (rc !== CHEETAH_RESULT.SUCCESS) {
-      return { ok: false, status: rc, numErrors: 0, numErasures, errorIndices: [] };
+      return {
+        ok: false,
+        status: rc,
+        numErrors: 0,
+        numErasures,
+        maxLocations: maxLoc,
+        flagsOut,
+        truncated: (flagsOut & CHEETAH_REPORT_TRUNCATED) !== 0,
+        errorIndices: [],
+      };
     }
-    const numErrors = dv2.getUint32(this._reportPtr + 8, true);
-    const count = Math.min(numErrors, this.N);
+    const numErrors = dv2.getUint32(this._reportPtr + 8, true) >>> 0;
+    const count = Math.min(numErrors, maxLoc);
     const errorIndices = [];
     for (let i = 0; i < count; i++) {
-      errorIndices.push(dv2.getUint32(this._errIdxPtr + i * 4, true));
+      errorIndices.push(dv2.getUint32(this._errIdxPtr + i * 4, true) >>> 0);
     }
-    return { ok: true, status: rc, numErrors, numErasures, errorIndices };
+    return {
+      ok: true,
+      status: rc,
+      numErrors,
+      numErasures,
+      maxLocations: maxLoc,
+      flagsOut,
+      truncated: (flagsOut & CHEETAH_REPORT_TRUNCATED) !== 0,
+      errorIndices,
+    };
   }
 
   updateParity(updates) {

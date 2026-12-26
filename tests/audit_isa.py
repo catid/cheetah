@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 # BSD-3-Clause License — see License.md.
 
-"""Zero-dependency x86-64 & ARM64 ELF & Mach-O ISA purity, spill, COMDAT/init_array, Diag-OFF & 27-symbol CHEETAH_2.0 ABI auditor.
+"""Zero-dependency x86-64 & ARM64 ELF & Mach-O ISA purity, spill, COMDAT/init_array, Diag-OFF & 30-symbol CHEETAH_2.0/2.1 ABI auditor.
 
 Scope: Audits POSIX ELF (Linux/BSD) and Apple Mach-O (single-arch & universal2) objects and
 shared libraries; Windows PE/COFF binaries are outside the scope of this auditor.
@@ -29,9 +29,9 @@ per-TU ISA isolation and public C ABI contracts (BUG-28, BUG-29, BUG-30):
      (zero GFNI/BMI/POPCNT/FMA/F16C/AVX512CD/VBMI*/VNNI/IFMA/BF16/FP16/VAES/VPCLMULQDQ),
      and ``avx512_gfni`` (zero FMA/F16C/AVX512CD/VBMI*/VNNI/IFMA/BF16/FP16/VAES/VPCLMULQDQ;
      runtime CPUID uniformly gates AVX-512 tiers on ``AVX512F+DQ+BW+VL`` across compilers).
-3. Exact 27/27 public C ABI symbol audit (CHEETAH_2.0):
-   - Cross-checks ``include/cheetah.h`` ``CHEETAH_EXPORT`` declarations against
-     ``CMakeLists.txt`` ``_cheetah_exported_symbols`` (exact 27 symbols).
+3. Exact 30/30 public C ABI symbol audit (27 CHEETAH_2.0 + 3 CHEETAH_2.1):
+   - Cross-checks ``include/cheetah.h`` + ``include/cheetah/scrub.h`` ``CHEETAH_EXPORT`` declarations against
+     ``CMakeLists.txt`` ``_cheetah_exported_symbols`` (exact 30 symbols).
    - When ``libcheetah.so`` is present (or ``--require-shared``), verifies dynamic exports
      match 1-to-1 with zero extra/non-``cheetah_*`` exports and zero GNU IFUNC leaks.
 4. Hooks-OFF / Pool-Diag-OFF symbol hygiene (auto-detected from ``CMakeCache.txt`` or
@@ -3990,7 +3990,7 @@ def run_object_map_audit(tsv_path: Path, verbose: bool) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Manifest-driven x86-64 & ARM64 ELF/Mach-O ISA purity, spill & 27/27 C ABI symbol auditor for Cheetah (POSIX ELF & Apple Mach-O scope)."
+        description="Manifest-driven x86-64 & ARM64 ELF/Mach-O ISA purity, spill & 30/30 C ABI symbol auditor for Cheetah (POSIX ELF & Apple Mach-O scope)."
     )
     parser.add_argument(
         "build_dir_pos",

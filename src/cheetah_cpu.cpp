@@ -528,10 +528,6 @@ bool arm64_has_sha3() noexcept {
     return (arm64_capabilities() & kCapArm64Sha3) != 0u;
 }
 
-bool has_neon_sha3() noexcept {
-    return arm64_has_sha3();
-}
-
 bool arm64_has_sve2() noexcept {
     return (arm64_capabilities() & kCapArm64Sve2) != 0u;
 }

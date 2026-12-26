@@ -9004,7 +9004,6 @@ bool Regime1GF256LCH::is_unshortened() const noexcept {
 
 uint32_t Regime1GF256LCH::parent_size() const noexcept { return impl_ ? impl_->n_par : 0u; }
 uint32_t Regime1GF256LCH::block_size() const noexcept { return impl_ ? impl_->block : 0u; }
-uint32_t Regime1GF256LCH::f4_pair_mask() const noexcept { return impl_ ? impl_->f4_mask : 0u; }
 bool Regime1GF256LCH::use_nt_stores() const noexcept { return impl_ ? impl_->use_nt_stores : false; }
 uint32_t Regime1GF256LCH::aligned_spillover_u() const noexcept { return impl_ ? impl_->aligned_spill_u : 0u; }
 

@@ -1,4 +1,4 @@
-"""Cheetah-RS (CHEETAH_2.0): High-throughput MDS Reed-Solomon erasure coding and error correction.
+"""Cheetah-RS (CHEETAH_2.0 / CHEETAH_2.1): High-throughput MDS Reed-Solomon erasure coding and error correction.
 
 Supports exact MDS erasure coding, shard-level errors-and-erasures correction
 (``2*e + s <= R``, plus opt-in collaborative IRS scrubbing up to ``e <= R - s - 1``),
@@ -15,7 +15,11 @@ from enum import IntEnum, IntFlag
 from mmap import mmap
 from operator import index as _operator_index
 from pickle import PickleBuffer
-from typing import List, Optional, Sequence, Tuple, Union
+import sys
+from typing import Dict, List, Optional, Protocol, Sequence, SupportsIndex, Tuple, Union
+
+if sys.version_info >= (3, 12):
+    from collections.abc import Buffer as _ReadOnlyBuffer
 
 from . import _cheetah_rs as _c
 from ._cheetah_rs import (
@@ -42,8 +46,24 @@ SCRUB_DEFAULT_BLOCK_BYTES: int = int(_c.CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES)
 SCRUB_MIN_BLOCK_BYTES: int = int(_c.CHEETAH_SCRUB_MIN_BLOCK_BYTES)
 SCRUB_MAX_BLOCK_BYTES: int = int(_c.CHEETAH_SCRUB_MAX_BLOCK_BYTES)
 
-WritableBuffer = Union[bytearray, memoryview, AlignedBuffer, mmap, array, PickleBuffer]
-ReadableBuffer = Union[bytes, WritableBuffer]
+class _SupportsWritableArray(Protocol):
+    @property
+    def __array_interface__(self) -> Dict[str, object]: ...
+
+
+WritableBuffer = Union[
+    bytearray,
+    memoryview,
+    AlignedBuffer,
+    mmap,
+    array,
+    PickleBuffer,
+    _SupportsWritableArray,
+]
+if sys.version_info >= (3, 12):
+    ReadableBuffer = Union[bytes, WritableBuffer, _ReadOnlyBuffer]
+else:
+    ReadableBuffer = Union[bytes, WritableBuffer]
 
 
 class Result(IntEnum):
@@ -64,7 +84,12 @@ class Result(IntEnum):
 
 
 class Engine(IntEnum):
-    """Reed-Solomon engine policy matching ``CheetahEngine`` in ``cheetah.h``."""
+    """Reed-Solomon wire-format engine policy matching ``CheetahEngine`` in ``cheetah.h``.
+
+    Warning: explicit engines (``DIRECT``, ``GF256_LCH``, ``PHILCH16``, ``PHILCH32``) use distinct
+    generator matrices for ``R >= 3`` (and ``R == 2, K >= 2``) and are not wire-interchangeable;
+    cooperating encoders and decoders must resolve to the same engine and exact ``shard_bytes``.
+    """
 
     AUTO = int(_c.CHEETAH_ENGINE_AUTO)
     DIRECT = int(_c.CHEETAH_ENGINE_DIRECT)
@@ -110,7 +135,11 @@ class OpMask(IntFlag):
 
 
 class RecoverFlags(IntFlag):
-    """Flags for ``Plan.recover_into`` matching ``CHEETAH_RECOVER_*``."""
+    """Flags for ``Plan.recover_into`` matching ``CHEETAH_RECOVER_*``.
+
+    Safety: ``PREVALIDATED`` skips C's ``O(N log N)`` pairwise buffer-overlap check; callers must
+    guarantee all writable destination shard buffers and ``workspace`` are mutually disjoint.
+    """
 
     DATA_ONLY = int(_c.CHEETAH_RECOVER_DATA_ONLY)
     ALL = int(_c.CHEETAH_RECOVER_ALL)
@@ -118,7 +147,11 @@ class RecoverFlags(IntFlag):
 
 
 class CorrectFlags(IntFlag):
-    """Flags for ``Plan.correct`` / ``Plan.correct_into`` matching ``CHEETAH_CORRECT_*``."""
+    """Flags for ``Plan.correct`` / ``Plan.correct_into`` matching ``CHEETAH_CORRECT_*``.
+
+    Safety: ``PREVALIDATED`` skips C's ``O(N log N)`` pairwise buffer-overlap check; callers of
+    ``correct_into`` must guarantee all writable shard buffers and ``workspace`` are disjoint.
+    """
 
     DATA_ONLY = int(_c.CHEETAH_CORRECT_DATA_ONLY)
     ALL = int(_c.CHEETAH_CORRECT_ALL)
@@ -127,7 +160,12 @@ class CorrectFlags(IntFlag):
 
 
 class ScrubFlags(IntFlag):
-    """Flags for ``Plan.scrub_extents`` / ``Plan.scrub_scratch_bytes`` (``cheetah/scrub.h``)."""
+    """Flags for ``Plan.scrub_extents`` / ``Plan.scrub_scratch_bytes`` (``cheetah/scrub.h``).
+
+    Safety: tagless Mode B (``tags_inout=None``) promotes ``1 <= |S| <= R - 1`` suspect drives by
+    default (verified by ``>= 1`` spare parity check). ``ALLOW_UNVERIFIED_R_PROMOTION`` opts into
+    full ``|S| == R`` promotion with ``0`` spare parity checks.
+    """
 
     NONE = 0
     VERIFY_ONLY = int(_c.CHEETAH_SCRUB_VERIFY_ONLY)
@@ -435,11 +473,15 @@ def _unwrap_ws(ws: Optional[Union[WritableBuffer, Scratch]]) -> object:
 
 
 class Plan:
-    """Immutable, lock-free reusable Cheetah-RS codec plan (CHEETAH_2.0).
+    """Immutable, lock-free reusable Cheetah-RS codec plan (CHEETAH_2.0 / CHEETAH_2.1).
 
     A single :class:`Plan` can be shared across concurrent Python threads with zero
     internal mutex serialization (all C operations release the GIL; pass per-thread
     :class:`Scratch` or :class:`AlignedBuffer` workspaces).
+
+    Note: ``num_threads=1`` is the single-threaded default. Passing ``num_threads=0`` with
+    ``pool=None`` and ``hint_shard_bytes=0`` permanently sizes the plan-owned worker pool assuming
+    ``4 KiB`` shards; pass ``hint_shard_bytes`` or a shared :class:`ThreadPool` for larger shards.
     """
 
     __slots__ = ("_plan",)
@@ -749,14 +791,18 @@ class Plan:
     def scrub_extents(
         self,
         stripe_id: int,
-        shards: Sequence[Union[ReadableBuffer, WritableBuffer]],
-        tags_inout: Optional[Union[ReadableBuffer, WritableBuffer]] = None,
+        shards: Sequence[ReadableBuffer],
+        tags_inout: Optional[ReadableBuffer] = None,
         *,
         block_bytes: int = 0,
         flags: Union[ScrubFlags, int] = ScrubFlags.NONE,
         workspace: Optional[Union[WritableBuffer, Scratch]] = None,
     ) -> ScrubReport:
-        """Scrub and heal sub-block silent bit-rot across all ``K + R`` shards."""
+        """Scrub and heal sub-block silent bit-rot across all ``K + R`` shards.
+
+        Requires ``WritableBuffer`` entries in ``shards`` (and ``tags_inout`` when provided) unless
+        ``ScrubFlags.VERIFY_ONLY`` is set in ``flags``.
+        """
         if isinstance(shards, _NON_SEQ_UPDATE_TYPES):
             raise _invalid_arg_error("shards must be a sequence of buffers")
         tot, clean, healed, regen, uncorr, rewritten, mask_lo, c_cnt, w_mode = (

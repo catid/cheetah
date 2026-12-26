@@ -1,5 +1,5 @@
 // Package cheetah provides safe, zero-dependency Go bindings for the Cheetah-RS
-// CHEETAH_2.0 C11 Reed-Solomon erasure coding ABI (include/cheetah.h).
+// CHEETAH_2.0 / CHEETAH_2.1 C11 Reed-Solomon erasure coding & scrub ABI (include/cheetah.h, include/cheetah/scrub.h).
 //
 // C-heap AlignedBuf calls paired with a reused per-goroutine Scratch achieve
 // strict 0 B/op, 0 allocs/op on all hot paths. Standard Go [][]byte methods
@@ -139,6 +139,11 @@ func checkResult(rc C.CheetahResult, op string) error {
 }
 
 // Engine mirrors CheetahEngine from include/cheetah.h (CHEETAH_2.0).
+//
+// Wire-format warning: explicit engines (EngineDirect, EngineGF256LCH, EnginePhiLCH16,
+// EnginePhiLCH32) use distinct generator matrices for R >= 3 (and R == 2, K >= 2) and are
+// NOT wire-interchangeable. Cooperating encoders and decoders must resolve to the same
+// engine and exact shardBytes (use EngineAuto unless pinning a persisted storage format).
 type Engine uint32
 
 const (
@@ -182,7 +187,7 @@ func ParseWireEngineName(name string, k, r uint32) (Engine, error) {
 	return ParseEngineName(name)
 }
 
-// CpuIsa mirrors CheetahCpuIsa from include/cheetah.h (CHEETAH_3.0, 10 concrete ISAs + Auto).
+// CpuIsa mirrors CheetahCpuIsa from include/cheetah.h (CHEETAH_2.0, 10 concrete ISAs + Auto).
 type CpuIsa uint32
 
 const (
@@ -231,6 +236,8 @@ type RecoverFlags uint32
 const (
 	RecoverDataOnly         RecoverFlags = C.CHEETAH_RECOVER_DATA_ONLY
 	RecoverAll              RecoverFlags = C.CHEETAH_RECOVER_ALL
+	// RecoverFlagPrevalidated skips C's O(N log N) pairwise shard-pointer overlap check.
+	// Callers MUST guarantee all writable output shard buffers and Scratch are mutually disjoint.
 	RecoverFlagPrevalidated RecoverFlags = C.CHEETAH_FLAG_PREVALIDATED
 )
 
@@ -241,6 +248,8 @@ const (
 	CorrectDataOnly         CorrectFlags = C.CHEETAH_CORRECT_DATA_ONLY
 	CorrectAll              CorrectFlags = C.CHEETAH_CORRECT_ALL
 	CorrectCollaborativeIRS CorrectFlags = C.CHEETAH_CORRECT_COLLABORATIVE_IRS
+	// CorrectFlagPrevalidated skips C's O(N log N) pairwise shard-pointer overlap check.
+	// Callers MUST guarantee all in-place writable shard buffers and Scratch are mutually disjoint.
 	CorrectFlagPrevalidated CorrectFlags = C.CHEETAH_FLAG_PREVALIDATED
 )
 
@@ -251,6 +260,8 @@ const (
 	ScrubNone                      ScrubFlags = 0
 	ScrubVerifyOnly                ScrubFlags = C.CHEETAH_SCRUB_VERIFY_ONLY
 	ScrubDataOnly                  ScrubFlags = C.CHEETAH_SCRUB_DATA_ONLY
+	// ScrubAllowUnverifiedRPromotion opts into full-radius |S| == R tagless Mode B suspect
+	// promotion (0 spare parity checks) and unauthenticated n_bad == R Mode A double-rot healing.
 	ScrubAllowUnverifiedRPromotion ScrubFlags = C.CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION
 )
 
@@ -450,10 +461,21 @@ func (tp *ThreadPool) Close() {
 }
 
 // Options configures Plan creation (CHEETAH_2.0).
+//
+// Zero-value safety: passing `&Options{Engine: ...}` with omitted `NumThreads: 0` and
+// `AutoThreads: false` preserves Cheetah's canonical single-threaded default (`1` thread) and
+// never spawns background worker threads implicitly. Set `AutoThreads: true` to request C's
+// hardware-aware automatic worker pool (`cOpts.num_threads = 0`), or set `NumThreads > 1` for
+// an explicit worker count.
+//
+// Note: when `AutoThreads: true`, `Pool == nil`, and `HintShardBytes == 0`, C permanently sizes
+// the plan-owned worker pool assuming 4 KiB shards; set `HintShardBytes` to the maximum expected
+// shard size or share a `*ThreadPool` via `Pool` to scale across larger dynamic shard sizes.
 type Options struct {
 	Engine         Engine
 	CpuIsa         CpuIsa
 	NumThreads     uint32
+	AutoThreads    bool
 	SpinHoldUs     uint32
 	NtPolicy       NtPolicy
 	HintShardBytes uint32
@@ -1199,10 +1221,17 @@ func NewPlan(originalCount, recoveryCount uint32, opts *Options) (*Plan, error) 
 	if opts == nil {
 		rc = C.cheetah_plan_create(C.uint32_t(originalCount), C.uint32_t(recoveryCount), nil, &rawPlan)
 	} else {
+		if opts.AutoThreads && opts.NumThreads > 1 {
+			return nil, fmt.Errorf("ambiguous Options: AutoThreads cannot be combined with NumThreads=%d (> 1): %w", opts.NumThreads, ErrInvalidArgument)
+		}
 		cOpts := C.cheetah_options_default()
 		cOpts.engine = C.CheetahEngine(opts.Engine)
 		cOpts.cpu_isa = C.CheetahCpuIsa(opts.CpuIsa)
-		cOpts.num_threads = C.uint32_t(opts.NumThreads)
+		if opts.AutoThreads {
+			cOpts.num_threads = 0
+		} else if opts.NumThreads >= 1 {
+			cOpts.num_threads = C.uint32_t(opts.NumThreads)
+		}
 		cOpts.spin_hold_us = C.uint32_t(opts.SpinHoldUs)
 		cOpts.nt_policy = C.CheetahNtPolicy(opts.NtPolicy)
 		cOpts.hint_shard_bytes = C.uint32_t(opts.HintShardBytes)

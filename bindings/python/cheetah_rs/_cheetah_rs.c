@@ -2,7 +2,7 @@
     Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
     BSD-3-Clause License — see License.md.
 
-    Pure-C11 CPython C-API extension for Cheetah-RS (CHEETAH_2.0):
+    Pure-C11 CPython C-API extension for Cheetah-RS (CHEETAH_2.0 / CHEETAH_2.1):
       - Zero external dependencies (Python.h + libcheetah.a only)
       - Compiled at strict baseline ISA (zero AVX/AVX2/AVX-512/SVE/SHA3 leakage)
       - Releases the GIL around every C codec, pool, and plan operation
@@ -4028,7 +4028,7 @@ static PyGetSetDef Plan_getset[] = {
 static PyTypeObject PlanType = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "cheetah_rs._cheetah_rs._Plan",
-    .tp_doc = "Immutable, lock-free reusable Cheetah-RS codec plan (CHEETAH_2.0).",
+    .tp_doc = "Immutable, lock-free reusable Cheetah-RS codec plan (CHEETAH_2.0 / CHEETAH_2.1).",
     .tp_basicsize = sizeof(PlanObject),
     .tp_itemsize = 0,
     .tp_flags = Py_TPFLAGS_DEFAULT,
@@ -4203,7 +4203,7 @@ static void cheetah_mod_free(void* mod) {
 static struct PyModuleDef cheetah_module = {
     PyModuleDef_HEAD_INIT,
     "_cheetah_rs",
-    "Native C11 CPython extension for Cheetah-RS (CHEETAH_2.0).",
+    "Native C11 CPython extension for Cheetah-RS (CHEETAH_2.0 / CHEETAH_2.1).",
     sizeof(CheetahModState),
     module_methods,
     NULL,

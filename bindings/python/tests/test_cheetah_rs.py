@@ -2189,3 +2189,159 @@ def test_recover_zero_copy_intact_bytes_and_subblock_scrub():
     assert rep.witness_mode == 1
     assert [bytes(x) for x in shards_mut] == all_orig
     assert bytes(tags_mut) == tags_raw
+
+
+
+def test_scrub_tagless_auto_heal_prevalidated_and_stub_parity():
+    import ast
+    from pathlib import Path
+
+    # 1. Automated __init__.py vs __init__.pyi export parity check
+    pkg_dir = Path(cheetah.__file__).resolve().parent
+    pyi_path = pkg_dir / "__init__.pyi"
+    assert pyi_path.is_file()
+    tree = ast.parse(pyi_path.read_text(encoding="utf-8"))
+    pyi_names = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            pyi_names.add(node.name)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            pyi_names.add(node.target.id)
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    pyi_names.add(tgt.id)
+        elif isinstance(node, ast.If):
+            for sub in [*node.body, *node.orelse]:
+                if isinstance(sub, ast.Assign):
+                    for tgt in sub.targets:
+                        if isinstance(tgt, ast.Name):
+                            pyi_names.add(tgt.id)
+                elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name):
+                    pyi_names.add(sub.target.id)
+    runtime_all = set(cheetah.__all__)
+    missing_in_pyi = runtime_all - pyi_names
+    assert not missing_in_pyi, f"Exports missing from __init__.pyi: {sorted(missing_in_pyi)}"
+    for sym in runtime_all:
+        assert hasattr(cheetah, sym), f"__all__ symbol {sym!r} missing at runtime"
+
+    # 2. Tagless Mode B (tags_inout=None): |S| = 2 <= R - 1 parity-verified promotion
+    plan = cheetah.Plan(6, 3)
+    s = 512
+    blk = 128
+    data = [bytes(((i * 47 + b * 19 + 7) & 0xFF) for b in range(s)) for i in range(6)]
+    parity = plan.encode(data)
+    all_orig = [*data, *parity]
+
+    shards_b = [bytearray(x) for x in all_orig]
+    shards_b[0][0 * blk + 11] ^= 0x11
+    shards_b[3][1 * blk + 22] ^= 0x22
+    shards_b[0][2 * blk + 33] ^= 0x44
+    shards_b[3][2 * blk + 44] ^= 0x88
+
+    # VERIFY_ONLY accepts immutable read-only `bytes` buffers and writes 0 bytes
+    rep_verify_b = plan.scrub_extents(
+        0x1234, [bytes(x) for x in shards_b], None, block_bytes=blk, flags=cheetah.ScrubFlags.VERIFY_ONLY
+    )
+    assert rep_verify_b.witness_mode == 0
+    assert rep_verify_b.blocks_healed == 3
+    assert rep_verify_b.bytes_rewritten == 0
+
+    rep_heal_b = plan.scrub_extents(0x1234, shards_b, None, block_bytes=blk)
+    assert rep_heal_b.witness_mode == 0
+    assert rep_heal_b.blocks_healed == 3
+    assert rep_heal_b.uncorrectable_blocks == 0
+    assert rep_heal_b.bytes_rewritten > 0
+    assert [bytes(x) for x in shards_b] == all_orig
+
+    # Tagless Mode B |S| == R = 3 fails closed by default, heals with ALLOW_UNVERIFIED_R_PROMOTION
+    shards_b3 = [bytearray(x) for x in all_orig]
+    shards_b3[1][0 * blk + 2] ^= 0x10
+    shards_b3[2][1 * blk + 2] ^= 0x20
+    shards_b3[5][2 * blk + 2] ^= 0x40
+    shards_b3[1][3 * blk + 5] ^= 0x91
+    shards_b3[2][3 * blk + 6] ^= 0x92
+    shards_b3[5][3 * blk + 7] ^= 0x93
+
+    with pytest.raises(cheetah.UncorrectableError):
+        plan.scrub_extents(0x2345, shards_b3, None, block_bytes=blk)
+
+    shards_b3 = [bytearray(x) for x in all_orig]
+    shards_b3[1][0 * blk + 2] ^= 0x10
+    shards_b3[2][1 * blk + 2] ^= 0x20
+    shards_b3[5][2 * blk + 2] ^= 0x40
+    shards_b3[1][3 * blk + 5] ^= 0x91
+    shards_b3[2][3 * blk + 6] ^= 0x92
+    shards_b3[5][3 * blk + 7] ^= 0x93
+    rep_promo = plan.scrub_extents(
+        0x2345,
+        shards_b3,
+        None,
+        block_bytes=blk,
+        flags=cheetah.ScrubFlags.ALLOW_UNVERIFIED_R_PROMOTION,
+    )
+    assert rep_promo.uncorrectable_blocks == 0
+    assert [bytes(x) for x in shards_b3] == all_orig
+
+    # 3. Mode A witness SCRUB_AUTO_HEAL + VERIFY_ONLY (on immutable bytes) + DATA_ONLY
+    tags_raw = plan.witness_generate(0x3456, all_orig, block_bytes=blk)
+    shards_a = [bytearray(x) for x in all_orig]
+    tags_a = bytearray(tags_raw)
+    shards_a[0][1 * blk + 4] ^= 0xAA
+    shards_a[2][1 * blk + 8] ^= 0x55
+    shards_a[7][1 * blk + 12] ^= 0xFF
+
+    rep_vo_a = plan.scrub_extents(
+        0x3456,
+        [bytes(x) for x in shards_a],
+        bytes(tags_a),
+        block_bytes=blk,
+        flags=cheetah.ScrubFlags.VERIFY_ONLY,
+    )
+    assert rep_vo_a.witness_mode == 1 and rep_vo_a.blocks_healed == 1 and rep_vo_a.bytes_rewritten == 0
+
+    rep_do_a = plan.scrub_extents(
+        0x3456, shards_a, tags_a, block_bytes=blk, flags=cheetah.ScrubFlags.DATA_ONLY
+    )
+    assert rep_do_a.blocks_healed == 1
+    assert bytes(shards_a[0]) == all_orig[0] and bytes(shards_a[2]) == all_orig[2]
+    assert bytes(shards_a[7]) != all_orig[7]
+
+    rep_full_a = plan.scrub_extents(0x3456, shards_a, tags_a, block_bytes=blk)
+    assert rep_full_a.uncorrectable_blocks == 0
+    assert [bytes(x) for x in shards_a] == all_orig
+    assert bytes(tags_a) == tags_raw
+
+    # 4. PREVALIDATED on recover_into, correct, and correct_into
+    rec_bufs = [bytearray(x) for x in all_orig]
+    erased = [idx in (0, 4, 8) for idx in range(9)]
+    for idx in (0, 4, 8):
+        rec_bufs[idx][:] = b"\x00" * s
+    plan.recover_into(
+        rec_bufs,
+        erased,
+        flags=cheetah.RecoverFlags.ALL | cheetah.RecoverFlags.PREVALIDATED,
+    )
+    assert [bytes(x) for x in rec_bufs] == all_orig
+
+    cor_in = list(all_orig)
+    cor_in[6] = None
+    cor_in[1] = bytes([cor_in[1][0] ^ 0xFE]) + cor_in[1][1:]
+    healed_out, rep_cor = plan.correct(
+        cor_in,
+        flags=cheetah.CorrectFlags.ALL | cheetah.CorrectFlags.PREVALIDATED,
+    )
+    assert rep_cor.error_indices == (1,) and rep_cor.num_erasures == 1
+    assert healed_out == all_orig
+
+    cor_bufs = [bytearray(x) for x in all_orig]
+    erased_cor = [i == 7 for i in range(9)]
+    cor_bufs[7][:] = b"\x00" * s
+    cor_bufs[3][17] ^= 0x7B
+    rep_ci = plan.correct_into(
+        cor_bufs,
+        erased_cor,
+        flags=cheetah.CorrectFlags.ALL | cheetah.CorrectFlags.PREVALIDATED,
+    )
+    assert rep_ci.error_indices == (3,) and rep_ci.num_erasures == 1
+    assert [bytes(x) for x in cor_bufs] == all_orig

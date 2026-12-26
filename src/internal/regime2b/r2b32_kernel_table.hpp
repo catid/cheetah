@@ -103,7 +103,6 @@ static constexpr uint8_t kToom7Alpha    = 0x20u;
 static constexpr uint8_t kToom7AlphaSq  = 0x74u;
 static constexpr uint8_t kToom7InvAlpha = 0x6Cu;
 static constexpr uint8_t kToom7Zeta     = 0xD7u;
-static constexpr uint8_t kToom7ZetaSq   = 0xD6u;
 static constexpr uint8_t kToom7Gamma    = 0x2Eu;
 
 // Exact 4x7 Toom-2.5 reconstruction matrix over GF(2^8) mod 0x11D:

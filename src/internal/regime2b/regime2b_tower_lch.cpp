@@ -9864,9 +9864,6 @@ bool Regime2BTowerLCH::is_unshortened() const noexcept {
 
 uint32_t Regime2BTowerLCH::parent_size() const noexcept { return impl_ ? impl_->n_par : 0u; }
 uint32_t Regime2BTowerLCH::block_size() const noexcept { return impl_ ? impl_->block : 0u; }
-uint32_t Regime2BTowerLCH::subfield_stage_count() const noexcept {
-    return impl_ ? impl_->full_subfield_stages : 0u;
-}
 bool Regime2BTowerLCH::use_nt_stores() const noexcept { return impl_ ? impl_->use_nt_stores : false; }
 
 #if defined(CHEETAH_INSTANTIATE_AVX512_GFNI)

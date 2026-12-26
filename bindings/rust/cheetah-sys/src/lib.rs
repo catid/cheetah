@@ -1,4 +1,4 @@
-//! Raw C11 FFI bindings for Cheetah-RS (`CHEETAH_2.0`, 27 ABI symbols).
+//! Raw C11 FFI bindings for Cheetah-RS (`CHEETAH_2.0` / `CHEETAH_2.1`, 30 ABI symbols).
 #![no_std]
 #![allow(non_camel_case_types)]
 

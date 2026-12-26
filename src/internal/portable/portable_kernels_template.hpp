@@ -121,7 +121,9 @@ inline bool pk_toom7_decode_eval_tw32(const Tower32Twiddle& tw, uint8_t out7[7])
 }
 
 constexpr uint32_t kPkToom7JB = 8u;
+#if defined(CHEETAH_PK_IMPL_AVX512)
 constexpr uint32_t kPkToom7Avx512JB = 4u;
+#endif
 constexpr uint32_t kPkToom7Chunk = 8u;    // 448 B stack w7, <= 12 KiB worker chain
 
 CHEETAH_FORCE_INLINE __m128i pk_toom7_mul128(__m128i x, uint8_t c, __m128i mask0f) noexcept {

@@ -30,7 +30,9 @@
 #define CHEETAH_RS_H
 
 /*
-    Cheetah-RS: High-Throughput MDS Reed-Solomon Erasure Coding (CHEETAH_2.0)
+    Cheetah-RS: High-Throughput MDS Reed-Solomon Erasure Coding (CHEETAH_2.0 / CHEETAH_2.1)
+      - 30 versioned C11 ABI exports: 27 core exports in <cheetah.h> (CHEETAH_2.0) +
+        3 sub-block 128-bit witness scrub exports in <cheetah/scrub.h> (CHEETAH_2.1).
 
     Features:
       - Exact MDS erasure recovery for 1 <= original_count,
@@ -128,14 +130,33 @@ enum {
 };
 #endif
 
-/* Reed-Solomon engine selection.
-   For fixed (original_count, recovery_count, resolved_engine, shard_bytes), wire parity is
-   100% deterministic and bit-identical across all CPUs, ISAs, thread counts, and execution
-   options. Note: at R == 1, all systematic MDS engines share RAID-5 XOR equivalence; for
-   GF(2^16) and GF(2^32) planar layouts, packet-tail plane packing depends on shard_bytes % packet_bytes
-   so cooperating peers must agree on shard_bytes. For R >= 3, and R == 2 with K >= 2 (only R == 1
-   and degenerate K == 1, R == 2 coincide), explicit engines (DIRECT, GF256_LCH, PHILCH16, PHILCH32)
-   use distinct generator matrices and are not wire-interchangeable. */
+/* Reed-Solomon engine selection (WIRE-FORMAT SELECTOR).
+   WARNING — WIRE INCOMPATIBILITY OF EXPLICIT ENGINES:
+     Unlike cpu_isa, num_threads, spin_hold_us, nt_policy, and hint_shard_bytes (which are
+     purely local execution knobs), CheetahEngine selects the mathematical generator matrix:
+       - Explicit engines (DIRECT, GF256_LCH, PHILCH16, PHILCH32) use DISTINCT generator matrices
+         whenever R >= 3, or R == 2 with K >= 2 (only R == 0, R == 1 RAID-5 XOR, and degenerate
+         K == 1, R == 2 coincide). Encoding with one explicit engine and decoding with a different
+         resolved engine produces incompatible parity.
+       - In GF(2^16) and GF(2^32) planar layouts, packet-tail plane packing depends on
+         shard_bytes % packet_bytes, so cooperating peers MUST agree on both resolved engine and
+         exact shard_bytes.
+   FROZEN CANONICAL CHEETAH_ENGINE_AUTO MAPPING (K = original_count, R = recovery_count, N = K + R):
+     CHEETAH_ENGINE_AUTO is permanently frozen across CHEETAH_2.x releases as a pure deterministic
+     function of (K, R) independent of CPU ISA, thread count, or shard_bytes:
+       - 1 <= N <= 256:
+           * R == 0                         -> CHEETAH_ENGINE_DIRECT    (granularity = 1 B)
+           * 1 <= R <= 4 or 1 <= K <= 4     -> CHEETAH_ENGINE_DIRECT    (granularity = 1 B)
+           * R >= 5 and K >= 5              -> CHEETAH_ENGINE_GF256_LCH (granularity = 1 B)
+       - 257 <= N <= 65,536:
+           * R == 0                         -> CHEETAH_ENGINE_PHILCH16  (granularity = 1 B)
+           * 1 <= R <= 2                    -> CHEETAH_ENGINE_DIRECT    (granularity = 2 B)
+           * R >= 3                         -> CHEETAH_ENGINE_PHILCH16  (granularity = 2 B)
+       - 65,537 <= N <= 16,777,216:
+           * R == 0                         -> CHEETAH_ENGINE_PHILCH32  (granularity = 1 B)
+           * R >= 1                         -> CHEETAH_ENGINE_PHILCH32  (granularity = 4 B)
+     Long-lived archives and independently upgraded storage manifests SHOULD persist the resolved
+     concrete engine returned by cheetah_plan_engine(plan) alongside (K, R, shard_bytes). */
 #if defined(__cplusplus) || defined(__swift__)
 typedef enum CheetahEngine : uint32_t {
 #else
@@ -205,7 +226,12 @@ enum {
 /* Flags for cheetah_plan_recover(). */
 #define CHEETAH_RECOVER_DATA_ONLY         0u        /* Recover erased original data shards [0..K-1] only. */
 #define CHEETAH_RECOVER_ALL               1u        /* Recover all erased original and recovery shards [0..K+R-1]. */
-#define CHEETAH_FLAG_PREVALIDATED         (1u << 7) /* Opt-in trusted-caller fastpath: caller guarantees non-overlapping valid spans. */
+/* Opt-in trusted-caller fastpath for cheetah_plan_recover() and cheetah_plan_correct():
+   Skips the O(N log N) pairwise shard-pointer overlap check while still validating NULL pointers,
+   64-byte workspace alignment/capacity, and s <= R. SAFETY: Caller MUST guarantee that all
+   writable output / in-place healed shard spans and workspace are mutually non-overlapping and
+   disjoint from all readable input shard buffers; violating this causes undefined aliasing corruption. */
+#define CHEETAH_FLAG_PREVALIDATED         (1u << 7)
 
 /* Flags for cheetah_plan_correct() and CheetahErrorReport.flags_out. */
 #define CHEETAH_CORRECT_DATA_ONLY         0u /* Repair corrupted + recover erased original shards only (parities read-only). */
@@ -236,14 +262,20 @@ typedef struct CheetahParityUpdate {
     uint32_t    original_index; /* IN: data shard index in [0, original_count). */
 } CheetahParityUpdate;
 
-/* Plan creation options (pass NULL to cheetah_plan_create() for defaults, or start from cheetah_options_default()). */
+/* Plan creation options (pass NULL to cheetah_plan_create() for defaults, or start from cheetah_options_default();
+   note that zero-initializing `{0}` sets num_threads = 0 [auto-threaded], whereas cheetah_options_default() sets 1 [1T]).
+   IMPORTANT (num_threads == 0 & hint_shard_bytes == 0):
+     When pool == NULL and num_threads == 0, cheetah_plan_create() sizes and permanently caps the
+     plan-owned worker pool against hint_shard_bytes, substituting 4096 B (4 KiB) when hint_shard_bytes == 0.
+     To scale across larger shards with auto-threading, either set hint_shard_bytes to the maximum expected
+     shard size or share an explicit CheetahThreadPool across plans via options->pool. */
 typedef struct CheetahOptions {
-    CheetahEngine      engine;           /* Engine policy (default: CHEETAH_ENGINE_AUTO). */
-    CheetahCpuIsa      cpu_isa;          /* Backend ISA override (default: CHEETAH_ISA_AUTO). */
-    uint32_t           num_threads;      /* 1 = 1T (default), 0 = auto-tuned, >1 = N threads (ignored when pool != NULL). */
+    CheetahEngine      engine;           /* Wire-format engine policy (default: CHEETAH_ENGINE_AUTO; explicit engines are non-interchangeable for R >= 2). */
+    CheetahCpuIsa      cpu_isa;          /* Local backend ISA override (default: CHEETAH_ISA_AUTO; 100% wire-invariant). */
+    uint32_t           num_threads;      /* 1 = 1T (default), 0 = auto-tuned for hint_shard_bytes (4 KiB if 0), >1 = N threads (ignored when pool != NULL). */
     uint32_t           spin_hold_us;     /* 0 = default 1500 us, CHEETAH_SPIN_HOLD_OFF = 0 us (when pool == NULL). */
     CheetahNtPolicy    nt_policy;        /* Non-temporal store policy (default: CHEETAH_NT_AUTO). */
-    uint32_t           hint_shard_bytes; /* Optional expected shard size hint (0 = dynamic per-call sizing). */
+    uint32_t           hint_shard_bytes; /* Expected shard size hint (0 = dynamic per-call scratch, 4 KiB assumed for num_threads == 0 pool sizing). */
     CheetahThreadPool* pool;             /* Optional non-owned shared worker pool (NULL = plan-managed; must outlive plan). */
 } CheetahOptions;
 

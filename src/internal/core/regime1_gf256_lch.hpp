@@ -163,7 +163,6 @@ public:
     bool is_unshortened() const noexcept;
     uint32_t parent_size() const noexcept;
     uint32_t block_size() const noexcept;
-    uint32_t f4_pair_mask() const noexcept;
     bool use_nt_stores() const noexcept;
     bool init_valid() const noexcept override;
     bool init_oom() const noexcept override { return oom_; }

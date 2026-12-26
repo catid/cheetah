@@ -9,8 +9,8 @@ if(BUILD_SHARED_LIBS AND NOT DEFINED ANDROID_STL AND NOT DEFINED CMAKE_ANDROID_S
 endif()
 
 # Versioning axes:
-#   - Shared-library SONAME / CMake VERSION: 3.1.0 (SOVERSION 3 => libcheetah.so.3, clean-slate CHEETAH_2.0 ABI)
-#   - ELF symbol-version node (cmake/cheetah.map): CHEETAH_2.0 (27 exports)
+#   - Shared-library SONAME / CMake VERSION: 3.1.0 (SOVERSION 3 => libcheetah.so.3, CHEETAH_2.0 + CHEETAH_2.1 ABI)
+#   - ELF symbol-version nodes (cmake/cheetah.map): 30 total exports (27 CHEETAH_2.0 + 3 CHEETAH_2.1)
 project(cheetah
     VERSION 3.1.0
     DESCRIPTION "Cheetah-RS: High-Throughput Reed-Solomon Erasure Coding (Direct GFNI + Subfield-Collapsed Tower-LCH)"
@@ -1540,7 +1540,7 @@ if(NOT _cheetah_pgo_mode STREQUAL "OFF")
 endif()
 
 # ----------------------------------------------------------------------------
-# Exact Public C ABI Symbol Allowlist (27 CHEETAH_EXPORT functions in CHEETAH_2.0)
+# Exact Public C ABI Symbol Allowlist (30 CHEETAH_EXPORT functions: 27 CHEETAH_2.0 + 3 CHEETAH_2.1)
 # ----------------------------------------------------------------------------
 set(_cheetah_exported_symbols
     cheetah_detected_isa
@@ -1703,6 +1703,9 @@ if(BUILD_SHARED_LIBS)
         target_link_options(cheetah PRIVATE
             "SHELL:-Xlinker -exported_symbols_list -Xlinker \"${_cheetah_exp_file}\""
         )
+        if(NOT _cheetah_pgo_active)
+            target_link_options(cheetah PRIVATE "-Wl,-dead_strip")
+        endif()
         set_property(TARGET cheetah APPEND PROPERTY LINK_DEPENDS "${_cheetah_exp_file}")
     elseif(UNIX)
         set(_cheetah_ver_file "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cheetah.map")
@@ -1710,6 +1713,9 @@ if(BUILD_SHARED_LIBS)
             "SHELL:-Xlinker --version-script=\"${_cheetah_ver_file}\""
             "-Wl,--exclude-libs,ALL"
         )
+        if(NOT _cheetah_pgo_active)
+            target_link_options(cheetah PRIVATE "-Wl,--gc-sections")
+        endif()
         set_property(TARGET cheetah APPEND PROPERTY LINK_DEPENDS "${_cheetah_ver_file}")
     elseif(MINGW)
         target_link_options(cheetah PRIVATE "-Wl,--exclude-libs,ALL")
@@ -1750,6 +1756,8 @@ else()
             -fno-exceptions
             ${_cheetah_no_rtti_flags}
             -fno-lto
+            -ffunction-sections
+            -fdata-sections
             $<$<CONFIG:Release>:-O3>
             $<$<CONFIG:RelWithDebInfo>:-O3>
     )
@@ -1857,9 +1865,18 @@ if(CHEETAH_BUILD_CLI)
         target_compile_options(cheetah_cli PRIVATE
             ${CHEETAH_WARN_FLAGS}
             ${CHEETAH_X86_BASELINE_TARGET_FLAGS}
+            -ffunction-sections
+            -fdata-sections
             $<$<CONFIG:Release>:-O3>
             $<$<CONFIG:RelWithDebInfo>:-O3>
         )
+        if(NOT _cheetah_pgo_active)
+            if(APPLE)
+                target_link_options(cheetah_cli PRIVATE "-Wl,-dead_strip")
+            elseif(UNIX)
+                target_link_options(cheetah_cli PRIVATE "-Wl,--gc-sections")
+            endif()
+        endif()
     endif()
 endif()
 

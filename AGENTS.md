@@ -55,7 +55,7 @@ Do **not** declare a documentation update complete until this command exits `0` 
 
 ## 2. Build, ISA Isolation & Push Hygiene
 - **Non-interactive shell commands:** Always pass `-f` / `-rf` for `cp`/`mv`/`rm` and `-o BatchMode=yes` for `ssh`/`scp`.
-- **Strict ISA & ABI audit:** After code edits, run `ctest --test-dir build --output-on-failure` and verify per-TU SIMD isolation (`0` AVX/EVEX/GFNI leaks into baseline TUs, `27` `CHEETAH_2.0` C11 ABI exports, bit-exact `tests/wire_vectors.json`). Keep PGO OFF by default (`-fno-lto`).
+- **Strict ISA & ABI audit:** After code edits, run `ctest --test-dir build --output-on-failure` and verify per-TU SIMD isolation (`0` AVX/EVEX/GFNI leaks into baseline TUs, `30` `CHEETAH_2.0` / `CHEETAH_2.1` C11 ABI exports, bit-exact `tests/wire_vectors.json`). Keep PGO OFF by default (`-fno-lto`).
 - **Forwarded SSH agent for GitHub push:** If the inherited `SSH_AUTH_SOCK` is stale, locate the live agent under `/tmp/ssh-*/agent.*`, validate with `ssh-add -l` and `ssh -o BatchMode=yes -T git@github.com`, and export it only for the push command.
 
 ## 3. Spec Fidelity, Performance Non-Regression & Release Gates

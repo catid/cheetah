@@ -24,51 +24,6 @@ namespace cheetah_core {
 //     source shard once from L1/L2 (zero inner-loop YMM spills).
 // ============================================================================
 
-// Aligned / unaligned AVX2 shard copy fastpath (64B-unrolled, zero spills).
-void regime0_copy_shard_avx2(uint8_t* dst, const uint8_t* src, size_t bytes) noexcept;
-
-// Pure AVX2 RAID-5 multi-stream XOR reduction: dst[0..bytes) = XOR_{j=0..num_src-1} srcs[j].
-void regime0_raid5_xor_avx2(uint8_t* dst,
-                            const uint8_t* const* srcs,
-                            uint32_t num_src,
-                            size_t bytes) noexcept;
-
-// Fused single-stream RAID-6 (P, Q) reduction over GF(2^8) (0x11D):
-//   dst_p = XOR_j srcs[j],  dst_q = XOR_j gf256_mul(coefs_q[j], srcs[j]).
-void regime0_raid6_pq_gfni(uint8_t* dst_p,
-                           uint8_t* dst_q,
-                           const uint8_t* const* srcs,
-                           const uint8_t* coefs_q,
-                           uint32_t num_src,
-                           size_t bytes) noexcept;
-
-// Register-blocked GF(2^8) GFNI matrix-vector multiply over shards:
-//   dsts[r] = XOR_{j=0..num_src-1} gf256_mul(mat[r * num_src + j], srcs[j])
-//   for r in [0, num_dst). Keeps 10 YMM accumulators live per tile (zero spills).
-void regime0_matmul_gf256_gfni(uint8_t* const* dsts,
-                               uint32_t num_dst,
-                               const uint8_t* const* srcs,
-                               uint32_t num_src,
-                               const uint8_t* row_major_mat,
-                               size_t bytes,
-                               size_t chunk_bytes = 4096) noexcept;
-
-// Register-blocked GF(2^16) planar quadratic-tower GFNI matrix-vector multiply:
-//   Pre-folds each w = mat[r * num_src + j] into (k0, k1, k2) (3 vgf2p8mulb)
-//   and keeps 8-10 planar YMM accumulators live per tile (zero spills).
-//   bytes must be a multiple of 64.
-//   If planar_altmap == true: each 64B block is [32 lo bytes | 32 hi bytes] (zero shuffle).
-//   If planar_altmap == false: each 64B block is 32 interleaved uint16_t symbols.
-void regime0_matmul_gf65536_gfni(uint8_t* const* dsts,
-                                 uint32_t num_dst,
-                                 const uint8_t* const* srcs,
-                                 uint32_t num_src,
-                                 const uint16_t* row_major_mat,
-                                 uint8_t alpha,
-                                 size_t bytes,
-                                 bool planar_altmap = true,
-                                 size_t chunk_bytes = 4096) noexcept;
-
 // ============================================================================
 // Systematic Regime 0 Codecs implementing IErasureCodec
 // ============================================================================

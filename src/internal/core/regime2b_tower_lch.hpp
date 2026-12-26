@@ -177,7 +177,6 @@ public:
     bool is_unshortened() const noexcept;
     uint32_t parent_size() const noexcept;
     uint32_t block_size() const noexcept;
-    uint32_t subfield_stage_count() const noexcept;
     bool use_nt_stores() const noexcept;
 
 private:

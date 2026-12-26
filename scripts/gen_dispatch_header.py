@@ -24,13 +24,14 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SOURCE_TIMESTAMP = "2026-12-05T11:31:40Z"
 HARDWARE_PROFILE = (
     "128 logical CPUs / 64 physical cores / 8 CCDs | cache_mode=warm | objective=harmonic"
 )
-CANONICAL_ENTRY_COUNT = 618
-CANONICAL_TABLE_SHA256 = "e13197f2508eb9322848638bd9ef2381a2c35ec74d3b3cfa838b0228f57e854e"
+CANONICAL_RAW_ENTRY_COUNT = 618
+CANONICAL_ENTRY_COUNT = 272
+CANONICAL_TABLE_SHA256 = "1cd70406438fa4cfac286c9fb023fd30b70a377bec508829f9e6c336a5e70c5d"
 FAMILIES: Tuple[str, ...] = ['Baseline_GFNI_Standard', 'Baseline_ISAL', 'Baseline_SplitNibble', 'Regime0_AffineGFNI', 'Regime1_LCH_GF256', 'Regime2B_TowerLCH']
 PINNING_POLICIES: Tuple[str, ...] = ['PhysicalPackedByCcd', 'PhysicalSpreadAcrossCcds', 'SmtPackedByCcd', 'SmtSpreadAcrossCcds']
 PARALLEL_STRATEGIES: Tuple[str, ...] = ['ButterflyParallel', 'Hybrid2DCCD', 'ShardChunkParallel', 'SingleThread']
@@ -891,59 +892,44 @@ def _fmt_float_literal(val: Any) -> str:
     return f"{float(val):.6f}"
 
 
+def filter_live_runtime_entries(entries: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep strictly the 272 live N > 256 native dispatch rows (251 PhiLCH16 + 21 16-bit R0).
+
+    Eliminates the 46 non-native Baseline_* rows and the 300 N <= 256 8-bit rows whose outputs
+    are unconditionally superseded by compute_direct_active_threads / compute_regime1_active_threads
+    in src/cheetah.cpp, preserving 100% bit-identical runtime dispatch across all (N, K, shard_bytes).
+    """
+    live: List[Dict[str, Any]] = []
+    for e in entries:
+        if int(e["N"]) <= 256:
+            continue
+        if str(e["family"]) not in ("Regime2B_TowerLCH", "Regime0_AffineGFNI"):
+            continue
+        live.append(e)
+    return live
+
+
 def emit_entry_cpp(e: Dict[str, Any]) -> str:
-    b = lambda v: "true" if v else "false"
-    sr = ", ".join(f"StageRadix::{r}" for r in e["stage_radices"])
-    bas = e["basis"]
-    bv = ", ".join(f"0x{int(x):X}u" for x in bas["basis_vectors"])
+    n = int(e["N"])
+    k = int(e["K"])
+    sb = int(e["shard_bytes"])
+    cb = int(e["chunk_bytes"])
+    nt = int(e["num_threads"])
+    sbits = int(e["symbol_bits"])
+    dim = int(e["basis"]["dim"])
+    if not (257 <= n <= 65536 and 1 <= k <= n):
+        raise ValueError(f"Live entry out of 16-bit compact range: N={n}, K={k}")
+    if cb <= 0 or (cb % 64) != 0 or (cb // 64) > 0xFFFF:
+        raise ValueError(f"Invalid chunk_bytes for 16-bit block64 encoding: {cb}")
+    if not (1 <= nt <= 255):
+        raise ValueError(f"Invalid num_threads for uint8_t encoding: {nt}")
+    flags = (1 if e["is_overall_best"] else 0) | (2 if sbits == 16 else 0)
+    score_str = f"{_fmt_float_literal(e['combined_score'])}f"
     return (
-        "    OptimalDispatchEntry{\n"
-        f"        .N = {int(e['N'])}u,\n"
-        f"        .K = {int(e['K'])}u,\n"
-        f"        .M = {int(e['M'])}u,\n"
-        f"        .shard_bytes = {int(e['shard_bytes'])}u,\n"
-        f"        .family = CodecFamily::{e['family']},\n"
-        f"        .variant_tag = {int(e['variant_tag'])}u,\n"
-        f"        .basis_rank = {int(e['basis_rank'])}u,\n"
-        f"        .pinning_policy = PinningPolicy::{e['pinning_policy']},\n"
-        "        .schedule = ScheduleConfig{\n"
-        f"            .family = CodecFamily::{e['family']},\n"
-        f"            .N = {int(e['N'])}u,\n"
-        f"            .K = {int(e['K'])}u,\n"
-        f"            .M = {int(e['M'])}u,\n"
-        f"            .symbol_bits = {int(e['symbol_bits'])}u,\n"
-        f"            .stage_radices = {{{sr}}},\n"
-        f"            .num_stages = {int(e['num_stages'])}u,\n"
-        f"            .chunk_bytes = {int(e['chunk_bytes'])}u,\n"
-        f"            .l2_tile_shards = {int(e['l2_tile_shards'])}u,\n"
-        f"            .l3_tile_shards = {int(e['l3_tile_shards'])}u,\n"
-        f"            .unroll_factor = {int(e['unroll_factor'])}u,\n"
-        f"            .prefetch_distance = {int(e['prefetch_distance'])}u,\n"
-        f"            .use_planar_layout = {b(e['use_planar_layout'])},\n"
-        f"            .use_hugepages = {b(e['use_hugepages'])},\n"
-        f"            .use_smt = {b(e['use_smt'])},\n"
-        f"            .num_threads = {int(e['num_threads'])}u,\n"
-        f"            .parallel_strategy = ParallelStrategy::{e['parallel_strategy']},\n"
-        "            .basis = AlgebraicBasis{\n"
-        f"                .field_bits = {int(bas['field_bits'])}u,\n"
-        f"                .frobenius_degree = {int(bas['frobenius_degree'])}u,\n"
-        f"                .tower_alpha = 0x{int(bas['tower_alpha']):X}u,\n"
-        f"                .dim = {int(bas['dim'])}u,\n"
-        f"                .phi8_invariant_dim = {int(bas['phi8_invariant_dim'])}u,\n"
-        f"                .deg4_repr = Deg4Representation::{bas['deg4_repr']},\n"
-        f"                .deg4_extension_poly = 0x{int(bas['deg4_extension_poly']):X}u,\n"
-        f"                .affine_shift = 0x{int(bas['affine_shift']):X}u,\n"
-        f"                .basis_vectors = {{{bv}}},\n"
-        f"                .gl8_conjugation = 0x{int(bas['gl8_conjugation']):X}ULL,\n"
-        f"                .f4_stage_pair_mask = 0x{int(bas['f4_stage_pair_mask']):X}u,\n"
-        f"                .num_multiplicity_points = {int(bas['num_multiplicity_points'])}u,\n"
-        f"                .is_standard_cantor = {b(bas['is_standard_cantor'])}\n"
-        "            }\n"
-        "        },\n"
-        f"        .combined_score = {_fmt_float_literal(e['combined_score'])},\n"
-        f"        .verified_all_5_patterns = {b(e['verified_all_5_patterns'])},\n"
-        f"        .is_overall_best = {b(e['is_overall_best'])}\n"
-        "    }"
+        f"    OptimalDispatchEntry{{{n - 1}u, {k - 1}u, {sb}u, {score_str}, "
+        f"{cb // 64}u, {nt}u, CodecFamily::{e['family']}, "
+        f"ParallelStrategy::{e['parallel_strategy']}, PinningPolicy::{e['pinning_policy']}, "
+        f"{dim}u, {flags}u}}"
     )
 
 
@@ -960,8 +946,9 @@ def render_header(
     hardware_profile: str = HARDWARE_PROFILE,
 ) -> Tuple[str, str]:
     validate_entries(entries)
-    table_body, table_sha = render_table_body(entries)
-    count = len(entries)
+    live_entries = filter_live_runtime_entries(entries)
+    table_body, table_sha = render_table_body(live_entries)
+    count = len(live_entries)
     header = f"""#pragma once
 
 // ============================================================================
@@ -969,7 +956,8 @@ def render_header(
 // Generated from Level-2 hillclimb_state.json ({source_timestamp})
 // Hardware profile: {hardware_profile}
 // Strictly AVX2 (16 YMM) + VEX GFNI — ZERO AVX-512 / EVEX assumptions.
-// Table provenance: count={count}, table_sha256={table_sha}
+// Compact 20-byte N > 256 native table (251 PhiLCH16 + 21 16-bit R0 = 5,440 B .rodata).
+// Table provenance: count={count}, raw_count={len(entries)}, table_sha256={table_sha}
 // ============================================================================
 
 #include <algorithm>
@@ -985,19 +973,30 @@ def render_header(
 namespace cheetah_core::dispatch {{
 
 struct OptimalDispatchEntry {{
-    uint32_t N = 0;
-    uint32_t K = 0;
-    uint32_t M = 0;
-    uint32_t shard_bytes = 0;
-    CodecFamily family = CodecFamily::Baseline_GFNI_Standard;
-    uint8_t variant_tag = 0;
-    uint8_t basis_rank = 0;
+    uint16_t n_minus_1 = 0;        // N - 1 in [256, 65535] => N in [257, 65536]
+    uint16_t k_minus_1 = 0;        // K - 1 in [0, 65535]   => K in [1, 65536]
+    uint32_t shard_bytes = 0;      // Benchmarked 64B-multiple shard size
+    float combined_score = 0.0f;   // Harmonic encode/decode goodput score
+    uint16_t chunk_blocks64 = 1;   // schedule.chunk_bytes / 64 in [1, 1024]
+    uint8_t num_threads = 1;       // schedule.num_threads in [1, 128]
+    CodecFamily family = CodecFamily::Regime2B_TowerLCH;
+    ParallelStrategy parallel_strategy = ParallelStrategy::SingleThread;
     PinningPolicy pinning_policy = PinningPolicy::PhysicalPackedByCcd;
-    ScheduleConfig schedule{{}};
-    double combined_score = 0.0;
-    bool verified_all_5_patterns = false;
-    bool is_overall_best = false;
+    uint8_t basis_dim = 16;        // Algebraic basis dimension in [9, 16]
+    uint8_t flags = 0;             // bit 0: is_overall_best, bit 1: (symbol_bits == 16)
+
+    constexpr uint32_t n() const noexcept {{ return static_cast<uint32_t>(n_minus_1) + 1u; }}
+    constexpr uint32_t k() const noexcept {{ return static_cast<uint32_t>(k_minus_1) + 1u; }}
+    constexpr uint32_t m() const noexcept {{ return n() - k(); }}
+    constexpr uint32_t chunk_bytes() const noexcept {{
+        return static_cast<uint32_t>(chunk_blocks64) * 64u;
+    }}
+    constexpr bool is_overall_best() const noexcept {{ return (flags & 1u) != 0u; }}
+    constexpr uint8_t symbol_bits() const noexcept {{ return ((flags & 2u) != 0u) ? 16u : 8u; }}
 }};
+
+static_assert(sizeof(OptimalDispatchEntry) == 20u,
+              "Compact OptimalDispatchEntry must be exactly 20 bytes");
 
 struct DispatchSelection {{
     ScheduleConfig schedule{{}};
@@ -1051,21 +1050,16 @@ constexpr bool is_entry_domain_valid(const OptimalDispatchEntry& e,
                                      uint32_t K) noexcept {{
     if (N == 0u || K == 0u || K > N || N > 65536u) return false;
     const uint32_t M = N - K;
-    if (e.schedule.symbol_bits == 8u && N > 256u) return false;
+    if (e.symbol_bits() == 8u && N > 256u) return false;
     switch (e.family) {{
         case CodecFamily::Regime0_AffineGFNI:
             return (M <= 32u) || (N <= 64u) ||
                    (static_cast<uint64_t>(K) * static_cast<uint64_t>(M) <= 32768ULL);
         case CodecFamily::Regime1_LCH_GF256:
-            return (N <= 256u) && (e.schedule.basis.dim >= 8u || (1u << e.schedule.basis.dim) >= N);
+            return (N <= 256u) && (e.basis_dim >= 8u || (1u << e.basis_dim) >= N);
         case CodecFamily::Regime2B_TowerLCH:
             if (N <= 256u || N > 65536u) return false;
-            return (e.schedule.basis.dim >= 32u) || ((1ULL << e.schedule.basis.dim) >= N);
-        case CodecFamily::Baseline_SplitNibble:
-        case CodecFamily::Baseline_GFNI_Standard:
-            return (e.schedule.symbol_bits == 8u) ? (N <= 256u) : (N <= 65536u);
-        case CodecFamily::Baseline_ISAL:
-            return N <= 256u;
+            return (e.basis_dim >= 32u) || ((1ULL << e.basis_dim) >= N);
         default:
             return false;
     }}
@@ -1140,29 +1134,19 @@ constexpr DispatchSelection analytic_fallback(uint32_t N,
 
 constexpr bool validate_dispatch_table() noexcept {{
     for (const auto& e : kOptimalDispatchTable) {{
-        if (e.N == 0u || e.K == 0u || e.K > e.N || e.N > 65536u) return false;
-        if (e.M != e.N - e.K) return false;
+        const uint32_t n = e.n();
+        const uint32_t k = e.k();
+        if (n <= 256u || k == 0u || k > n || n > 65536u) return false;
         if (e.shard_bytes == 0u || (e.shard_bytes % 64u) != 0u) return false;
-        if (e.schedule.chunk_bytes == 0u || (e.schedule.chunk_bytes % 64u) != 0u) return false;
-        if (e.schedule.num_threads == 0u) return false;
-        if (!e.verified_all_5_patterns) return false;
-        if (e.schedule.symbol_bits == 8u && e.N > 256u) return false;
-        if (e.family == CodecFamily::Regime1_LCH_GF256 && e.N > 256u) return false;
-        if (e.family == CodecFamily::Baseline_ISAL && e.N > 256u) return false;
-        if (e.schedule.basis.dim > 0u && e.schedule.basis.basis_vectors[0] == 0u) return false;
-        if (!gf65536_is_valid_alpha(e.schedule.basis.tower_alpha)) return false;
-        if (e.schedule.basis.is_standard_cantor) {{
-            const uint32_t lim_c = (e.schedule.basis.dim < 8u) ? e.schedule.basis.dim : 8u;
-            for (uint32_t j = 0u; j < lim_c; ++j) {{
-                if (e.schedule.basis.basis_vectors[j] != static_cast<uint32_t>(kCantor8[j])) return false;
-            }}
-            if (e.schedule.basis.dim == 16u) {{
-                for (uint32_t j = 0u; j < 8u; ++j) {{
-                    if (e.schedule.basis.basis_vectors[8u + j] != (static_cast<uint32_t>(kCantor8[j]) << 8u)) return false;
-                }}
-            }}
+        if (e.chunk_bytes() == 0u || (e.chunk_bytes() % 64u) != 0u) return false;
+        if (e.num_threads == 0u) return false;
+        if (e.symbol_bits() != 16u) return false;
+        if (e.family != CodecFamily::Regime2B_TowerLCH &&
+            e.family != CodecFamily::Regime0_AffineGFNI) {{
+            return false;
         }}
-        if (e.combined_score < 0.0) return false;
+        if (e.basis_dim == 0u || e.basis_dim > 16u) return false;
+        if (e.combined_score < 0.0f) return false;
     }}
     return true;
 }}
@@ -1177,15 +1161,13 @@ static_assert(detail::analytic_fallback(512u, 480u, 1024u, 8u).schedule.basis.ba
               "analytic_fallback must emit 0x11D Cantor basis");
 static_assert(
     detail::analytic_fallback(16u, 12u,
-                              (std::numeric_limits<size_t>::max() / size_t{{8u}}) & ~size_t{{63u}},
-                              8u)
-        .schedule.num_threads == 8u,
+        ((std::numeric_limits<size_t>::max() / size_t{{16u}}) + size_t{{64u}}) & ~size_t{{63u}},
+        8u).schedule.num_threads == 8u,
     "BUG-18: analytic_fallback must saturate N * shard_bytes instead of wrapping");
 static_assert(
     detail::analytic_fallback(16u, 12u,
-                              (std::numeric_limits<size_t>::max() / size_t{{8u}}) & ~size_t{{63u}},
-                              8u)
-        .schedule.use_hugepages,
+        ((std::numeric_limits<size_t>::max() / size_t{{16u}}) + size_t{{64u}}) & ~size_t{{63u}},
+        8u).schedule.use_hugepages,
     "BUG-18: analytic_fallback must saturate hugepage footprint instead of wrapping");
 static_assert(
     detail::analytic_fallback(65536u, 32768u, size_t{{65536u}}, 8u).schedule.num_threads == 8u,
@@ -1204,10 +1186,10 @@ static_assert(
 
 def load_entries_from_json(path: Path) -> Tuple[List[Dict[str, Any]], str, str]:
     doc = json.loads(path.read_text(encoding="utf-8"))
-    if int(doc.get("schema_version", -1)) != SCHEMA_VERSION:
+    if int(doc.get("schema_version", -1)) not in (1, SCHEMA_VERSION):
         raise ValueError(
             f"Unsupported dispatch snapshot schema_version={doc.get('schema_version')!r} "
-            f"(expected {SCHEMA_VERSION})"
+            f"(expected 1 or {SCHEMA_VERSION})"
         )
     entries = doc["entries"]
     ts = str(doc.get("source_timestamp", SOURCE_TIMESTAMP))
@@ -1220,13 +1202,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     default_hdr = repo_root / "src" / "internal" / "optimal_rs_dispatch.hpp"
 
     parser = argparse.ArgumentParser(
-        description="Deterministic 618-entry generator and verifier for optimal_rs_dispatch.hpp."
+        description="Deterministic compact 272-entry generator and verifier for optimal_rs_dispatch.hpp."
     )
     parser.add_argument(
         "--input",
         type=Path,
         default=None,
-        help="Optional schema-v1 JSON snapshot (defaults to embedded canonical 618-entry snapshot).",
+        help="Optional JSON snapshot (defaults to embedded canonical 618-entry provenance snapshot).",
     )
     parser.add_argument(
         "--output",
@@ -1260,27 +1242,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ts = SOURCE_TIMESTAMP
         hw = HARDWARE_PROFILE
 
+    live_entries = filter_live_runtime_entries(entries)
+
     if args.dump_json is not None:
         validate_entries(entries)
-        _, table_sha = render_table_body(entries)
+        _, table_sha = render_table_body(live_entries)
         snapshot = {
             "schema_version": SCHEMA_VERSION,
             "source_timestamp": ts,
             "hardware_profile": hw,
-            "entry_count": len(entries),
+            "raw_entry_count": len(entries),
+            "entry_count": len(live_entries),
             "table_sha256": table_sha,
             "entries": entries,
         }
         args.dump_json.write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
-        print(f"Wrote {len(entries)} entries (table_sha256={table_sha}) to {args.dump_json}")
+        print(f"Wrote {len(entries)} raw / {len(live_entries)} live entries (table_sha256={table_sha}) to {args.dump_json}")
         return 0
 
     rendered, table_sha = render_header(entries, source_timestamp=ts, hardware_profile=hw)
 
     if args.input is None:
-        if len(entries) != CANONICAL_ENTRY_COUNT:
+        if len(entries) != CANONICAL_RAW_ENTRY_COUNT:
             print(
-                f"FAIL: expected {CANONICAL_ENTRY_COUNT} canonical entries, got {len(entries)}",
+                f"FAIL: expected {CANONICAL_RAW_ENTRY_COUNT} raw canonical entries, got {len(entries)}",
+                file=sys.stderr,
+            )
+            return 1
+        if len(live_entries) != CANONICAL_ENTRY_COUNT:
+            print(
+                f"FAIL: expected {CANONICAL_ENTRY_COUNT} live entries, got {len(live_entries)}",
                 file=sys.stderr,
             )
             return 1
@@ -1295,11 +1286,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         with args.output.open("w", encoding="utf-8", newline="\n") as f:
             f.write(rendered)
         print(
-            f"Generated {args.output} ({len(entries)} entries, table_sha256={table_sha})"
+            f"Generated {args.output} ({len(live_entries)} live entries, table_sha256={table_sha})"
         )
         return 0
 
-    # Default or --check: compare byte-for-byte against committed header (preserving CRLF detection).
     if not args.output.is_file():
         print(f"FAIL: target header not found: {args.output}", file=sys.stderr)
         return 1
@@ -1314,7 +1304,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
     print(
         f"PASS: {args.output} matches scripts/gen_dispatch_header.py byte-for-byte "
-        f"({len(entries)} entries, table_sha256={table_sha})"
+        f"({len(live_entries)} live entries, table_sha256={table_sha})"
     )
     return 0
 

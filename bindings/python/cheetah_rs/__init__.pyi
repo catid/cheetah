@@ -95,6 +95,8 @@ class Result(IntEnum):
     UNCORRECTABLE = -11
 
 class Engine(IntEnum):
+    """Reed-Solomon wire-format engine policy (explicit engines are non-interchangeable for R >= 2)."""
+
     AUTO = 0
     DIRECT = 1
     GF256_LCH = 2
@@ -426,15 +428,44 @@ class Plan:
         out_tags: WritableBuffer,
         workspace: _WorkspaceArg = None,
     ) -> None: ...
+    @overload
     def scrub_extents(
         self,
         stripe_id: int,
-        shards: Sequence[Union[ReadableBuffer, WritableBuffer]],
-        tags_inout: Optional[Union[ReadableBuffer, WritableBuffer]] = None,
+        shards: Sequence[WritableBuffer],
+        tags_inout: Optional[WritableBuffer] = None,
         *,
         block_bytes: int = 0,
-        flags: Union[ScrubFlags, int] = ScrubFlags.NONE,
+        flags: Literal[
+            ScrubFlags.NONE,
+            ScrubFlags.DATA_ONLY,
+            ScrubFlags.ALLOW_UNVERIFIED_R_PROMOTION,
+        ] = ...,
+        workspace: _WorkspaceArg = None,
+    ) -> ScrubReport: ...
+    @overload
+    def scrub_extents(
+        self,
+        stripe_id: int,
+        shards: Sequence[ReadableBuffer],
+        tags_inout: Optional[ReadableBuffer] = None,
+        *,
+        block_bytes: int = 0,
+        flags: Literal[ScrubFlags.VERIFY_ONLY],
+        workspace: _WorkspaceArg = None,
+    ) -> ScrubReport: ...
+    @overload
+    def scrub_extents(
+        self,
+        stripe_id: int,
+        shards: Sequence[ReadableBuffer],
+        tags_inout: Optional[ReadableBuffer] = None,
+        *,
+        block_bytes: int = 0,
+        flags: Union[ScrubFlags, int],
         workspace: _WorkspaceArg = None,
     ) -> ScrubReport: ...
 
 Codec = Plan
+
+__all__: List[str]

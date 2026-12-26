@@ -11,7 +11,11 @@ import {
   CHEETAH_ENGINE,
   CHEETAH_ISA,
   CHEETAH_RECOVER_FLAGS,
+  CHEETAH_REPORT_TRUNCATED,
   CHEETAH_RESULT,
+  CHEETAH_SCRUB_FLAGS,
+  CHEETAH_SCRUB_MAX_BLOCK_BYTES,
+  CHEETAH_SPIN_HOLD_OFF,
   loadCheetahWasm,
 } from "./cheetah.mjs";
 
@@ -486,6 +490,145 @@ async function main() {
     }
   }
   console.log("  [PASS] WASM sub-block witnessGenerate & beyond-floor(R/2) scrubExtents (SIMD128 & Scalar)");
+
+  for (const mod of [simdMod, scalarMod]) {
+    assert.equal(CHEETAH_REPORT_TRUNCATED, 1);
+    assert.equal(CHEETAH_SPIN_HOLD_OFF, 0xffffffff);
+    assert.equal(CHEETAH_SCRUB_MAX_BLOCK_BYTES, 0x40000000);
+
+    // Options threading/hint fields + numThreads getter + report maxLocations/flagsOut/truncated + PREVALIDATED + SCRUB_TAGLESS
+    const s = mod.createStripe(6, 4, 512, {
+      numThreads: 0,
+      spinHoldUs: CHEETAH_SPIN_HOLD_OFF,
+      hintShardBytes: 512,
+      pool: 0,
+    });
+    try {
+      assert.equal(s.numThreads, 1);
+      const orig = [];
+      for (let i = 0; i < 6; i++) {
+        const v = s.shardView(i);
+        for (let b = 0; b < 512; b++) v[b] = (i * 59 + b * 29 + 3) & 0xff;
+      }
+      s.encode();
+      for (let i = 0; i < 10; i++) orig.push(new Uint8Array(s.shardView(i)));
+
+      // 1. PREVALIDATED recover
+      const em = s.erasedMaskView();
+      em.fill(0);
+      for (const idx of [0, 2, 5, 8]) {
+        em[idx] = 1;
+        s.shardView(idx).fill(0);
+      }
+      s.recover(CHEETAH_RECOVER_FLAGS.ALL | CHEETAH_RECOVER_FLAGS.PREVALIDATED);
+      for (let i = 0; i < 10; i++) assert.deepEqual(s.shardView(i), orig[i]);
+
+      // 2. locate & correct with maxLocations truncation + flagsOut + PREVALIDATED
+      em.fill(0);
+      s.shardView(1)[17] ^= 0xaa;
+      s.shardView(4)[93] ^= 0x55; // 2 unknown errors (2*2 <= R=4)
+      const loc0 = s.locate(false, 0);
+      assert.equal(loc0.ok, true);
+      assert.equal(loc0.numErrors, 2);
+      assert.equal(loc0.maxLocations, 0);
+      assert.equal(loc0.flagsOut, CHEETAH_REPORT_TRUNCATED);
+      assert.equal(loc0.truncated, true);
+      assert.deepEqual(loc0.errorIndices, []);
+
+      const loc1 = s.locate(false, 1);
+      assert.equal(loc1.ok, true);
+      assert.equal(loc1.numErrors, 2);
+      assert.equal(loc1.maxLocations, 1);
+      assert.equal(loc1.flagsOut, CHEETAH_REPORT_TRUNCATED);
+      assert.equal(loc1.truncated, true);
+      assert.deepEqual(loc1.errorIndices, [1]);
+
+      const cor1 = s.correct(
+        CHEETAH_CORRECT_FLAGS.ALL | CHEETAH_CORRECT_FLAGS.PREVALIDATED,
+        false,
+        1
+      );
+      assert.equal(cor1.ok, true);
+      assert.equal(cor1.numErrors, 2);
+      assert.equal(cor1.maxLocations, 1);
+      assert.equal(cor1.flagsOut, CHEETAH_REPORT_TRUNCATED);
+      assert.equal(cor1.truncated, true);
+      assert.deepEqual(cor1.errorIndices, [1]);
+      for (let i = 0; i < 10; i++) assert.deepEqual(s.shardView(i), orig[i]);
+
+      assert.throws(() => s.locate(false, -1), RangeError);
+      assert.throws(() => s.locate(false, 11), RangeError);
+
+      // 3. Tagless Mode B (SCRUB_TAGLESS, tagsInOut = null): |S| = 3 <= R - 1 = 3 verified promotion
+      s.shardView(0)[0 * 128 + 5] ^= 0x11;
+      s.shardView(3)[1 * 128 + 9] ^= 0x22;
+      s.shardView(7)[2 * 128 + 13] ^= 0x33;
+      // Block 3 has all 3 suspects {0, 3, 7} corrupted (> floor(4/2) = 2!)
+      s.shardView(0)[3 * 128 + 1] ^= 0xa1;
+      s.shardView(3)[3 * 128 + 2] ^= 0xa2;
+      s.shardView(7)[3 * 128 + 3] ^= 0xa3;
+
+      const repVerifyB = s.scrubExtents(0x7777n, null, CHEETAH_SCRUB_FLAGS.VERIFY_ONLY, 128);
+      assert.equal(repVerifyB.status, 0);
+      assert.equal(repVerifyB.witnessMode, 0);
+      assert.equal(repVerifyB.blocksHealed, 4);
+      assert.equal(repVerifyB.bytesRewritten, 0n);
+
+      const repHealB = s.scrubExtents(0x7777n, null, CHEETAH_SCRUB_FLAGS.NONE, 128);
+      assert.equal(repHealB.status, 0);
+      assert.equal(repHealB.witnessMode, 0);
+      assert.equal(repHealB.blocksHealed, 4);
+      assert.equal(repHealB.uncorrectableBlocks, 0);
+      assert.ok(repHealB.bytesRewritten > 0n);
+      for (let i = 0; i < 10; i++) assert.deepEqual(s.shardView(i), orig[i]);
+
+      // 4. Tagless Mode B boundary |S| == R = 4 requires ALLOW_UNVERIFIED_R_PROMOTION
+      const s3 = mod.createStripe(6, 3, 512);
+      try {
+        const orig3 = [];
+        for (let i = 0; i < 6; i++) s3.shardView(i).set(orig[i]);
+        s3.encode();
+        for (let i = 0; i < 9; i++) orig3.push(new Uint8Array(s3.shardView(i)));
+
+        s3.shardView(0)[0 * 128 + 2] ^= 0x10;
+        s3.shardView(2)[1 * 128 + 2] ^= 0x20;
+        s3.shardView(4)[2 * 128 + 2] ^= 0x40;
+        s3.shardView(0)[3 * 128 + 7] ^= 0x91;
+        s3.shardView(2)[3 * 128 + 8] ^= 0x92;
+        s3.shardView(4)[3 * 128 + 9] ^= 0x93;
+
+        const repRefused = s3.scrubExtents(0x8888n, null, CHEETAH_SCRUB_FLAGS.NONE, 128);
+        assert.equal(repRefused.status, CHEETAH_RESULT.UNCORRECTABLE);
+        assert.equal(repRefused.blocksHealed, 3);
+        assert.equal(repRefused.uncorrectableBlocks, 1);
+
+        for (let i = 0; i < 9; i++) s3.shardView(i).set(orig3[i]);
+        s3.shardView(0)[0 * 128 + 2] ^= 0x10;
+        s3.shardView(2)[1 * 128 + 2] ^= 0x20;
+        s3.shardView(4)[2 * 128 + 2] ^= 0x40;
+        s3.shardView(0)[3 * 128 + 7] ^= 0x91;
+        s3.shardView(2)[3 * 128 + 8] ^= 0x92;
+        s3.shardView(4)[3 * 128 + 9] ^= 0x93;
+        const repPromo = s3.scrubExtents(
+          0x8888n,
+          null,
+          CHEETAH_SCRUB_FLAGS.ALLOW_UNVERIFIED_R_PROMOTION,
+          128
+        );
+        assert.equal(repPromo.status, 0);
+        assert.equal(repPromo.uncorrectableBlocks, 0);
+        for (let i = 0; i < 9; i++) assert.deepEqual(s3.shardView(i), orig3[i]);
+      } finally {
+        s3.destroy();
+      }
+    } finally {
+      s.destroy();
+    }
+    assert.throws(() => mod.createStripe(4, 2, 128, { numThreads: -1 }), RangeError);
+    assert.throws(() => mod.createStripe(4, 2, 128, { spinHoldUs: -1 }), RangeError);
+    assert.throws(() => mod.createStripe(4, 2, 128, { hintShardBytes: -1 }), RangeError);
+  }
+  console.log("  [PASS] WASM SCRUB_TAGLESS, PREVALIDATED, options threading/hint & ErrorReport truncation parity");
 
   runHostileWasmContractSuite(simdMod);
   runHostileWasmContractSuite(scalarMod);

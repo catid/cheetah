@@ -242,39 +242,44 @@ inline CheetahResult map_codec_status(CodecStatus st) noexcept {
     return CHEETAH_INTERNAL_ERROR;
 }
 
-dispatch::DispatchSelection select_native_dispatch(uint32_t N,
-                                                   uint32_t K,
-                                                   size_t shard_bytes,
-                                                   uint32_t max_threads,
-                                                   uint32_t physical_cores = 64u) noexcept {
+struct CompactDispatchResult {
+    uint32_t num_threads = 1u;
+    uint32_t chunk_bytes = 4096u;
+    ParallelStrategy parallel_strategy = ParallelStrategy::SingleThread;
+    PinningPolicy pinning_policy = PinningPolicy::PhysicalPackedByCcd;
+};
+
+CompactDispatchResult select_native_dispatch(uint32_t N,
+                                             uint32_t K,
+                                             size_t shard_bytes,
+                                             uint32_t max_threads,
+                                             uint32_t physical_cores = 64u) noexcept {
     const uint32_t tcap = (max_threads == 0u) ? 1u : max_threads;
     const uint32_t phys_cap = (physical_cores == 0u) ? 1u : physical_cores;
-    auto finalize_threads = [&](dispatch::DispatchSelection& sel) noexcept {
-        if (sel.schedule.num_threads > tcap) {
-            sel.schedule.num_threads = tcap;
-            sel.schedule.use_smt = (tcap > phys_cap);
+    auto finalize_threads = [&](CompactDispatchResult& res) noexcept {
+        if (res.num_threads > tcap) {
+            res.num_threads = tcap;
             if (tcap <= phys_cap &&
-                (sel.pinning_policy == PinningPolicy::SmtPackedByCcd ||
-                 sel.pinning_policy == PinningPolicy::SmtSpreadAcrossCcds)) {
-                sel.pinning_policy = PinningPolicy::PhysicalSpreadAcrossCcds;
+                (res.pinning_policy == PinningPolicy::SmtPackedByCcd ||
+                 res.pinning_policy == PinningPolicy::SmtSpreadAcrossCcds)) {
+                res.pinning_policy = PinningPolicy::PhysicalSpreadAcrossCcds;
             }
         }
-        if (sel.schedule.num_threads <= 1u) {
-            sel.schedule.num_threads = 1u;
-            sel.schedule.parallel_strategy = ParallelStrategy::SingleThread;
-            sel.schedule.use_smt = false;
-            sel.pinning_policy = PinningPolicy::PhysicalPackedByCcd;
+        if (res.num_threads <= 1u) {
+            res.num_threads = 1u;
+            res.parallel_strategy = ParallelStrategy::SingleThread;
+            res.pinning_policy = PinningPolicy::PhysicalPackedByCcd;
         }
     };
 
-    // 1. Exact native match in kOptimalDispatchTable.
+    // 1. Exact native match in compact kOptimalDispatchTable.
     const dispatch::OptimalDispatchEntry* exact = nullptr;
     for (const auto& e : dispatch::kOptimalDispatchTable) {
         if (!is_native_cheetah_family(e.family)) continue;
-        if (e.N != N || e.K != K || static_cast<size_t>(e.shard_bytes) != shard_bytes) continue;
+        if (e.n() != N || e.k() != K || static_cast<size_t>(e.shard_bytes) != shard_bytes) continue;
         if (tcap <= 1u) {
-            if (e.schedule.num_threads > 1u) continue;
-        } else if (!e.is_overall_best) {
+            if (e.num_threads > 1u) continue;
+        } else if (!e.is_overall_best()) {
             continue;
         }
         if (!exact || e.combined_score > exact->combined_score) {
@@ -282,15 +287,14 @@ dispatch::DispatchSelection select_native_dispatch(uint32_t N,
         }
     }
     if (exact) {
-        dispatch::DispatchSelection sel{
-            .schedule = exact->schedule,
-            .pinning_policy = exact->pinning_policy,
-            .variant_tag = exact->variant_tag,
-            .basis_rank = exact->basis_rank,
-            .exact_match = true
+        CompactDispatchResult res{
+            .num_threads = exact->num_threads,
+            .chunk_bytes = exact->chunk_bytes(),
+            .parallel_strategy = exact->parallel_strategy,
+            .pinning_policy = exact->pinning_policy
         };
-        finalize_threads(sel);
-        return sel;
+        finalize_threads(res);
+        return res;
     }
 
     // 2. Domain-safe nearest-neighbor log-space match strictly over native families.
@@ -307,14 +311,14 @@ dispatch::DispatchSelection select_native_dispatch(uint32_t N,
         for (const auto& e : dispatch::kOptimalDispatchTable) {
             if (!is_native_cheetah_family(e.family)) continue;
             if (tcap <= 1u) {
-                if (e.schedule.num_threads > 1u) continue;
-            } else if (pass == 0 && !e.is_overall_best) {
+                if (e.num_threads > 1u) continue;
+            } else if (pass == 0 && !e.is_overall_best()) {
                 continue;
             }
             if (!dispatch::detail::is_entry_domain_valid(e, N, K)) continue;
-            const double e_log_n = dispatch::detail::approx_log2(static_cast<double>(e.N));
-            const double e_log_m = dispatch::detail::approx_log2(static_cast<double>(e.M) + 1.0);
-            const double e_rate = static_cast<double>(e.K) / static_cast<double>(e.N);
+            const double e_log_n = dispatch::detail::approx_log2(static_cast<double>(e.n()));
+            const double e_log_m = dispatch::detail::approx_log2(static_cast<double>(e.m()) + 1.0);
+            const double e_rate = static_cast<double>(e.k()) / static_cast<double>(e.n());
             const double e_log_s = dispatch::detail::approx_log2(static_cast<double>(e.shard_bytes));
             const double dist = 2.0 * dispatch::detail::abs_d(log_n - e_log_n) +
                                 1.5 * dispatch::detail::abs_d(log_m - e_log_m) +
@@ -330,34 +334,23 @@ dispatch::DispatchSelection select_native_dispatch(uint32_t N,
     }
 
     if (!best) {
-        return dispatch::detail::analytic_fallback(N, K, shard_bytes, tcap);
+        const auto fb = dispatch::detail::analytic_fallback(N, K, shard_bytes, tcap);
+        return CompactDispatchResult{
+            .num_threads = fb.schedule.num_threads,
+            .chunk_bytes = fb.schedule.chunk_bytes,
+            .parallel_strategy = fb.schedule.parallel_strategy,
+            .pinning_policy = fb.pinning_policy
+        };
     }
 
-    dispatch::DispatchSelection sel{
-        .schedule = best->schedule,
-        .pinning_policy = best->pinning_policy,
-        .variant_tag = best->variant_tag,
-        .basis_rank = best->basis_rank,
-        .exact_match = false
+    CompactDispatchResult res{
+        .num_threads = best->num_threads,
+        .chunk_bytes = dispatch::detail::clamp_chunk_64(best->chunk_bytes(), shard_bytes),
+        .parallel_strategy = best->parallel_strategy,
+        .pinning_policy = best->pinning_policy
     };
-    sel.schedule.N = N;
-    sel.schedule.K = K;
-    sel.schedule.M = M;
-    if (sel.schedule.family == CodecFamily::Regime0_AffineGFNI) {
-        sel.schedule.symbol_bits = (N <= 256u) ? uint8_t{8} : uint8_t{16};
-    } else {
-        uint8_t log2_n = 0u;
-        uint32_t p = 1u;
-        while (p < N && log2_n < 16u) { p <<= 1u; ++log2_n; }
-        const StageRadix r0 = (best->schedule.num_stages > 0u)
-                                  ? best->schedule.stage_radices[0]
-                                  : StageRadix::Radix4_Cantor;
-        sel.schedule.num_stages = log2_n;
-        for (uint8_t s = 0; s < log2_n; ++s) sel.schedule.stage_radices[s] = r0;
-    }
-    sel.schedule.chunk_bytes = dispatch::detail::clamp_chunk_64(sel.schedule.chunk_bytes, shard_bytes);
-    finalize_threads(sel);
-    return sel;
+    finalize_threads(res);
+    return res;
 }
 
 
@@ -878,20 +871,22 @@ CheetahResult build_plan_internal(uint32_t K,
         uint32_t cb = 4096u;
 
         if (req_threads == 0u) {
-            const uint32_t phys_cores =
-                static_cast<uint32_t>(std::max(1, topo.num_physical_cores));
-            const dispatch::DispatchSelection hint_sel =
-                select_native_dispatch(N, K, safe_hint_for_threads, hw_cpus, phys_cores);
-            eff_threads = std::max<uint32_t>(
-                1u, std::min<uint32_t>(hint_sel.schedule.num_threads, hw_cpus));
-            strat = (eff_threads <= 1u) ? ParallelStrategy::SingleThread
-                                        : hint_sel.schedule.parallel_strategy;
-            if (eff_threads > 1u && strat == ParallelStrategy::SingleThread) {
-                strat = ParallelStrategy::ShardChunkParallel;
+            if (canonical_engine == CHEETAH_ENGINE_PHILCH16) {
+                const uint32_t phys_cores =
+                    static_cast<uint32_t>(std::max(1, topo.num_physical_cores));
+                const CompactDispatchResult hint_sel =
+                    select_native_dispatch(N, K, safe_hint_for_threads, hw_cpus, phys_cores);
+                eff_threads = std::max<uint32_t>(
+                    1u, std::min<uint32_t>(hint_sel.num_threads, hw_cpus));
+                strat = (eff_threads <= 1u) ? ParallelStrategy::SingleThread
+                                            : hint_sel.parallel_strategy;
+                if (eff_threads > 1u && strat == ParallelStrategy::SingleThread) {
+                    strat = ParallelStrategy::ShardChunkParallel;
+                }
+                cb = std::max<uint32_t>(
+                    4096u, dispatch::detail::clamp_chunk_64(hint_sel.chunk_bytes, safe_hint_for_tile));
+                pinning = hint_sel.pinning_policy;
             }
-            cb = std::max<uint32_t>(
-                4096u, dispatch::detail::clamp_chunk_64(hint_sel.schedule.chunk_bytes, safe_hint_for_tile));
-            pinning = hint_sel.pinning_policy;
         } else {
             eff_threads = std::min<uint32_t>(req_threads, hw_cpus);
             strat = (eff_threads <= 1u) ? ParallelStrategy::SingleThread

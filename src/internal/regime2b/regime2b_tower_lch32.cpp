@@ -16861,13 +16861,6 @@ PhiLCH32SpilloverMode Regime2BTowerLCH32::spillover_mode() const noexcept { retu
 bool Regime2BTowerLCH32::has_spillover() const noexcept { return impl_ ? impl_->has_spillover : false; }
 uint32_t Regime2BTowerLCH32::parent_size() const noexcept { return impl_ ? impl_->n_par : 0u; }
 uint32_t Regime2BTowerLCH32::block_size() const noexcept { return impl_ ? impl_->T : 0u; }
-uint32_t Regime2BTowerLCH32::eval_point(uint32_t user_slot) const noexcept {
-    if (!impl_) return 0u;
-    if (user_slot < impl_->K) return impl_->point(impl_->data_parent_idx(user_slot));
-    if (user_slot < impl_->N) return impl_->point(impl_->parity_parent_idx(user_slot - impl_->K));
-    return 0u;
-}
-
 uint64_t Regime2BTowerLCH32::detected_l3_bytes_per_ccd() const noexcept {
     return impl_ ? impl_->hw_l3_bytes_per_ccd : 0ull;
 }

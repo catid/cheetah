@@ -1,4 +1,4 @@
-# Go Bindings for Cheetah-RS (`CHEETAH_2.0`)
+# Go Bindings for Cheetah-RS (`CHEETAH_2.0` / `CHEETAH_2.1`)
 
 Safe, zero-dependency cgo bindings (`v3.1.0`, `CHEETAH_2.0` / `CHEETAH_2.1` ABI) for Cheetah-RS MDS Reed-Solomon erasure coding, shard-level error correction (`Shard-EC`), and incremental `O(R * S)` parity updates.
 

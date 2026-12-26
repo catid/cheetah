@@ -2,7 +2,7 @@
     Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
     BSD-3-Clause License — see License.md.
 
-    Modern C++20 Zero-Allocation RAII Wrapper for Cheetah-RS (CHEETAH_2.0)
+    Modern C++20 Zero-Allocation RAII Wrapper for Cheetah-RS (CHEETAH_2.0 / CHEETAH_2.1)
 */
 
 #ifndef CHEETAH_RS_HPP
@@ -292,6 +292,13 @@ private:
     std::unique_ptr<CheetahThreadPool, PoolDeleter> pool_;
 };
 
+// Plan configuration options:
+// - WARNING (wire format): `engine` selects the mathematical generator matrix. Explicit overrides
+//   (DIRECT, GF256_LCH, PHILCH16, PHILCH32) are NOT wire-interchangeable for R >= 3 (or R == 2,
+//   K >= 2); cooperating encoders/decoders must resolve to the same engine and exact shard_bytes.
+// - NOTE (auto-threading): setting `num_threads = 0` with `pool == nullptr` and
+//   `hint_shard_bytes == 0` permanently caps the plan-owned worker pool assuming 4 KiB shards;
+//   set `hint_shard_bytes` to the max target shard size or share a `cheetah::ThreadPool`.
 struct Options {
     Engine engine = CHEETAH_ENGINE_AUTO;
     CpuIsa cpu_isa = CHEETAH_ISA_AUTO;
