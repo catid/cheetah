@@ -1359,7 +1359,13 @@ CheetahResult encode_plan_small_staged_fallback(const CheetahPlan* plan,
     return map_codec_status(st);
 }
 
-CHEETAH_NOINLINE_NOVEC
+#if defined(__GNUC__) || defined(__clang__)
+#define CHEETAH_ALIGN64_FN __attribute__((aligned(64)))
+#else
+#define CHEETAH_ALIGN64_FN
+#endif
+
+CHEETAH_ALIGN64_FN CHEETAH_NOINLINE_NOVEC
 CheetahResult encode_plan_small(const CheetahPlan* plan,
                                 size_t buffer_bytes,
                                 const void* const* original_data,
@@ -2520,6 +2526,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scratch_bytes(const CheetahPlan* plan,
     return CHEETAH_SUCCESS;
 }
 
+CHEETAH_ALIGN64_FN
 CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
                                                  size_t shard_bytes,
                                                  const void* const* original_data,
@@ -2636,6 +2643,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_encode(const CheetahPlan* plan,
         return map_codec_status(st);
 }
 
+CHEETAH_ALIGN64_FN
 static CHEETAH_NOINLINE_NOVEC
 CheetahResult recover_plan_small80(const CheetahPlan* plan,
                                    size_t shard_bytes,
@@ -2666,6 +2674,7 @@ CheetahResult recover_plan_small80(const CheetahPlan* plan,
     return map_codec_status(st);
 }
 
+CHEETAH_ALIGN64_FN
 CHEETAH_NOINLINE CheetahResult recover_plan_small32(const CheetahPlan* plan,
                                                     size_t shard_bytes,
                                                     void* const* shards,
@@ -2847,6 +2856,7 @@ CHEETAH_NOINLINE CheetahResult recover_plan_small32(const CheetahPlan* plan,
 
 }
 
+CHEETAH_ALIGN64_FN
 CHEETAH_EXPORT CheetahResult cheetah_plan_recover(const CheetahPlan* plan,
                                                   size_t shard_bytes,
                                                   void* const* shards,
@@ -2946,6 +2956,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_recover(const CheetahPlan* plan,
     }
 }
 
+CHEETAH_ALIGN64_FN
 CHEETAH_EXPORT CheetahResult cheetah_plan_verify(const CheetahPlan* plan,
                                                  size_t shard_bytes,
                                                  const void* const* original_data,
@@ -3157,6 +3168,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_verify(const CheetahPlan* plan,
     return CHEETAH_SUCCESS;
 }
 
+CHEETAH_ALIGN64_FN
 CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
                                                  size_t shard_bytes,
                                                  const void* const* shards,
@@ -3182,6 +3194,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_locate(const CheetahPlan* plan,
         out_report, workspace, workspace_bytes, lease.ptr);
 }
 
+CHEETAH_ALIGN64_FN
 CHEETAH_EXPORT CheetahResult cheetah_plan_correct(const CheetahPlan* plan,
                                                   size_t shard_bytes,
                                                   void* const* shards,
@@ -3207,6 +3220,7 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_correct(const CheetahPlan* plan,
         out_report, workspace, workspace_bytes, lease.ptr);
 }
 
+CHEETAH_ALIGN64_FN
 CHEETAH_EXPORT CheetahResult cheetah_plan_update_parity(const CheetahPlan* plan,
                                                         size_t shard_bytes,
                                                         const CheetahParityUpdate* updates,

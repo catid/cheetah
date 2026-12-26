@@ -144,6 +144,9 @@ inline void dispatch_scale4_acc(const ShardECWireDescriptor& desc,
 
 // Fail-atomic argument, descriptor, aliasing/overlap, and workspace validator.
 // Separated into a CHEETAH_NOINLINE leaf so its cold validation frame never adds to worker frames.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
 CHEETAH_NOINLINE CheetahResult validate_and_carve_update_batch(
     const IErasureCodec* codec,
     overlap::ByteSpan plan_span,
@@ -1783,6 +1786,9 @@ bool layout_update_workspace_checked(const IErasureCodec* codec,
     return true;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
 CheetahResult execute_plan_update_parity_batch(const IErasureCodec* codec,
                                                overlap::ByteSpan plan_span,
                                                uint32_t K,

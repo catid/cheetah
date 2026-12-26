@@ -1596,6 +1596,13 @@ size_t Regime0DirectGF256::verify_workspace_bytes(size_t /*shard_bytes*/) const 
     return 0u;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define CHEETAH_R0_ALIGN64_FN __attribute__((aligned(64)))
+#else
+#define CHEETAH_R0_ALIGN64_FN
+#endif
+
+CHEETAH_R0_ALIGN64_FN
 CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
                                        uint8_t* const* parity_shards,
                                        size_t shard_bytes,
@@ -1680,6 +1687,7 @@ CodecStatus Regime0DirectGF256::encode(const uint8_t* const* data_shards,
     return CodecStatus::Ok;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CodecStatus Regime0DirectGF256::encode_prevalidated(const uint8_t* const* data_u8,
                                                     const void* const* /*data_vp*/,
                                                     uint8_t* const* par_u8,
@@ -1758,6 +1766,7 @@ CodecStatus Regime0DirectGF256::encode_prevalidated(const uint8_t* const* data_u
     return CodecStatus::Ok;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
                                        const uint8_t* erased_mask,
                                        size_t shard_bytes,
@@ -1857,6 +1866,7 @@ CodecStatus Regime0DirectGF256::decode(uint8_t* const* shards,
     return exec_repair_main(shards, erased_mask, shard_bytes, workspace, pool, mode);
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_main(uint8_t* const* shards,
                                                                   const uint8_t* erased_mask,
                                                                   size_t shard_bytes,
@@ -1960,6 +1970,7 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_main(uint8_t* const
     return exec_repair_gen(shards, shard_bytes, pool, mode, &ws_s, ed, sd, ep, sp);
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_r6(uint8_t* const* shards,
                                                                 const uint8_t* erased_mask,
                                                                 size_t shard_bytes,
@@ -2138,6 +2149,7 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_r6(uint8_t* const* 
     }
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_gen(uint8_t* const* shards,
                                                                  size_t shard_bytes,
                                                                  PinnedThreadPool* pool,
@@ -2408,6 +2420,7 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::build_repair_gen_merged_mat(
     return CodecStatus::Ok;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_gen_merged(uint8_t* const* shards,
                                                                         size_t shard_bytes,
                                                                         PinnedThreadPool* pool,
@@ -2444,6 +2457,7 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_gen_merged(uint8_t*
     return CodecStatus::Ok;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_gen_schur(uint8_t* const* shards,
                                                                        size_t shard_bytes,
                                                                        PinnedThreadPool* pool,
@@ -2567,6 +2581,7 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF256::exec_repair_gen_schur(uint8_t* 
     return CodecStatus::Ok;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE void Regime0DirectGF256::exec_repair_gen_schur_2p(uint8_t* const* shards,
                                                                    size_t shard_bytes,
                                                                    PinnedThreadPool* pool,
@@ -2620,6 +2635,7 @@ CHEETAH_NOINLINE void Regime0DirectGF256::exec_repair_gen_schur_2p(uint8_t* cons
     }
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE void Regime0DirectGF256::exec_repair_gen_par(uint8_t* const* shards,
                                                               size_t shard_bytes,
                                                               PinnedThreadPool* pool,
@@ -2689,6 +2705,7 @@ ShardECWireDescriptor Regime0DirectGF256::describe_shard_ec() const noexcept {
     return d;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
                                              const void* const* recovery_data,
                                              size_t shard_bytes,
@@ -3019,6 +3036,7 @@ CodecStatus Regime0DirectGF256::verify_fused(const void* const* original_data,
     return CodecStatus::Ok;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CodecStatus Regime0DirectGF256::encode_slice_zero_null(const void* const* data_shards,
                                                        size_t byte_offset,
                                                        uint8_t* const* parity_out,
@@ -3226,6 +3244,7 @@ size_t Regime0DirectGF65536::verify_workspace_bytes(size_t shard_bytes) const no
     return lay.total_bytes();
 }
 
+CHEETAH_R0_ALIGN64_FN
 CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
                                          uint8_t* const* parity_shards,
                                          size_t shard_bytes,
@@ -3280,6 +3299,7 @@ CodecStatus Regime0DirectGF65536::encode(const uint8_t* const* data_shards,
     return CodecStatus::Ok;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CodecStatus Regime0DirectGF65536::encode_prevalidated(const uint8_t* const* data_u8,
                                                       const void* const* /*data_vp*/,
                                                       uint8_t* const* par_u8,
@@ -3331,6 +3351,7 @@ CodecStatus Regime0DirectGF65536::encode_prevalidated(const uint8_t* const* data
     return CodecStatus::Ok;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
                                          const uint8_t* erased_mask,
                                          size_t shard_bytes,
@@ -3340,6 +3361,7 @@ CodecStatus Regime0DirectGF65536::decode(uint8_t* const* shards,
     return exec_repair_main(shards, erased_mask, shard_bytes, workspace, pool, mode);
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE CodecStatus Regime0DirectGF65536::exec_repair_main(uint8_t* const* shards,
                                                                     const uint8_t* erased_mask,
                                                                     size_t shard_bytes,
@@ -3437,6 +3459,7 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF65536::exec_repair_main(uint8_t* con
     return exec_repair_gen(shards, shard_bytes, pool, mode, &ws_s, ed, sd, ep, sp);
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE CodecStatus Regime0DirectGF65536::exec_repair_gen(uint8_t* const* shards,
                                                                    size_t shard_bytes,
                                                                    PinnedThreadPool* pool,
@@ -3618,6 +3641,7 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF65536::exec_repair_gen(uint8_t* cons
     return CodecStatus::Ok;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE CodecStatus Regime0DirectGF65536::exec_repair_gen_schur(uint8_t* const* shards,
                                                                          size_t shard_bytes,
                                                                          PinnedThreadPool* pool,
@@ -3739,6 +3763,7 @@ CHEETAH_NOINLINE CodecStatus Regime0DirectGF65536::exec_repair_gen_schur(uint8_t
     return CodecStatus::Ok;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE void Regime0DirectGF65536::exec_repair_gen_schur_2p(uint8_t* const* shards,
                                                                      size_t shard_bytes,
                                                                      PinnedThreadPool* pool,
@@ -3793,6 +3818,7 @@ CHEETAH_NOINLINE void Regime0DirectGF65536::exec_repair_gen_schur_2p(uint8_t* co
     }
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE void Regime0DirectGF65536::exec_repair_gen_par(uint8_t* const* shards,
                                                                 size_t shard_bytes,
                                                                 PinnedThreadPool* pool,
@@ -3862,6 +3888,7 @@ ShardECWireDescriptor Regime0DirectGF65536::describe_shard_ec() const noexcept {
     return d;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
                                                const void* const* recovery_data,
                                                size_t shard_bytes,
@@ -4126,6 +4153,7 @@ CodecStatus Regime0DirectGF65536::verify_fused(const void* const* original_data,
     return CodecStatus::Ok;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CodecStatus Regime0DirectGF65536::encode_slice_zero_null(const void* const* data_shards,
                                                          size_t byte_offset,
                                                          uint8_t* const* parity_out,
@@ -4524,6 +4552,7 @@ CodecStatus Regime0RepairAccess::prepare_gf256(const IErasureCodec* codec,
     return CodecStatus::Ok;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
                                                const void* /*ctx*/,
                                                const PreparedRepairPlan& plan,
@@ -4744,6 +4773,7 @@ CodecStatus Regime0RepairAccess::execute_gf256(const IErasureCodec* codec,
     return execute_gf256_par(self, pay, plan, shards, shard_bytes, pool);
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE CodecStatus Regime0RepairAccess::execute_gf256_par(
     const Regime0DirectGF256* self,
     const void* pay_ptr,
@@ -5057,6 +5087,7 @@ CodecStatus Regime0RepairAccess::prepare_gf65536(const IErasureCodec* codec,
     return CodecStatus::Ok;
 }
 
+CHEETAH_R0_ALIGN64_FN
 CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
                                                  const void* /*ctx*/,
                                                  const PreparedRepairPlan& plan,
@@ -5442,6 +5473,7 @@ CodecStatus Regime0RepairAccess::execute_gf65536(const IErasureCodec* codec,
     return execute_gf65536_par(self, pay, plan, shards, shard_bytes, pool);
 }
 
+CHEETAH_R0_ALIGN64_FN
 CHEETAH_NOINLINE CodecStatus Regime0RepairAccess::execute_gf65536_par(
     const Regime0DirectGF65536* self,
     const void* pay_ptr,

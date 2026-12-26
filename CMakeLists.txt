@@ -1703,9 +1703,6 @@ if(BUILD_SHARED_LIBS)
         target_link_options(cheetah PRIVATE
             "SHELL:-Xlinker -exported_symbols_list -Xlinker \"${_cheetah_exp_file}\""
         )
-        if(NOT _cheetah_pgo_active)
-            target_link_options(cheetah PRIVATE "-Wl,-dead_strip")
-        endif()
         set_property(TARGET cheetah APPEND PROPERTY LINK_DEPENDS "${_cheetah_exp_file}")
     elseif(UNIX)
         set(_cheetah_ver_file "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cheetah.map")
@@ -1713,9 +1710,6 @@ if(BUILD_SHARED_LIBS)
             "SHELL:-Xlinker --version-script=\"${_cheetah_ver_file}\""
             "-Wl,--exclude-libs,ALL"
         )
-        if(NOT _cheetah_pgo_active)
-            target_link_options(cheetah PRIVATE "-Wl,--gc-sections")
-        endif()
         set_property(TARGET cheetah APPEND PROPERTY LINK_DEPENDS "${_cheetah_ver_file}")
     elseif(MINGW)
         target_link_options(cheetah PRIVATE "-Wl,--exclude-libs,ALL")
@@ -1756,8 +1750,6 @@ else()
             -fno-exceptions
             ${_cheetah_no_rtti_flags}
             -fno-lto
-            -ffunction-sections
-            -fdata-sections
             $<$<CONFIG:Release>:-O3>
             $<$<CONFIG:RelWithDebInfo>:-O3>
     )
@@ -1865,18 +1857,9 @@ if(CHEETAH_BUILD_CLI)
         target_compile_options(cheetah_cli PRIVATE
             ${CHEETAH_WARN_FLAGS}
             ${CHEETAH_X86_BASELINE_TARGET_FLAGS}
-            -ffunction-sections
-            -fdata-sections
             $<$<CONFIG:Release>:-O3>
             $<$<CONFIG:RelWithDebInfo>:-O3>
         )
-        if(NOT _cheetah_pgo_active)
-            if(APPLE)
-                target_link_options(cheetah_cli PRIVATE "-Wl,-dead_strip")
-            elseif(UNIX)
-                target_link_options(cheetah_cli PRIVATE "-Wl,--gc-sections")
-            endif()
-        endif()
     endif()
 endif()
 
