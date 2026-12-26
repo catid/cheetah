@@ -2459,7 +2459,9 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scratch_bytes(const CheetahPlan* plan,
     }
 
     size_t max_ws = 0u;
+    bool any_supported = false;
     if ((op_mask & (CHEETAH_OP_ENCODE | CHEETAH_OP_RECOVER)) != 0u) {
+        any_supported = true;
         size_t req = 0u;
         if (shard_bytes == plan->hint_buffer_bytes_cached && plan->hint_ws_valid) {
             req = plan->hint_req_ws_cached;
@@ -2480,9 +2482,13 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scratch_bytes(const CheetahPlan* plan,
         if (!cheetah_core::shard_ec::layout_verify_workspace(
                 plan->codec.get(), plan->original_count, R, shard_bytes, v_ws)) {
             const ShardECWireDescriptor desc = plan->codec->describe_shard_ec();
-            return desc.supports_verify ? CHEETAH_INVALID_SIZE : CHEETAH_UNSUPPORTED;
+            if (desc.supports_verify) {
+                return CHEETAH_INVALID_SIZE;
+            }
+        } else {
+            any_supported = true;
+            if (v_ws > max_ws) max_ws = v_ws;
         }
-        if (v_ws > max_ws) max_ws = v_ws;
     }
 
     if ((op_mask & (CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT)) != 0u) {
@@ -2492,34 +2498,33 @@ CHEETAH_EXPORT CheetahResult cheetah_plan_scratch_bytes(const CheetahPlan* plan,
             const ShardECWireDescriptor desc = plan->codec->describe_shard_ec();
             const bool corr_sup = desc.supports_correct && !desc.is_midrate_full &&
                                   !desc.has_gl8_conj && desc.use_standard_cantor;
-            if (!corr_sup) {
-                if ((op_mask & ~(CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT)) == 0u) {
-                    return CHEETAH_UNSUPPORTED;
-                }
-            } else {
+            if (corr_sup) {
                 return CHEETAH_INVALID_SIZE;
             }
-        } else if (c_ws > max_ws) {
-            max_ws = c_ws;
+        } else {
+            any_supported = true;
+            if (c_ws > max_ws) max_ws = c_ws;
         }
     }
 
-    if ((op_mask & CHEETAH_OP_UPDATE) != 0u && max_updates > 0u) {
-        size_t u_ws = 0u;
-        if (!cheetah_plan_update_workspace_bytes(plan, shard_bytes, max_updates, u_ws)) {
-            const ShardECWireDescriptor desc = plan->codec->describe_shard_ec();
-            const bool upd_sup = desc.family != ShardECFamily::Unsupported && !desc.is_midrate_full &&
-                                 !desc.has_gl8_conj && desc.use_standard_cantor;
-            if (!upd_sup) {
-                if (op_mask == CHEETAH_OP_UPDATE) {
-                    return CHEETAH_UNSUPPORTED;
+    if ((op_mask & CHEETAH_OP_UPDATE) != 0u) {
+        const ShardECWireDescriptor desc = plan->codec->describe_shard_ec();
+        const bool upd_sup = desc.family != ShardECFamily::Unsupported && !desc.is_midrate_full &&
+                             !desc.has_gl8_conj && desc.use_standard_cantor;
+        if (upd_sup) {
+            any_supported = true;
+            if (max_updates > 0u) {
+                size_t u_ws = 0u;
+                if (!cheetah_plan_update_workspace_bytes(plan, shard_bytes, max_updates, u_ws)) {
+                    return CHEETAH_INVALID_SIZE;
                 }
-            } else {
-                return CHEETAH_INVALID_SIZE;
+                if (u_ws > max_ws) max_ws = u_ws;
             }
-        } else if (u_ws > max_ws) {
-            max_ws = u_ws;
         }
+    }
+
+    if (!any_supported) {
+        return CHEETAH_UNSUPPORTED;
     }
 
     *out_bytes = max_ws;

@@ -2345,3 +2345,54 @@ def test_scrub_tagless_auto_heal_prevalidated_and_stub_parity():
     )
     assert rep_ci.error_indices == (3,) and rep_ci.num_erasures == 1
     assert [bytes(x) for x in cor_bufs] == all_orig
+
+    # 5. R6 regressions: partial-heal UncorrectableError.report, PREVALIDATED overlap guard,
+    #    non-pow2 block_bytes=192, R==0/flags precedence, and clean PyErr on stripe_id/block_bytes overflow!
+    for bad_sid in (-1, 1 << 64):
+        with pytest.raises(cheetah.InvalidArgumentError) as exc_info:
+            plan.witness_generate(bad_sid, all_orig, block_bytes=blk)
+        assert exc_info.value.code == cheetah.Result.INVALID_ARGUMENT
+    for bad_blk in (-1, 1 << 64, 192):
+        with pytest.raises(cheetah.InvalidArgumentError) as exc_info:
+            plan.witness_generate(1, [b"\x00" * 384] * 9, block_bytes=bad_blk)
+        assert exc_info.value.code == cheetah.Result.INVALID_SIZE
+
+    with cheetah.Plan(4, 0) as p_r0:
+        with pytest.raises(cheetah.UnsupportedError):
+            p_r0.witness_generate(1, all_orig[:4], block_bytes=192)
+        with pytest.raises(cheetah.UnsupportedError):
+            p_r0.scrub_extents(1, [bytearray(x) for x in all_orig[:4]], block_bytes=192)
+        with pytest.raises(cheetah.InvalidArgumentError) as exc_info:
+            p_r0.scrub_extents(1, [bytearray(x) for x in all_orig[:4]], flags=0x80, block_bytes=192)
+        assert exc_info.value.code == cheetah.Result.INVALID_ARGUMENT
+
+    shared_slab = bytearray(s * 2)
+    ov_bufs = [memoryview(shared_slab)[0:s], memoryview(shared_slab)[s // 2 : s // 2 + s]] + [
+        bytearray(x) for x in all_orig[2:]
+    ]
+    with pytest.raises(cheetah.InvalidArgumentError):
+        plan.recover_into(
+            ov_bufs,
+            [i < 2 for i in range(9)],
+            flags=cheetah.RecoverFlags.ALL | cheetah.RecoverFlags.PREVALIDATED,
+        )
+    with pytest.raises(cheetah.InvalidArgumentError):
+        plan.correct_into(
+            ov_bufs,
+            [i == 0 for i in range(9)],
+            flags=cheetah.CorrectFlags.ALL | cheetah.CorrectFlags.PREVALIDATED,
+        )
+
+    part_sh = [bytearray(x) for x in all_orig]
+    part_tags = bytearray(tags_raw)
+    for j in range(4):
+        part_sh[j][0] ^= 0xFF  # LBA 0: 4 > R=3 corruptions -> uncorrectable
+    part_sh[5][blk] ^= 0x5A    # LBA 1: healable data rot
+    part_tags[(6 * (s // blk) + 1) * 16] ^= 0xA5  # LBA 1 shard 6: healable tag rot
+    with pytest.raises(cheetah.UncorrectableError) as uncorr_exc:
+        plan.scrub_extents(0x3456, part_sh, part_tags, block_bytes=blk)
+    assert uncorr_exc.value.report is not None
+    assert uncorr_exc.value.report.uncorrectable_blocks == 1
+    assert uncorr_exc.value.report.blocks_healed == 1
+    assert uncorr_exc.value.report.tags_regenerated == 1
+    assert bytes(part_sh[5][blk : 2 * blk]) == all_orig[5][blk : 2 * blk]

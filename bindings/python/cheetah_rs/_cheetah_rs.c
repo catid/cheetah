@@ -96,7 +96,8 @@ static PyObject* exc_type_for_result(CheetahResult rc) {
     }
 }
 
-static void raise_cheetah_error(CheetahResult rc, const char* detail) {
+static void raise_cheetah_error_with_raw_report(CheetahResult rc, const char* detail, PyObject* raw_report) {
+    PyErr_Clear();
     if (rc == CHEETAH_OUT_OF_MEMORY) {
         PyErr_NoMemory();
         return;
@@ -131,8 +132,24 @@ static void raise_cheetah_error(CheetahResult rc, const char* detail) {
         return;
     }
     Py_DECREF(code_obj);
+    if (rc == CHEETAH_UNCORRECTABLE) {
+        if (PyObject_SetAttrString(err, "report", Py_None) < 0) {
+            Py_DECREF(err);
+            return;
+        }
+        if (raw_report != NULL) {
+            if (PyObject_SetAttrString(err, "_raw_report", raw_report) < 0) {
+                Py_DECREF(err);
+                return;
+            }
+        }
+    }
     PyErr_SetObject(exc_cls, err);
     Py_DECREF(err);
+}
+
+static void raise_cheetah_error(CheetahResult rc, const char* detail) {
+    raise_cheetah_error_with_raw_report(rc, detail, NULL);
 }
 
 /* ============================================================================
@@ -2572,7 +2589,7 @@ static PyObject* Plan_recover_into(PlanObject* self, PyObject* const* args, Py_s
     if (ensure_not_forked_before_c(self) != 0) goto cleanup;
 
     Py_BEGIN_ALLOW_THREADS
-    rc = cheetah_plan_recover(raw_plan, shard_bytes, ptrs, erased, flags, ws.ptr, ws.size);
+    rc = cheetah_plan_recover(raw_plan, shard_bytes, ptrs, erased, (flags & ~CHEETAH_FLAG_PREVALIDATED), ws.ptr, ws.size);
     Py_END_ALLOW_THREADS
 
     if (rc != CHEETAH_SUCCESS) {
@@ -2714,7 +2731,7 @@ static PyObject* Plan_recover_bytes(PlanObject* self, PyObject* const* args, Py_
     if (ensure_not_forked_before_c(self) != 0) goto cleanup;
     const uint32_t flags = recover_all ? CHEETAH_RECOVER_ALL : CHEETAH_RECOVER_DATA_ONLY;
     Py_BEGIN_ALLOW_THREADS
-    rc = cheetah_plan_recover(raw_plan, shard_bytes, ptrs, erased, flags, ws.ptr, ws.size);
+    rc = cheetah_plan_recover(raw_plan, shard_bytes, ptrs, erased, (flags & ~CHEETAH_FLAG_PREVALIDATED), ws.ptr, ws.size);
     Py_END_ALLOW_THREADS
 
     if (rc != CHEETAH_SUCCESS) {
@@ -3038,7 +3055,7 @@ static PyObject* Plan_correct_into(PlanObject* self, PyObject* const* args, Py_s
     rep.max_locations = max_loc;
 
     Py_BEGIN_ALLOW_THREADS
-    rc = cheetah_plan_correct(raw_plan, shard_bytes, ptrs, erased, flags, &rep, ws.ptr, ws.size);
+    rc = cheetah_plan_correct(raw_plan, shard_bytes, ptrs, erased, (flags & ~CHEETAH_FLAG_PREVALIDATED), &rep, ws.ptr, ws.size);
     Py_END_ALLOW_THREADS
 
     if (rc != CHEETAH_SUCCESS) {
@@ -3217,7 +3234,7 @@ static PyObject* Plan_correct_bytes(PlanObject* self, PyObject* const* args, Py_
     rep.max_locations = max_loc;
 
     Py_BEGIN_ALLOW_THREADS
-    rc = cheetah_plan_correct(raw_plan, shard_bytes, ptrs, erased, flags, &rep, ws.ptr, ws.size);
+    rc = cheetah_plan_correct(raw_plan, shard_bytes, ptrs, erased, (flags & ~CHEETAH_FLAG_PREVALIDATED), &rep, ws.ptr, ws.size);
     Py_END_ALLOW_THREADS
 
     if (rc != CHEETAH_SUCCESS) {
@@ -3660,6 +3677,7 @@ static int parse_u64_strict(PyObject* obj, uint64_t* out, const char* name) {
     unsigned long long v = PyLong_AsUnsignedLongLong(idx);
     Py_DECREF(idx);
     if (v == (unsigned long long)-1 && PyErr_Occurred()) {
+        PyErr_Clear();
         raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "stripe_id must be in [0, 2^64 - 1]");
         return -1;
     }
@@ -3681,6 +3699,7 @@ static int parse_scrub_block_bytes(PyObject* obj, size_t* out) {
     size_t v = PyLong_AsSize_t(idx);
     Py_DECREF(idx);
     if (v == (size_t)-1 && PyErr_Occurred()) {
+        PyErr_Clear();
         raise_cheetah_error(CHEETAH_INVALID_SIZE, "invalid block_bytes");
         return -1;
     }
@@ -3688,11 +3707,12 @@ static int parse_scrub_block_bytes(PyObject* obj, size_t* out) {
     return 0;
 }
 
-static int compute_scrub_tag_bytes(uint32_t N, size_t shard_bytes, size_t block_bytes, size_t* out_tag_bytes) {
+static int compute_scrub_tag_bytes(uint32_t N, size_t granularity, size_t shard_bytes, size_t block_bytes, size_t* out_tag_bytes) {
     const size_t eff_blk = (block_bytes == 0u) ? CHEETAH_SCRUB_DEFAULT_BLOCK_BYTES : block_bytes;
     if (shard_bytes == 0u || eff_blk < CHEETAH_SCRUB_MIN_BLOCK_BYTES ||
-        eff_blk > CHEETAH_SCRUB_MAX_BLOCK_BYTES || (eff_blk & 63u) != 0u ||
-        (shard_bytes % eff_blk) != 0u) {
+        eff_blk > CHEETAH_SCRUB_MAX_BLOCK_BYTES || (eff_blk & (eff_blk - 1u)) != 0u ||
+        (granularity > 1u && (eff_blk % granularity) != 0u) ||
+        eff_blk > shard_bytes || (shard_bytes % eff_blk) != 0u) {
         raise_cheetah_error(CHEETAH_INVALID_SIZE, "invalid shard_bytes / block_bytes for scrub");
         return -1;
     }
@@ -3807,8 +3827,12 @@ static PyObject* Plan_witness_generate(PlanObject* self, PyObject* const* args, 
         ptrs[i] = views[i].buf;
     }
 
+    if (self->r == 0u) {
+        raise_cheetah_error(CHEETAH_UNSUPPORTED, "scrub/witness operation requires r > 0");
+        goto cleanup;
+    }
     size_t tag_bytes = 0u;
-    if (compute_scrub_tag_bytes(N, shard_bytes, block_bytes, &tag_bytes) != 0) goto cleanup;
+    if (compute_scrub_tag_bytes(N, self->granularity, shard_bytes, block_bytes, &tag_bytes) != 0) goto cleanup;
 
     CheetahWitness128* tag_ptr = NULL;
     if (out_tags_obj != NULL && out_tags_obj != Py_None) {
@@ -3872,6 +3896,12 @@ static PyObject* Plan_scrub_extents(PlanObject* self, PyObject* const* args, Py_
             return NULL;
         }
     }
+    const uint32_t allowed_scrub_flags =
+        CHEETAH_SCRUB_VERIFY_ONLY | CHEETAH_SCRUB_DATA_ONLY | CHEETAH_SCRUB_ALLOW_UNVERIFIED_R_PROMOTION;
+    if ((flags & ~allowed_scrub_flags) != 0u) {
+        raise_cheetah_error(CHEETAH_INVALID_ARGUMENT, "invalid scrub flags");
+        return NULL;
+    }
     PyObject* shards_obj = vals[1];
     PyObject* tags_obj = vals[2];
     PyObject* ws_obj = vals[5];
@@ -3925,8 +3955,12 @@ static PyObject* Plan_scrub_extents(PlanObject* self, PyObject* const* args, Py_
         ptrs[i] = views[i].buf;
     }
 
+    if (self->r == 0u) {
+        raise_cheetah_error(CHEETAH_UNSUPPORTED, "scrub/witness operation requires r > 0");
+        goto cleanup;
+    }
     size_t tag_bytes = 0u;
-    if (compute_scrub_tag_bytes(N, shard_bytes, block_bytes, &tag_bytes) != 0) goto cleanup;
+    if (compute_scrub_tag_bytes(N, self->granularity, shard_bytes, block_bytes, &tag_bytes) != 0) goto cleanup;
 
     CheetahWitness128* tag_ptr = NULL;
     if (tags_obj != NULL && tags_obj != Py_None) {
@@ -3955,20 +3989,26 @@ static PyObject* Plan_scrub_extents(PlanObject* self, PyObject* const* args, Py_
     rc = cheetah_plan_scrub_extents(raw_plan, stripe_id, shard_bytes, block_bytes,
                                     ptrs, tag_ptr, flags, &rep, ws.ptr, ws.size);
     Py_END_ALLOW_THREADS
+    PyObject* rep_tup = Py_BuildValue("(nnnnnKKII)",
+                                      (Py_ssize_t)rep.blocks_total,
+                                      (Py_ssize_t)rep.blocks_verified_clean,
+                                      (Py_ssize_t)rep.blocks_healed,
+                                      (Py_ssize_t)rep.tags_regenerated,
+                                      (Py_ssize_t)rep.uncorrectable_blocks,
+                                      (unsigned long long)rep.bytes_rewritten,
+                                      (unsigned long long)rep.culprit_shard_mask_lo,
+                                      (unsigned int)rep.culprit_shard_count,
+                                      (unsigned int)rep.witness_mode);
+    if (rep_tup == NULL) goto cleanup;
     if (rc != CHEETAH_SUCCESS) {
-        raise_cheetah_error(rc, "cheetah_plan_scrub_extents failed");
+        raise_cheetah_error_with_raw_report(
+            rc,
+            "cheetah_plan_scrub_extents failed",
+            (rc == CHEETAH_UNCORRECTABLE) ? rep_tup : NULL);
+        Py_DECREF(rep_tup);
         goto cleanup;
     }
-    ret = Py_BuildValue("(nnnnnKKII)",
-                        (Py_ssize_t)rep.blocks_total,
-                        (Py_ssize_t)rep.blocks_verified_clean,
-                        (Py_ssize_t)rep.blocks_healed,
-                        (Py_ssize_t)rep.tags_regenerated,
-                        (Py_ssize_t)rep.uncorrectable_blocks,
-                        (unsigned long long)rep.bytes_rewritten,
-                        (unsigned long long)rep.culprit_shard_mask_lo,
-                        (unsigned int)rep.culprit_shard_count,
-                        (unsigned int)rep.witness_mode);
+    ret = rep_tup;
 
 cleanup:
     if (has_tag_view) PyBuffer_Release(&tag_view);

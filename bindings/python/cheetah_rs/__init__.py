@@ -805,11 +805,31 @@ class Plan:
         """
         if isinstance(shards, _NON_SEQ_UPDATE_TYPES):
             raise _invalid_arg_error("shards must be a sequence of buffers")
-        tot, clean, healed, regen, uncorr, rewritten, mask_lo, c_cnt, w_mode = (
-            self._plan.scrub_extents(
+        try:
+            raw_rep = self._plan.scrub_extents(
                 stripe_id, shards, tags_inout, block_bytes, int(flags), _unwrap_ws(workspace)
             )
-        )
+        except UncorrectableError as exc:
+            raw_err_rep = getattr(exc, "_raw_report", None)
+            if raw_err_rep is not None:
+                etot, eclean, ehealed, eregen, euncorr, erew, emask, eccnt, ewmode = raw_err_rep
+                exc.report = ScrubReport(
+                    blocks_total=int(etot),
+                    blocks_verified_clean=int(eclean),
+                    blocks_healed=int(ehealed),
+                    tags_regenerated=int(eregen),
+                    uncorrectable_blocks=int(euncorr),
+                    bytes_rewritten=int(erew),
+                    culprit_shard_mask_lo=int(emask),
+                    culprit_shard_count=int(eccnt),
+                    witness_mode=int(ewmode),
+                )
+                try:
+                    delattr(exc, "_raw_report")
+                except AttributeError:
+                    pass
+            raise
+        tot, clean, healed, regen, uncorr, rewritten, mask_lo, c_cnt, w_mode = raw_rep
         return ScrubReport(
             blocks_total=int(tot),
             blocks_verified_clean=int(clean),

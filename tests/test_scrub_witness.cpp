@@ -875,6 +875,69 @@ int main() {
     test_ch_bug_03_mode_a_matching_bitflips();
     test_ch_bug_04_report_buckets_and_data_only_parity_rot();
     test_ch_bug_07_08_09_11_12_p2_regressions();
+    {
+        // R6 regressions: C++20 R==0/flags precedence, non-pow2 block_bytes=192, N>64 Scratch stage_const,
+        // range-descriptor overlap attacks, and const-range CHEETAH_SCRUB_VERIFY_ONLY overload!
+        cheetah::Plan p_r0;
+        SCRUB_CHECK(cheetah::Plan::create(4u, 0u, p_r0) == CHEETAH_SUCCESS);
+        cheetah::Scratch sc_r0;
+        SCRUB_CHECK(sc_r0.ensure_for(p_r0, 128u, CHEETAH_OP_ENCODE) == CHEETAH_SUCCESS);
+        alignas(64) uint8_t r0_buf[4 * 128]{};
+        std::span<uint8_t> r0_mut[4] = {
+            {r0_buf + 0, 128}, {r0_buf + 128, 128}, {r0_buf + 256, 128}, {r0_buf + 384, 128}
+        };
+        std::span<const uint8_t> r0_cst[4] = {r0_mut[0], r0_mut[1], r0_mut[2], r0_mut[3]};
+        SCRUB_CHECK(p_r0.witness_generate(1ULL, 128u, 192u, r0_cst, {}, sc_r0) == CHEETAH_UNSUPPORTED);
+        SCRUB_CHECK(p_r0.scrub_extents(1ULL, 128u, 192u, r0_mut, {}, sc_r0, 0u) == CHEETAH_UNSUPPORTED);
+        SCRUB_CHECK(p_r0.scrub_extents(1ULL, 128u, 192u, r0_mut, {}, sc_r0, 0x80u) == CHEETAH_INVALID_ARGUMENT);
+        size_t r0_ws = 99u;
+        SCRUB_CHECK(cheetah_plan_scratch_bytes(
+                        p_r0.handle(), 128u, CHEETAH_OP_LOCATE | CHEETAH_OP_CORRECT | CHEETAH_OP_VERIFY, 0u, &r0_ws) ==
+                        CHEETAH_UNSUPPORTED &&
+                    r0_ws == 0u);
+
+        cheetah::Plan p68;
+        SCRUB_CHECK(cheetah::Plan::create(64u, 4u, p68) == CHEETAH_SUCCESS);
+        cheetah::Scratch sc_enc;
+        SCRUB_CHECK(sc_enc.ensure_for(p68, 384u, CHEETAH_OP_ENCODE) == CHEETAH_SUCCESS);
+        std::vector<uint8_t> slab(68u * 384u, 0x5Au);
+        std::vector<std::span<const uint8_t>> orig64(64), all68_c(68), all68_c384(68);
+        std::vector<std::span<uint8_t>> rec4(4), all68_m(68);
+        for (size_t i = 0; i < 64; ++i) orig64[i] = {slab.data() + i * 384u, 128u};
+        for (size_t r = 0; r < 4; ++r) rec4[r] = {slab.data() + (64u + r) * 384u, 128u};
+        SCRUB_CHECK(p68.encode(128u, orig64, rec4, sc_enc) == CHEETAH_SUCCESS);
+        for (size_t i = 0; i < 68; ++i) {
+            all68_m[i] = {slab.data() + i * 384u, 128u};
+            all68_c[i] = all68_m[i];
+            all68_c384[i] = {slab.data() + i * 384u, 384u};
+        }
+        std::vector<cheetah::Witness128> tags(68u * 2u);
+        SCRUB_CHECK(p68.witness_generate(9ULL, 384u, 192u, all68_c384, tags, sc_enc) == CHEETAH_INVALID_SIZE);
+        SCRUB_CHECK(p68.witness_generate(9ULL, 128u, 64u, all68_c, tags, sc_enc) == CHEETAH_SUCCESS);
+
+        auto* aliased_out_tags = reinterpret_cast<cheetah::Witness128*>(all68_c.data());
+        const auto saved0 = all68_c[0];
+        SCRUB_CHECK(p68.witness_generate(9ULL, 64u, 64u, all68_c, {aliased_out_tags, 68u}, sc_enc) ==
+                    CHEETAH_INVALID_ARGUMENT);
+        SCRUB_CHECK(all68_c[0].data() == saved0.data() && all68_c[0].size() == saved0.size());
+
+        cheetah::Scratch sc_scrub;
+        SCRUB_CHECK(sc_scrub.ensure_for_scrub(p68, 128u, 64u) == CHEETAH_SUCCESS);
+        cheetah::ScrubReport srep{};
+        SCRUB_CHECK(p68.scrub_extents(9ULL, 128u, 64u, all68_c,
+                                      std::span<const cheetah::Witness128>(tags),
+                                      sc_scrub, CHEETAH_SCRUB_VERIFY_ONLY, &srep) == CHEETAH_SUCCESS);
+        SCRUB_CHECK(srep.blocks_verified_clean == 2u && srep.uncorrectable_blocks == 0u);
+        SCRUB_CHECK(p68.scrub_extents(9ULL, 128u, 64u, all68_c,
+                                      std::span<const cheetah::Witness128>(tags),
+                                      sc_scrub, 0u, &srep) == CHEETAH_INVALID_ARGUMENT);
+
+        auto* aliased_mut_tags = reinterpret_cast<cheetah::Witness128*>(all68_m.data());
+        SCRUB_CHECK(p68.scrub_extents(9ULL, 64u, 64u, all68_m, {aliased_mut_tags, 68u}, sc_scrub, 0u, &srep) ==
+                    CHEETAH_INVALID_ARGUMENT);
+        SCRUB_CHECK(all68_m[0].data() == saved0.data());
+        std::printf("[PASS] R6: C++20 scrub/witness descriptor-overlap guard, non-pow2 block cap, N>64 Scratch & const VERIFY_ONLY\n");
+    }
 
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
     for (uint32_t nt : {1u, 4u}) {

@@ -1166,15 +1166,19 @@ impl Plan {
     #[inline]
     #[allow(clippy::manual_is_multiple_of)]
     fn validate_scrub_blocks(&self, shard_bytes: usize, block_bytes: usize) -> Result<usize, Error> {
+        if self.recovery_count() == 0 {
+            return Err(Error::Unsupported);
+        }
         self.validate_shard_len(shard_bytes)?;
         let eff_blk = if block_bytes == 0 {
             SCRUB_DEFAULT_BLOCK_BYTES
         } else {
             block_bytes
         };
-        if eff_blk < SCRUB_MIN_BLOCK_BYTES
-            || eff_blk > SCRUB_MAX_BLOCK_BYTES
-            || (eff_blk & 63) != 0
+        if !(SCRUB_MIN_BLOCK_BYTES..=SCRUB_MAX_BLOCK_BYTES).contains(&eff_blk)
+            || !eff_blk.is_power_of_two()
+            || (self.gran > 1 && (eff_blk % self.gran) != 0)
+            || eff_blk > shard_bytes
             || (shard_bytes % eff_blk) != 0
         {
             return Err(Error::InvalidSize);
@@ -1267,6 +1271,7 @@ impl Plan {
     }
 
     /// Like [`Plan::scrub_extents`], populating `out_report` even when returning `Err(Error::Uncorrectable)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn scrub_extents_with_report<S: AsMut<[u8]>>(
         &self,
         stripe_id: u64,
@@ -1277,6 +1282,11 @@ impl Plan {
         out_report: &mut ScrubReport,
         scratch: &mut Scratch,
     ) -> Result<(), Error> {
+        const ALLOWED_SCRUB_FLAGS: u32 =
+            SCRUB_VERIFY_ONLY | SCRUB_DATA_ONLY | SCRUB_ALLOW_UNVERIFIED_R_PROMOTION;
+        if (flags & !ALLOWED_SCRUB_FLAGS) != 0 {
+            return Err(Error::InvalidArgument);
+        }
         let n = self.total_count() as usize;
         if shards.len() != n {
             return Err(Error::InvalidCounts);
@@ -3263,8 +3273,8 @@ mod tests {
 
         // 1. Tagless Mode B (None tags): |S| = 2 <= R - 1 parity-verified suspect promotion
         let mut shards_b = orig.clone();
-        shards_b[1][0 * blk + 9] ^= 0x11;
-        shards_b[4][1 * blk + 21] ^= 0x22;
+        shards_b[1][9] ^= 0x11;
+        shards_b[4][blk + 21] ^= 0x22;
         shards_b[1][2 * blk + 33] ^= 0x44;
         shards_b[4][2 * blk + 65] ^= 0x88;
 
@@ -3287,8 +3297,8 @@ mod tests {
 
         // 2. Tagless Mode B boundary |S| == R = 3 requires SCRUB_ALLOW_UNVERIFIED_R_PROMOTION
         let mut shards_b3 = orig.clone();
-        shards_b3[0][0 * blk + 5] ^= 0x10;
-        shards_b3[2][1 * blk + 5] ^= 0x20;
+        shards_b3[0][5] ^= 0x10;
+        shards_b3[2][blk + 5] ^= 0x20;
         shards_b3[5][2 * blk + 5] ^= 0x40;
         shards_b3[0][3 * blk + 5] ^= 0x81;
         shards_b3[2][3 * blk + 6] ^= 0x82;
@@ -3311,8 +3321,8 @@ mod tests {
         assert_eq!(fail_rep.uncorrectable_blocks, 1);
 
         let mut shards_b3 = orig.clone();
-        shards_b3[0][0 * blk + 5] ^= 0x10;
-        shards_b3[2][1 * blk + 5] ^= 0x20;
+        shards_b3[0][5] ^= 0x10;
+        shards_b3[2][blk + 5] ^= 0x20;
         shards_b3[5][2 * blk + 5] ^= 0x40;
         shards_b3[0][3 * blk + 5] ^= 0x81;
         shards_b3[2][3 * blk + 6] ^= 0x82;
@@ -3335,9 +3345,9 @@ mod tests {
         plan.witness_generate(0xBBBB, blk, &orig, &mut tags, &mut scratch).unwrap();
         let orig_tags = tags.clone();
         let mut shards_a = orig.clone();
-        shards_a[0][1 * blk + 3] ^= 0x3C;
-        shards_a[3][1 * blk + 7] ^= 0xC3;
-        shards_a[8][1 * blk + 11] ^= 0xFF;
+        shards_a[0][blk + 3] ^= 0x3C;
+        shards_a[3][blk + 7] ^= 0xC3;
+        shards_a[8][blk + 11] ^= 0xFF;
 
         let rep_data = plan
             .scrub_extents(0xBBBB, blk, &mut shards_a, Some(&mut tags), SCRUB_DATA_ONLY, &mut scratch)
@@ -3377,5 +3387,31 @@ mod tests {
         assert_eq!(loc_rep.num_erasures, 1);
         assert_eq!(loc_rep.error_indices, &[2]);
         assert_eq!(shards_cor, orig);
+
+        // 5. R6 regressions: non-power-of-two block_bytes = 192 & R == 0 / invalid scrub flags precedence!
+        let mut s384 = vec![vec![0u8; 384]; n];
+        let mut t18 = vec![Witness128::default(); n * 2];
+        assert_eq!(
+            plan.witness_generate(1, 192, &s384, &mut t18, &mut scratch),
+            Err(Error::InvalidSize)
+        );
+        assert_eq!(
+            plan.scrub_extents(1, 192, &mut s384, None, 0x80, &mut scratch),
+            Err(Error::InvalidArgument)
+        );
+        let plan_r0 = Plan::new(4, 0).unwrap();
+        let mut s_r0 = vec![vec![0u8; 384]; 4];
+        assert_eq!(
+            plan_r0.witness_generate(1, 192, &s_r0, &mut [], &mut scratch),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            plan_r0.scrub_extents(1, 192, &mut s_r0, None, SCRUB_DEFAULT, &mut scratch),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            plan_r0.scrub_extents(1, 192, &mut s_r0, None, 0x80, &mut scratch),
+            Err(Error::InvalidArgument)
+        );
     }
 }

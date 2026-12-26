@@ -632,6 +632,69 @@ async function main() {
 
   runHostileWasmContractSuite(simdMod);
   runHostileWasmContractSuite(scalarMod);
+  for (const mod of [simdMod, scalarMod]) {
+    // R6 regressions: strict option/flag/stripeId/pow2 validation, partial-heal tag writeback & WASM-view detach/overlap!
+    for (const badOpt of [
+      { engine: NaN },
+      { engine: 1.5 },
+      { engine: -1 },
+      { engine: 2 ** 32 },
+      { cpuIsa: NaN },
+      { ntPolicy: -1 },
+    ]) {
+      assert.throws(() => mod.createStripe(4, 2, 128, badOpt), RangeError);
+    }
+    const st = mod.createStripe(4, 2, 384);
+    st.encode();
+    for (const badFlags of [NaN, -1, 1.5, 2 ** 32]) {
+      assert.throws(() => st.recover(badFlags), RangeError);
+      assert.throws(() => st.correct(badFlags), RangeError);
+      assert.throws(() => st.scrubScratchBytes(64, badFlags), RangeError);
+      assert.throws(() => st.scrubExtents(1n, null, badFlags, 64), RangeError);
+    }
+    assert.throws(() => st.witnessGenerate(1n, 192), RangeError);
+    assert.throws(() => st.witnessGenerate(-1n, 64), RangeError);
+    assert.throws(() => st.witnessGenerate(1n << 64n, 64), RangeError);
+    assert.throws(() => st.witnessGenerate(2 ** 53, 64), RangeError);
+    st.destroy();
+
+    const sp = mod.createStripe(4, 2, 128);
+    for (let i = 0; i < 4; i++) {
+      const v = sp.shardView(i);
+      for (let b = 0; b < 128; b++) v[b] = (i * 41 + b * 17 + 3) & 0xff;
+    }
+    sp.encode();
+    const goldTags = sp.witnessGenerate(0xfedcba9876543210n, 64);
+    // Reject tagsInOut aliasing internal session shard memory
+    assert.throws(() => sp.scrubExtents(0xfedcba9876543210n, mod.view(sp._shardsPtr, goldTags.byteLength), 0, 64), RangeError);
+    const workTags = new Uint8Array(goldTags);
+    sp.shardView(0)[0] ^= 0xff;
+    sp.shardView(1)[0] ^= 0xff;
+    sp.shardView(2)[0] ^= 0xff;
+    sp.shardView(3)[64] ^= 0x5a;
+    workTags[9 * 16] ^= 0xa5;
+    const rep = sp.scrubExtents(0xfedcba9876543210n, workTags, 0, 64);
+    assert.equal(rep.status, CHEETAH_RESULT.UNCORRECTABLE);
+    assert.equal(rep.blocksHealed, 1);
+    assert.equal(rep.tagsRegenerated, 1);
+    assert.deepEqual(workTags.subarray(9 * 16, 10 * 16), goldTags.subarray(9 * 16, 10 * 16));
+    sp.destroy();
+
+    const sg = mod.createStripe(4, 2, 65536);
+    for (let i = 0; i < 4; i++) sg.shardView(i).fill(i + 5);
+    sg.encode();
+    const tagsJs = sg.witnessGenerate(77n, 4096);
+    const tPtr = mod.allocAligned(tagsJs.byteLength);
+    const tView = mod.view(tPtr, tagsJs.byteLength);
+    tView.set(tagsJs);
+    sg.shardView(0)[0] ^= 0x22;
+    tView[16] ^= 0x88;
+    const repG = sg.scrubExtents(77n, tView, 0, 4096);
+    assert.equal(repG.status, CHEETAH_RESULT.SUCCESS);
+    assert.deepEqual(mod.view(tPtr, tagsJs.byteLength), tagsJs);
+    mod.freeAligned(tPtr);
+    sg.destroy();
+  }
   console.log("  [PASS] Hostile WASM contract suite (allocAligned/createStripe overflow, updateParity OOB/short, s>R numErasures, post-destroy UAF, enum parity)");
 
   const benches = [

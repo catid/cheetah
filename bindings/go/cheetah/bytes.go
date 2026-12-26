@@ -306,7 +306,7 @@ func (p *Plan) RecoverBytes(shards [][]byte, erased []bool, flags RecoverFlags, 
 		C.size_t(shardBytes),
 		(*unsafe.Pointer)(shRaw),
 		erRaw,
-		C.uint32_t(flags),
+		C.uint32_t(flags&^RecoverFlagPrevalidated),
 		wsPtr,
 		wsLen,
 	)
@@ -615,7 +615,7 @@ func (p *Plan) CorrectBytes(shards [][]byte, erased []bool, flags CorrectFlags, 
 		C.size_t(shardBytes),
 		(*unsafe.Pointer)(shRaw),
 		erArg,
-		C.uint32_t(flags),
+		C.uint32_t(flags&^CorrectFlagPrevalidated),
 		&sc.report,
 		wsPtr,
 		wsLen,
@@ -777,14 +777,14 @@ func (p *Plan) WitnessGenerateBytes(stripeID uint64, blockBytes int, shards [][]
 		return fmt.Errorf("shards len %d != %d: %w", len(shards), n, ErrInvalidCounts)
 	}
 	shardBytes := len(shards[0])
-	totalTags, err := p.validateScrubTotalTagsLocked(shardBytes, blockBytes)
-	if err != nil {
-		return err
-	}
 	for i := 1; i < n; i++ {
 		if len(shards[i]) != shardBytes {
 			return fmt.Errorf("shards[%d] len %d != %d: %w", i, len(shards[i]), shardBytes, ErrInvalidSize)
 		}
+	}
+	totalTags, err := p.validateScrubTotalTagsLocked(shardBytes, blockBytes)
+	if err != nil {
+		return err
 	}
 	if len(outTags) < totalTags {
 		return fmt.Errorf("outTags len %d < %d: %w", len(outTags), totalTags, ErrInvalidSize)
@@ -793,13 +793,15 @@ func (p *Plan) WitnessGenerateBytes(stripeID uint64, blockBytes int, shards [][]
 	if err != nil {
 		return err
 	}
-	var pin runtime.Pinner
-	defer pin.Unpin()
+	defer func() {
+		clear(shPtrs)
+		st.pin.Unpin()
+	}()
 	for i := 0; i < n; i++ {
-		shPtrs[i] = pinByteSlice(&pin, shards[i])
+		shPtrs[i] = pinByteSlice(&st.pin, shards[i])
 	}
 	tagPtr := (*C.CheetahWitness128)(unsafe.Pointer(unsafe.SliceData(outTags)))
-	pin.Pin(tagPtr)
+	st.pin.Pin(tagPtr)
 
 	rc := C.cheetah_plan_witness_generate(
 		p.state.raw,
@@ -832,19 +834,23 @@ func (p *Plan) ScrubExtentsBytes(stripeID uint64, blockBytes int, shards [][]byt
 	defer releaseScratch(st, isTemp)
 	defer runtime.KeepAlive(scratch)
 
+	const allowedScrubFlags = ScrubVerifyOnly | ScrubDataOnly | ScrubAllowUnverifiedRPromotion
+	if (flags &^ allowedScrubFlags) != 0 {
+		return ScrubReport{}, fmt.Errorf("invalid scrub flags 0x%x: %w", uint32(flags), ErrInvalidArgument)
+	}
 	n := int(p.state.k + p.state.r)
 	if len(shards) != n {
 		return ScrubReport{}, fmt.Errorf("shards len %d != %d: %w", len(shards), n, ErrInvalidCounts)
 	}
 	shardBytes := len(shards[0])
-	totalTags, err := p.validateScrubTotalTagsLocked(shardBytes, blockBytes)
-	if err != nil {
-		return ScrubReport{}, err
-	}
 	for i := 1; i < n; i++ {
 		if len(shards[i]) != shardBytes {
 			return ScrubReport{}, fmt.Errorf("shards[%d] len %d != %d: %w", i, len(shards[i]), shardBytes, ErrInvalidSize)
 		}
+	}
+	totalTags, err := p.validateScrubTotalTagsLocked(shardBytes, blockBytes)
+	if err != nil {
+		return ScrubReport{}, err
 	}
 	if tagsInOut != nil && len(tagsInOut) < totalTags {
 		return ScrubReport{}, fmt.Errorf("tagsInOut len %d < %d: %w", len(tagsInOut), totalTags, ErrInvalidSize)
@@ -865,15 +871,17 @@ func (p *Plan) ScrubExtentsBytes(stripeID uint64, blockBytes int, shards [][]byt
 	if err != nil {
 		return ScrubReport{}, err
 	}
-	var pin runtime.Pinner
-	defer pin.Unpin()
+	defer func() {
+		clear(shPtrs)
+		st.pin.Unpin()
+	}()
 	for i := 0; i < n; i++ {
-		shPtrs[i] = pinByteSlice(&pin, shards[i])
+		shPtrs[i] = pinByteSlice(&st.pin, shards[i])
 	}
 	var tagPtr *C.CheetahWitness128
 	if tagsInOut != nil {
 		tagPtr = (*C.CheetahWitness128)(unsafe.Pointer(unsafe.SliceData(tagsInOut)))
-		pin.Pin(tagPtr)
+		st.pin.Pin(tagPtr)
 	}
 	sc.scrub_report = C.CheetahScrubReport{}
 	rc := C.cheetah_plan_scrub_extents(

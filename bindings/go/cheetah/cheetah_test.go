@@ -981,4 +981,60 @@ func TestScrubTaglessAutoHealAndPrevalidated(t *testing.T) {
 			t.Fatalf("CorrectBytes(PREVALIDATED) shard %d mismatch", i)
 		}
 	}
+
+	// 5. R6 regressions: PREVALIDATED slice-overlap rejection, non-pow2 blockBytes=192, R==0/flags precedence,
+	//    and WitnessGenerateBytes/ScrubExtentsBytes Pinner C-slab cleanup across GC + Scratch reuse!
+	sharedSlab := make([]byte, s*2)
+	ovShards := cloneShards()
+	ovShards[0] = sharedSlab[0:s]
+	ovShards[1] = sharedSlab[s/2 : s/2+s]
+	ovErased := make([]bool, 9)
+	ovErased[0] = true
+	ovErased[1] = true
+	if err := p.RecoverBytes(ovShards, ovErased, cheetah.RecoverAll|cheetah.RecoverFlagPrevalidated, sc); !errors.Is(err, cheetah.ErrInvalidArgument) {
+		t.Fatalf("RecoverBytes(PREVALIDATED) overlapping slices err = %v, want ErrInvalidArgument", err)
+	}
+	ovErased[1] = false
+	if _, err := p.CorrectBytes(ovShards, ovErased, cheetah.CorrectAll|cheetah.CorrectFlagPrevalidated, sc); !errors.Is(err, cheetah.ErrInvalidArgument) {
+		t.Fatalf("CorrectBytes(PREVALIDATED) overlapping slices err = %v, want ErrInvalidArgument", err)
+	}
+
+	s384 := make([][]byte, 9)
+	for i := range s384 {
+		s384[i] = make([]byte, 384)
+	}
+	tags18 := make([]cheetah.Witness128, 18)
+	if err := p.WitnessGenerateBytes(1, 192, s384, tags18, sc); !errors.Is(err, cheetah.ErrInvalidSize) {
+		t.Fatalf("WitnessGenerateBytes(blockBytes=192) err = %v, want ErrInvalidSize", err)
+	}
+	if _, err := p.ScrubExtentsBytes(1, 192, s384, nil, cheetah.ScrubFlags(0x80), sc); !errors.Is(err, cheetah.ErrInvalidArgument) {
+		t.Fatalf("ScrubExtentsBytes(flags=0x80) err = %v, want ErrInvalidArgument", err)
+	}
+
+	pR0, err := cheetah.NewPlan(4, 0, nil)
+	if err != nil {
+		t.Fatalf("NewPlan(4,0): %v", err)
+	}
+	defer pR0.Close()
+	if _, err := pR0.ScrubScratchBytes(384, 192, 0); !errors.Is(err, cheetah.ErrUnsupported) {
+		t.Fatalf("R==0 ScrubScratchBytes err = %v, want ErrUnsupported", err)
+	}
+	if err := pR0.WitnessGenerateBytes(1, 192, s384[:4], nil, sc); !errors.Is(err, cheetah.ErrUnsupported) {
+		t.Fatalf("R==0 WitnessGenerateBytes err = %v, want ErrUnsupported", err)
+	}
+
+	// Exercise WitnessGenerateBytes + ScrubExtentsBytes -> runtime.GC() -> smaller-K EncodeBytes reusing sc!
+	tagsGo := make([]cheetah.Witness128, 9*(s/blk))
+	shClean := cloneShards()
+	if err := p.WitnessGenerateBytes(0x777, blk, shClean, tagsGo, sc); err != nil {
+		t.Fatalf("WitnessGenerateBytes: %v", err)
+	}
+	shClean[0][0] ^= 0x55
+	if _, err := p.ScrubExtentsBytes(0x777, blk, shClean, tagsGo, 0, sc); err != nil {
+		t.Fatalf("ScrubExtentsBytes: %v", err)
+	}
+	runtime.GC()
+	if err := pR0.EncodeBytes(s384[:4], nil, sc); err != nil {
+		t.Fatalf("pR0.EncodeBytes reusing sc after ScrubExtentsBytes + GC: %v", err)
+	}
 }
