@@ -1,0 +1,50 @@
+# Build directories
+build/
+build_*/
+out/
+cmake-build-*/
+
+# Compiled objects, archives, and binaries
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.lib
+*.exe
+*.out
+
+# IDE / Editor / OS artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Python caches and packaging
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+dist/
+*.egg-info/
+.eggs/
+wheelhouse/
+bindings/rust/target/
+bindings/rust/Cargo.lock
+bindings/rust/cheetah-sys/_csrc/
+bindings/python/_csrc/
+bindings/python/build/
+bindings/python/dist/
+bindings/python/*.egg-info/
+bindings/python/cheetah_rs/_cheetah_rs*.so
+bindings/python/cheetah_rs/_cheetah_rs*.pyd
+
+# Lean 4 / Palomar proof build artifacts
+proofs/**/.lake/
+
+bindings/rust/cheetah-sys/LICENSE
+bindings/rust/cheetah-ec/LICENSE

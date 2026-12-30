@@ -1,0 +1,12 @@
+prefix=@CHEETAH_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@CHEETAH_PC_LIBDIR@
+includedir=@CHEETAH_PC_INCLUDEDIR@
+
+Name: cheetah
+Description: High-throughput MDS Reed-Solomon erasure coding and shard-level error correction
+Version: @PROJECT_VERSION@
+URL: https://github.com/catid/cheetah
+Libs: -L${libdir} -lcheetah
+Libs.private: @CHEETAH_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}

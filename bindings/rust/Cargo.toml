@@ -1,0 +1,10 @@
+[workspace]
+members = ["cheetah-sys", "cheetah-ec"]
+resolver = "2"
+
+[workspace.package]
+version = "3.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+repository = "https://github.com/catid/cheetah"
+homepage = "https://purrfec.com"

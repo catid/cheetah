@@ -1,0 +1,19 @@
+{
+  "challenge_module": "Challenge",
+  "solution_module": "Solution",
+  "theorem_names": [
+    "SubBlockWitnessBounds.mds_subblock_witness_unique_recovery",
+    "SubBlockWitnessBounds.mds_tag_only_rot_zero_data_rewrite",
+    "SubBlockWitnessBounds.mds_singleton_over_radius_ambiguity",
+    "SubBlockWitnessBounds.cross_lba_promotion_soundness",
+    "SubBlockWitnessBounds.witness_radius_doubles_bdd_and_wear_bounds",
+    "SubBlockWitnessBounds.nonvacuous_parity_mds_witness_instantiation"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": true
+}
