@@ -108,6 +108,7 @@ These measurements on an AMD Ryzen Threadripper 9980X count original data protec
 | `192+64` | 64 KiB | 64 | Encode / burst recovery / repair four | 572.65 / 544.49 / 686.18 |
 | `256+64` | 64 KiB | 64 | Warm / cold encode | 426.5 / 130.43 |
 | `1,536+512` | 64 KiB | 64 | Repair four | 1,283.5 |
+| `4,032+64` | 4 KiB | 8 | Locate / correct 32 unknown errors | 127.68 / 100.69 |
 | `16,777,152+64` | 64 B | 63 | Encode | 156.7 |
 
 A single XOR delta on `1,000+64` with 4 KiB shards measured **60.4×** the rate of a full encode on one thread. Up to four updates with `R ≤ 64` need **0 B of caller scratch**. [See the measurements](docs/benchmark_tables.md#how-much-does-an-overwrite-cost).

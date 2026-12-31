@@ -26,7 +26,7 @@ Rotating through a large set of buffers brought the rates down to **24.55 and 42
 <details>
 <summary>How were the measurements collected?</summary>
 
-The host was an AMD Ryzen Threadripper 9980X with 64 physical Zen 5 cores, 128 hardware threads and eight chiplets with 32 MiB of L3 each. The build used GCC 13.3 with `-O3`. The main refresh pinned single-thread runs to CPU 3 and started multithreaded placement on CPUs 56–63. Wider runs spread across chiplets.
+The host was an AMD Ryzen Threadripper 9980X with 64 physical Zen 5 cores, 128 hardware threads and eight chiplets with 32 MiB of L3 each. The build used GCC 13.3 with `-O3`. Single-thread runs pinned to an isolated physical core (CPU 3 or CPU 62, with its SMT sibling idle) and eight-thread runs placed on one chiplet (CPUs 56–63). Wider runs spread across chiplets.
 
 The comparison harness used 64-byte-aligned buffers, warmup and median times from `CLOCK_MONOTONIC_RAW`. It took 3–9 samples, with at least 15 for short unbatched calls. All 1,206 rows in the [Leopard dataset](../results/vs_actual_leopard.csv) have `verified_all_5_patterns = 1`. The 282 Cheetah rows and the reference rows are separate runs.
 
@@ -127,6 +127,8 @@ A check reports whether all parity agrees. If a check fails and the bad indices 
 | `16,777,152+64` | 4 KiB | 123.48 | 80.09 | 75.16 | 74.96 | 73.05 |
 
 All rows above use 64 threads and AVX-512+GFNI. The last row also measured **72.87 GB/s** correcting 16 unknown errors. With 64 B shards, the clean check took **59.44×** the encode time. Measure the operation your application actually calls.
+
+On a `4,032+64` `PHILCH16` stripe with 4 KiB shards, locating and repairing 32 unknown errors (`2e = R`) ran at **23.15 and 21.52 GB/s** on one thread (`1.18×` encode time) and **127.68 and 100.69 GB/s** on eight threads. With 64 B shards on one thread, locating 32 unknown errors took **17.6 µs** on `960+64` and **37.0 µs** on `4,032+64`.
 
 These are whole-shard [error correction results](../results/shard_ec_benchmarks.csv). The [sub-block scrubber](USAGE.md#how-do-i-scrub-part-of-a-shard) has its own workspace and optional witness tags.
 
