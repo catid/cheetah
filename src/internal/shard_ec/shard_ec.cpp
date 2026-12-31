@@ -5628,6 +5628,20 @@ struct ShardECModel {
             return out_count == L;
         }
 
+        // Standard-Cantor PhiLCH16 (`5 <= L <= 32`, `256 <= n_par <= 4096`):
+        // Zero-setup Monic Subfield-Projection SIMD root locator (`A_lo(y) == 0 && A_hi(y) == 0`).
+        if (f.bits == 16u && !is_direct && f.alpha == kDefaultTowerAlpha &&
+            desc.use_standard_cantor && desc.gamma == 0u && !desc.has_gl8_conj &&
+            L >= 5u && L <= 32u &&
+            n_par >= 256u && n_par <= 4096u && (n_par & 255u) == 0u &&
+            fft.kt != nullptr && fft.kt->locate_roots_philch16 != nullptr) {
+            const int rc_p16 = locate_roots_philch16_subproj(
+                *fft.kt, arena, tilde_lam, L, inv_lc, erased_d, s_D, erased_p, s_P, out_slots, out_count);
+            if (rc_p16 >= 0) {
+                return rc_p16 != 0;
+            }
+        }
+
         // Tier 3b: Large L -> Input-pruned LCH-FFT in O(domain * log L), parallel across cosets!
         // Domain-aware crossover between scalar Coordinate-GCD (Tier 3c) and SIMD LCH-FFT (Tier 3b):
         //   - GF16 / small-GF32 (domain <= 65536):         Coord-GCD for L <= 64, SIMD FFT for L > 64
@@ -5861,6 +5875,55 @@ struct ShardECModel {
         // Tier 3c (R2-3B.5): Outlined so raw_roots[128] never sits on Tier 3b's stack frame.
         return locate_roots_tier3c(arena, tilde_lam, L, inv_lc, erased_d, s_D, erased_p, s_P,
                                    out_slots, out_count);
+    }
+
+    CHEETAH_NOINLINE int locate_roots_philch16_subproj(const ShardECKernelTable& kt,
+                                                       PolyArena& arena,
+                                                       PolySpan tilde_lam,
+                                                       uint32_t L,
+                                                       uint32_t inv_lc,
+                                                       const uint32_t* erased_d,
+                                                       uint32_t s_D,
+                                                       const uint32_t* erased_p,
+                                                       uint32_t s_P,
+                                                       uint32_t* out_slots,
+                                                       uint32_t& out_count) const noexcept {
+        uint16_t p_monic[33];
+        for (uint32_t j = 0u; j < L; ++j) {
+            const uint32_t c = arena.get(tilde_lam, j);
+            p_monic[j] = static_cast<uint16_t>((inv_lc == 1u) ? c : f.mul(c, inv_lc));
+        }
+        p_monic[L] = 1u;
+        uint32_t coords[32];
+        const uint32_t n_found =
+            kt.locate_roots_philch16(p_monic, L, n_par, coords);
+        if (n_found == ~uint32_t{0u}) {
+            return -1;
+        }
+        if (n_found != L) {
+            return 0;
+        }
+        auto is_erased = [&](uint32_t slot) noexcept -> bool {
+            if (slot < K) {
+                return std::binary_search(erased_d, erased_d + s_D, slot);
+            }
+            return std::binary_search(erased_p, erased_p + s_P, slot - K);
+        };
+        for (uint32_t i = 0u; i < L; ++i) {
+            uint32_t slot = 0u;
+            if (!coord_to_slot(coords[i], slot) || is_erased(slot)) {
+                return 0;
+            }
+            out_slots[i] = slot;
+        }
+        sort_u32_iterative(out_slots, L);
+        for (uint32_t i = 1u; i < L; ++i) {
+            if (out_slots[i] == out_slots[i - 1u]) {
+                return 0;
+            }
+        }
+        out_count = L;
+        return 1;
     }
 
     CHEETAH_NOINLINE bool locate_roots_tier3c(PolyArena& arena,

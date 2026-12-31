@@ -4802,6 +4802,395 @@ void test_v11_arbitrary_s_shard_ec_and_prepared_repair(CheetahCpuIsa isa, Pinned
     }
 }
 
+void test_philch16_subfield_proj_locator(CheetahCpuIsa isa, PinnedThreadPool* pool) {
+    // Collect all live ShardECKernelTables compiled on this target.
+    struct KtItem {
+        const char* label;
+        const ShardECKernelTable* kt;
+        bool is_gfni;
+    };
+    std::vector<KtItem> kts;
+    const ShardECKernelTable& scalar_kt = get_shard_ec_kernels_scalar();
+    // Pure Scalar keeps `locate_roots_philch16 == nullptr` (0 scalar bloat/regression).
+    CHECK(scalar_kt.locate_roots_philch16 == nullptr);
+
+#if defined(__wasm__) && (defined(CHEETAH_HAS_WASM_SIMD128) || defined(__wasm_simd128__))
+    kts.push_back({"WASM_SIMD128", &get_shard_ec_kernels_wasm_simd128(), false});
+#endif
+
+#if defined(CHEETAH_HAS_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    if (host_supports_isa(CHEETAH_ISA_SSSE3)) {
+        kts.push_back({"SSSE3", &get_shard_ec_kernels_ssse3(), false});
+    }
+    if (host_supports_isa(CHEETAH_ISA_AVX2)) {
+        kts.push_back({"AVX2", &get_shard_ec_kernels_avx2(), false});
+    }
+    if (host_supports_isa(CHEETAH_ISA_AVX2_GFNI)) {
+        kts.push_back({"AVX2_GFNI", &get_shard_ec_kernels_gfni(), true});
+    }
+# if defined(CHEETAH_HAS_AVX512_PORTABLE)
+    if (host_supports_isa(CHEETAH_ISA_AVX512)) {
+        kts.push_back({"AVX512", &get_shard_ec_kernels_avx512(), false});
+    }
+# endif
+# if defined(CHEETAH_HAS_AVX512_GFNI)
+    if (host_supports_isa(CHEETAH_ISA_AVX512_GFNI)) {
+        kts.push_back({"AVX512_GFNI", &get_shard_ec_kernels_avx512_gfni(), true});
+    }
+# endif
+#endif
+#if (defined(CHEETAH_HAS_NEON) || defined(CHEETAH_SWIFTPM_BUILD)) && (defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64))
+    if (host_supports_isa(CHEETAH_ISA_NEON)) {
+        kts.push_back({"NEON_ARMV80", &get_shard_ec_kernels_neon_armv80(), false});
+        kts.push_back({"NEON", &get_shard_ec_kernels_neon(), false});
+    }
+    if (host_supports_isa(CHEETAH_ISA_NEON_SHA3)) {
+        kts.push_back({"NEON_SHA3", &get_shard_ec_kernels(static_cast<uint32_t>(CHEETAH_ISA_NEON_SHA3)), false});
+    }
+    if (host_supports_isa(CHEETAH_ISA_SVE2)) {
+        kts.push_back({"SVE2", &get_shard_ec_kernels(static_cast<uint32_t>(CHEETAH_ISA_SVE2)), false});
+    }
+#endif
+
+    auto cb8_pt = [](uint32_t idx) noexcept -> uint8_t {
+        uint8_t x = 0u;
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            if (((idx >> b) & 1u) != 0u) x ^= kCantor8[b];
+        }
+        return x;
+    };
+    auto cantor16_pt = [&](uint32_t coord) noexcept -> uint16_t {
+        return static_cast<uint16_t>(cb8_pt(coord & 0xFFu)) |
+               (static_cast<uint16_t>(cb8_pt((coord >> 8u) & 0xFFu)) << 8u);
+    };
+    auto poly_mul_linear = [](uint16_t* p, uint32_t cur_deg, uint16_t root) noexcept {
+        p[cur_deg + 1u] = p[cur_deg];
+        for (uint32_t j = cur_deg; j > 0u; --j) {
+            p[j] = static_cast<uint16_t>(
+                p[j - 1u] ^ tower_mul(p[j], root, kDefaultTowerAlpha));
+        }
+        p[0] = tower_mul(p[0], root, kDefaultTowerAlpha);
+    };
+    auto poly_mul_quad = [](uint16_t* p, uint32_t cur_deg, uint16_t c1, uint16_t c0) noexcept {
+        uint16_t out[40]{};
+        for (uint32_t j = 0u; j <= cur_deg; ++j) {
+            out[j + 2u] ^= p[j];
+            out[j + 1u] ^= tower_mul(p[j], c1, kDefaultTowerAlpha);
+            out[j] ^= tower_mul(p[j], c0, kDefaultTowerAlpha);
+        }
+        std::memcpy(p, out, static_cast<size_t>(cur_deg + 3u) * sizeof(uint16_t));
+    };
+
+    // Find a verified c1 in GF(2^8) outside {z1^2 ^ z1} so X^2 ^ X ^ (c1 << 8) is
+    // provably irreducible over GF(2^16) = GF(2^8)[u] / (u^2 + u + 0x20).
+    uint8_t as_img[256]{};
+    for (uint32_t z1 = 0u; z1 < 256u; ++z1) {
+        const uint8_t b = static_cast<uint8_t>(z1);
+        as_img[gf256_mul(b, b) ^ b] = 1u;
+    }
+    uint16_t irr_q0 = 0u, irr_q1 = 0u;
+    for (uint32_t c1 = 1u; c1 < 256u; ++c1) {
+        if (as_img[c1] == 0u) {
+            if (irr_q0 == 0u) irr_q0 = static_cast<uint16_t>(c1 << 8u);
+            else { irr_q1 = static_cast<uint16_t>(c1 << 8u); break; }
+        }
+    }
+    CHECK(irr_q0 != 0u && irr_q1 != 0u && irr_q0 != irr_q1);
+
+    // Find a verified non-cube `non_cube16` in GF(2^16)^* so (X^3 ^ non_cube16) has 0 roots
+    // in GF(2^16) (hence irreducible cubic over GF(2^16)).
+    std::vector<uint8_t> is_cube16(65536u, 0u);
+    for (uint32_t z = 0u; z < 65536u; ++z) {
+        const uint16_t z16 = static_cast<uint16_t>(z);
+        const uint16_t z3 = tower_mul(tower_square(z16, kDefaultTowerAlpha), z16, kDefaultTowerAlpha);
+        is_cube16[z3] = 1u;
+    }
+    uint16_t non_cube16 = 0u;
+    for (uint32_t g = 2u; g < 65536u; ++g) {
+        if (is_cube16[g] == 0u) { non_cube16 = static_cast<uint16_t>(g); break; }
+    }
+    CHECK(non_cube16 != 0u);
+
+    // 1. Direct whitebox verification of `locate_roots_philch16` across every live SIMD kernel table:
+    //    - All degrees deg = 5..32 across n_par in {256, 512, 1024, 2048, 4096}
+    //    - Guard & crossover-gate behavior
+    //    - Single-coset clusters, boundary coordinates, and low-byte projection collisions
+    //    - Invalid locators: duplicate roots, out-of-domain cosets, irreducible quadratic,
+    //      irreducible cubic, and rootless quartic factors.
+    for (const auto& item : kts) {
+        CHECK(item.kt != nullptr && item.kt->locate_roots_philch16 != nullptr);
+        uint16_t dummy_p[40]{};
+        dummy_p[5] = 1u;
+        uint32_t out_c[40]{};
+        CHECK(item.kt->locate_roots_philch16(dummy_p, 4u, 1024u, out_c) == ~uint32_t{0u});
+        CHECK(item.kt->locate_roots_philch16(dummy_p, 33u, 1024u, out_c) == ~uint32_t{0u});
+        CHECK(item.kt->locate_roots_philch16(dummy_p, 8u, 1001u, out_c) == ~uint32_t{0u});
+        CHECK(item.kt->locate_roots_philch16(dummy_p, 8u, 8192u, out_c) == ~uint32_t{0u});
+
+        uint64_t rng = 0x51BF1E1D16ULL;
+        const uint32_t n_pars[5] = {256u, 512u, 1024u, 2048u, 4096u};
+        for (uint32_t n_par : n_pars) {
+            for (uint32_t deg = 5u; deg <= 32u; ++deg) {
+                const bool expect_decline = (!item.is_gfni && n_par > 2048u && deg < 11u);
+
+                const int n_pats = under_sanitizer() ? 2 : 3;
+                for (int pat = 0; pat < n_pats; ++pat) {
+                    uint32_t want[32]{};
+                    for (uint32_t i = 0u; i < deg; ++i) {
+                        uint32_t c = 0u;
+                        if (pat == 0) {
+                            if (i == 0u) c = 0u;
+                            else if (i == 1u) c = n_par - 1u;
+                            else c = static_cast<uint32_t>(splitmix64_next(rng) % n_par);
+                        } else if (pat == 1) {
+                            const uint32_t coset = ((deg + n_par) % (n_par >> 8u));
+                            c = (coset << 8u) | static_cast<uint32_t>((i * 7u + 3u) & 0xFFu);
+                        } else {
+                            const uint32_t n_cos = n_par >> 8u;
+                            const uint32_t low_r =
+                                static_cast<uint32_t>((i / std::max<uint32_t>(1u, n_cos)) * 13u + 5u) & 0xFFu;
+                            const uint32_t coset = i % n_cos;
+                            c = (coset << 8u) | low_r;
+                        }
+                        while (std::find(want, want + i, c) != want + i) {
+                            c = (c + 1u) % n_par;
+                        }
+                        want[i] = c;
+                    }
+                    std::sort(want, want + deg);
+
+                    uint16_t p_monic[36]{};
+                    p_monic[0] = 1u;
+                    for (uint32_t i = 0u; i < deg; ++i) {
+                        poly_mul_linear(p_monic, i, cantor16_pt(want[i]));
+                    }
+                    CHECK(p_monic[deg] == 1u);
+
+                    uint32_t got[36]{};
+                    const uint32_t cnt =
+                        item.kt->locate_roots_philch16(p_monic, deg, n_par, got);
+                    if (expect_decline) {
+                        CHECK(cnt == ~uint32_t{0u});
+                        continue;
+                    }
+                    CHECK(cnt == deg);
+                    std::sort(got, got + cnt);
+                    CHECK(std::memcmp(got, want, deg * sizeof(uint32_t)) == 0);
+                }
+
+                if (expect_decline) continue;
+
+                // (a) Duplicate root: (X ^ r0)^2 * prod_{i=2}^{deg-1} (X ^ r_i)
+                {
+                    uint16_t p_dup[36]{};
+                    p_dup[0] = 1u;
+                    const uint16_t r0 = cantor16_pt(static_cast<uint32_t>(splitmix64_next(rng) % n_par));
+                    poly_mul_linear(p_dup, 0u, r0);
+                    poly_mul_linear(p_dup, 1u, r0);
+                    for (uint32_t i = 2u; i < deg; ++i) {
+                        const uint32_t ci = (i * 19u + 1u) % n_par;
+                        poly_mul_linear(p_dup, i, cantor16_pt(ci));
+                    }
+                    uint32_t got[36]{};
+                    const uint32_t cnt = item.kt->locate_roots_philch16(p_dup, deg, n_par, got);
+                    CHECK(cnt != ~uint32_t{0u} && cnt < deg);
+                }
+
+                // (b) Out-of-domain root in [n_par, 65536)
+                {
+                    uint16_t p_ood[36]{};
+                    p_ood[0] = 1u;
+                    const uint32_t bad_c = n_par + static_cast<uint32_t>(splitmix64_next(rng) % (65536u - n_par));
+                    poly_mul_linear(p_ood, 0u, cantor16_pt(bad_c));
+                    for (uint32_t i = 1u; i < deg; ++i) {
+                        poly_mul_linear(p_ood, i, cantor16_pt((i * 23u + 7u) % n_par));
+                    }
+                    uint32_t got[36]{};
+                    const uint32_t cnt = item.kt->locate_roots_philch16(p_ood, deg, n_par, got);
+                    CHECK(cnt != ~uint32_t{0u} && cnt < deg);
+                }
+
+                // (c) Irreducible quadratic factor over GF(2^16): (X^2 ^ X ^ irr_q0) * (deg - 2 valid roots)
+                {
+                    uint16_t p_irr2[36]{};
+                    p_irr2[0] = 1u;
+                    for (uint32_t i = 0u; i < deg - 2u; ++i) {
+                        poly_mul_linear(p_irr2, i, cantor16_pt((i * 17u + 3u) % n_par));
+                    }
+                    poly_mul_quad(p_irr2, deg - 2u, 1u, irr_q0);
+                    CHECK(p_irr2[deg] == 1u);
+                    uint32_t got[36]{};
+                    const uint32_t cnt = item.kt->locate_roots_philch16(p_irr2, deg, n_par, got);
+                    CHECK(cnt != ~uint32_t{0u} && cnt == deg - 2u);
+                }
+
+                // (d) Irreducible cubic factor over GF(2^16): (X^3 ^ non_cube16) * (deg - 3 valid roots)
+                {
+                    uint16_t p_irr3[36]{};
+                    p_irr3[0] = 1u;
+                    for (uint32_t i = 0u; i < deg - 3u; ++i) {
+                        poly_mul_linear(p_irr3, i, cantor16_pt((i * 29u + 11u) % n_par));
+                    }
+                    uint16_t out[40]{};
+                    for (uint32_t j = 0u; j <= deg - 3u; ++j) {
+                        out[j + 3u] ^= p_irr3[j];
+                        out[j] ^= tower_mul(p_irr3[j], non_cube16, kDefaultTowerAlpha);
+                    }
+                    CHECK(out[deg] == 1u);
+                    uint32_t got[36]{};
+                    const uint32_t cnt = item.kt->locate_roots_philch16(out, deg, n_par, got);
+                    CHECK(cnt != ~uint32_t{0u} && cnt == deg - 3u);
+                }
+
+                // (e) Rootless quartic factor over GF(2^16): (X^2 ^ X ^ irr_q0)(X^2 ^ X ^ irr_q1) * (deg - 4 valid roots)
+                {
+                    uint16_t p_irr4[40]{};
+                    p_irr4[0] = 1u;
+                    for (uint32_t i = 0u; i < deg - 4u; ++i) {
+                        poly_mul_linear(p_irr4, i, cantor16_pt((i * 31u + 2u) % n_par));
+                    }
+                    poly_mul_quad(p_irr4, deg - 4u, 1u, irr_q0);
+                    poly_mul_quad(p_irr4, deg - 2u, 1u, irr_q1);
+                    CHECK(p_irr4[deg] == 1u);
+                    uint32_t got[36]{};
+                    const uint32_t cnt = item.kt->locate_roots_philch16(p_irr4, deg, n_par, got);
+                    CHECK(cnt != ~uint32_t{0u} && cnt == deg - 4u);
+                }
+            }
+        }
+    }
+
+    // 2. End-to-end `execute_plan_correct` & `LOCATE_ONLY` sweep across ALL error counts
+    //    d = 1..65 on shortened N = 1001 (K = 871, R = 130, n_par = 1024, punctured gap [489, 512))
+    //    comparing host SIMD ISA vs SCALAR ground truth.
+    {
+        const uint32_t K = 871u;
+        const uint32_t R = 130u;
+        const uint32_t N = K + R;  // 1001 (shortened PhiLCH16)
+        const size_t S = 64u;
+        auto simd_codec = make_codec_for_family(ShardECFamily::PhiLCH16, K, R, true, isa);
+        auto scal_codec = make_codec_for_family(ShardECFamily::PhiLCH16, K, R, true, CHEETAH_ISA_SCALAR);
+
+        cheetah::AlignedBuffer orig_truth(static_cast<size_t>(K) * S);
+        cheetah::AlignedBuffer par_truth(static_cast<size_t>(R) * S);
+        fill_random_bytes(orig_truth.data(), orig_truth.size(), 0x1001D65ULL);
+        std::vector<const uint8_t*> ed(K);
+        std::vector<uint8_t*> ep(R);
+        for (uint32_t j = 0u; j < K; ++j) ed[j] = orig_truth.data() + static_cast<size_t>(j) * S;
+        for (uint32_t r = 0u; r < R; ++r) ep[r] = par_truth.data() + static_cast<size_t>(r) * S;
+        CodecWorkspace ews = make_workspace(*simd_codec, S, false, false);
+        CHECK(simd_codec->encode(ed.data(), ep.data(), S, ews, pool) == CodecStatus::Ok);
+
+        size_t ws_simd = 0u, ws_scal = 0u;
+        CHECK(layout_correct_workspace(simd_codec.get(), K, R, S, ws_simd));
+        CHECK(layout_correct_workspace(scal_codec.get(), K, R, S, ws_scal));
+        cheetah::AlignedBuffer wbuf_simd(ws_simd), wbuf_scal(ws_scal);
+
+        uint64_t rng = 0xBEEF1001ULL;
+        for (uint32_t d = 1u; d <= 65u; ++d) {
+            if (under_sanitizer() && d > 12u && d < 31u && (d & 3u) != 0u) continue;
+            if (under_sanitizer() && d > 34u && d < 64u && (d & 7u) != 0u) continue;
+
+            std::vector<uint32_t> bad_slots;
+            bad_slots.reserve(d);
+            for (uint32_t i = 0u; i < d; ++i) {
+                uint32_t s = 0u;
+                if (i == 0u) s = 0u;                          // bulk data 0
+                else if (i == 1u) s = K - 1u;                 // spillover data K-1 (870)
+                else if (i == 2u) s = K;                      // parity 0 (alpha == 0)
+                else if (i == 3u) s = N - 1u;                 // parity R-1 (1000)
+                else s = static_cast<uint32_t>(splitmix64_next(rng) % N);
+                while (std::find(bad_slots.begin(), bad_slots.end(), s) != bad_slots.end()) {
+                    s = (s + 1u) % N;
+                }
+                bad_slots.push_back(s);
+            }
+            std::sort(bad_slots.begin(), bad_slots.end());
+
+            auto run_one = [&](IErasureCodec* c, CheetahCpuIsa c_isa, uint8_t* ws_p, size_t ws_n,
+                               PinnedThreadPool* use_p, uint32_t flags) {
+                cheetah::AlignedBuffer ow(orig_truth.size()), pw(par_truth.size());
+                std::memcpy(ow.data(), orig_truth.data(), orig_truth.size());
+                std::memcpy(pw.data(), par_truth.data(), par_truth.size());
+                for (uint32_t idx = 0u; idx < d; ++idx) {
+                    const uint32_t s = bad_slots[idx];
+                    uint8_t* sh = (s < K) ? (ow.data() + static_cast<size_t>(s) * S)
+                                          : (pw.data() + static_cast<size_t>(s - K) * S);
+                    xor_pattern_bytes(sh, 0u, S, 0xD1000ULL + d * 128ULL + idx);
+                }
+                std::vector<void*> op(K), pp(R);
+                for (uint32_t j = 0u; j < K; ++j) op[j] = ow.data() + static_cast<size_t>(j) * S;
+                for (uint32_t r = 0u; r < R; ++r) pp[r] = pw.data() + static_cast<size_t>(r) * S;
+                std::vector<uint32_t> locs(R + 4u, 0xDEADBEEFu);
+                CheetahErrorReport rep{};
+                rep.max_locations = R + 4u;
+                rep.error_indices = locs.data();
+                const CheetahResult rc = execute_plan_correct(
+                    c, K, R, CHEETAH_ENGINE_AUTO, c_isa, S,
+                    op.data(), pp.data(), nullptr, nullptr,
+                    flags, &rep, ws_p, ws_n, use_p);
+                CHECK(rc == CHEETAH_SUCCESS);
+                CHECK(rep.num_errors == d && rep.num_erasures == 0u);
+                std::vector<uint32_t> got(locs.begin(), locs.begin() + d);
+                CHECK(got == bad_slots);
+                if (flags == CHEETAH_CORRECT_ALL) {
+                    CHECK(std::memcmp(ow.data(), orig_truth.data(), orig_truth.size()) == 0);
+                    CHECK(std::memcmp(pw.data(), par_truth.data(), par_truth.size()) == 0);
+                }
+            };
+
+            run_one(simd_codec.get(), isa, wbuf_simd.data(), ws_simd, pool, CHEETAH_CORRECT_ALL);
+            if (d == 5u || d == 11u || d == 16u || d == 32u || d == 33u || d == 65u) {
+                run_one(simd_codec.get(), isa, wbuf_simd.data(), ws_simd, nullptr, CHEETAH_CORRECT_LOCATE_ONLY);
+                run_one(scal_codec.get(), CHEETAH_ISA_SCALAR, wbuf_scal.data(), ws_scal, nullptr, CHEETAH_CORRECT_ALL);
+            }
+        }
+
+        // Mixed erasures (data + parity) + unlocated errors at L = 32 + 66-error atomic rejection.
+        {
+            const std::vector<uint32_t> er = {2u, 515u, K + 1u, K + 77u};
+            std::vector<CorruptionSpec> cs32;
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                uint32_t s = (i < 28u) ? (10u + i * 30u) : (K + 5u + (i - 28u) * 15u);
+                cs32.push_back({s, 0u, 0u, 0x7700ULL + i});
+            }
+            auto ok_mix = run_correct_case(simd_codec.get(), isa, S, er, cs32,
+                                           CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 64u, pool, 0x9911ULL);
+            CHECK(ok_mix.report.num_errors == 32u && ok_mix.report.num_erasures == 4u);
+
+            std::vector<CorruptionSpec> cs66;
+            for (uint32_t i = 0u; i < 66u; ++i) cs66.push_back({i * 15u, 0u, 0u, 0x8800ULL + i});
+            run_correct_case(simd_codec.get(), isa, S, {}, cs66,
+                             CHEETAH_CORRECT_ALL, false, CHEETAH_UNCORRECTABLE, 128u, pool, 0x9922ULL);
+        }
+    }
+
+    // 3. Multi-coset shapes exercising both GFNI and non-GFNI 4096-coset crossover gate (deg=8 vs deg=16).
+    {
+        const struct { uint32_t K; uint32_t R; uint32_t e; } extra_shapes[] = {
+            {480u,  32u,  11u},  // N = 512,  L = 11
+            {992u,  32u,  11u},  // N = 1024, L = 11
+            {960u,  64u,  32u},  // N = 1024, L = 32
+            {130u,  871u, 16u},  // N = 1001 LowRate shortened, L = 16
+            {4032u, 64u,   8u},  // N = 4096, L = 8  (crossover gate on non-GFNI, GFNI half-Horner on GFNI)
+            {4032u, 64u,  16u},  // N = 4096, L = 16 (Monic Subfield-Projection on all SIMD ISAs)
+        };
+        for (const auto& sh : extra_shapes) {
+            if (under_sanitizer() && sh.K > 2000u && sh.e == 16u) continue;
+            auto c = make_codec_for_family(ShardECFamily::PhiLCH16, sh.K, sh.R, true, isa);
+            std::vector<CorruptionSpec> cs;
+            const uint32_t N = sh.K + sh.R;
+            const uint32_t step = N / sh.e;
+            for (uint32_t i = 0u; i < sh.e; ++i) {
+                cs.push_back({(i * step + 3u) % N, 0u, 0u, 0xA500ULL + sh.K + i});
+            }
+            auto res = run_correct_case(c.get(), isa, 64u, {}, cs,
+                                        CHEETAH_CORRECT_ALL, true, CHEETAH_SUCCESS, 64u, pool, 0xB600ULL + sh.K);
+            CHECK(res.report.num_errors == sh.e);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4862,6 +5251,7 @@ int main(int argc, char** argv) {
     test_wave1_c4c_mode1_verify_widened_16mib(isa, &pool);
     test_wave4_ch_t1_residual_hazards(isa, &pool);
     test_v11_arbitrary_s_shard_ec_and_prepared_repair(isa, &pool);
+    test_philch16_subfield_proj_locator(isa, &pool);
 
     // Large-degree (> 256) non-echelon Collaborative IRS sparse raw-lane recovery (GF16 R=384, e_cnt=288
     // across 3 groups of 96 errors confined strictly to raw lanes 1, 2, 3 in a 512-lane tile)!

@@ -95,7 +95,7 @@ The [solver](../../src/internal/shard_ec/shard_ec.cpp) handles an all-zero seque
 
 At a partial checkpoint of length $`p`$, early acceptance requires $`0\lt 2L\lt p`$ and a successful recurrence check on the rest of the sequence. The ordinary correction budget is $`L\le\lfloor R'/2\rfloor`$.
 
-To turn the locator into indices, the decoder checks that it finds exactly $`L`$ distinct roots corresponding to transmitted, unerased shards. It can solve degrees one through four directly. For larger degrees it uses a small-domain scan, polynomial splitting or evaluation over cosets. [Root extraction](07b-shard-ec-solvers-and-roots-proofs.md) explains the choices.
+To turn the locator into indices, the decoder checks that it finds exactly $`L`$ distinct roots corresponding to transmitted, unerased shards. It can solve degrees one through four directly. For larger degrees it uses a small-domain scan, monic subfield projection across 256-point byte cosets, polynomial splitting or evaluation over cosets. [Root extraction](07b-shard-ec-solvers-and-roots-proofs.md) explains the choices.
 
 ## What if a projection hides an error?
 

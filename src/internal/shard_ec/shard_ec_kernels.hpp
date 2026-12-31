@@ -407,6 +407,16 @@ struct ShardECKernelTable {
                               size_t slice_bytes,
                               void* __restrict ws_shared,
                               void* __restrict ws_worker) noexcept = nullptr;
+
+    // Monic Subfield-Projection GF(2^16) root locator over standard Cantor PhiLCH16
+    // (`alpha == 0x20`, `5 <= deg <= 32`, `n_par in {256, 512, 1024, 2048, 4096}`,
+    // `p_monic[deg] == 1`). Writes up to `deg` distinct root coordinates `c in [0, n_par)`
+    // into `out_coords[0..deg-1]` and returns the count found (`0..deg`), `> deg` on
+    // early invalid-degree overflow, or `~0u` if declined by an ISA crossover gate.
+    uint32_t (*locate_roots_philch16)(const uint16_t* p_monic,
+                                      uint32_t deg,
+                                      uint32_t n_par,
+                                      uint32_t* out_coords) noexcept = nullptr;
 };
 
 // Per-ISA kernel table getters (implemented in isolated leaf TUs).

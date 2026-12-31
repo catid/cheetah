@@ -2722,6 +2722,203 @@ CHEETAH_NOINLINE void r2_bfly_gf16_gfni(uint8_t* __restrict lo,
     }
 }
 
+// ============================================================================
+// Monic Subfield-Projection PhiLCH16 Root Locator (strict VEX AVX2 + GFNI,
+// 704 B consteval .rodata, 0 ns setup, 0 B heap, 0 EVEX, 0 YMM spills)
+// ============================================================================
+
+struct Philch16GfniMaps {
+    alignas(64) uint8_t iso[256]{};
+    uint8_t r_cantor[256]{};
+    uint16_t coset_pw[16][6]{};
+
+    static constexpr uint8_t ce_mul8(uint8_t a, uint8_t b) noexcept {
+        uint8_t p = 0u;
+        for (int i = 0; i < 8; ++i) {
+            if (((b >> i) & 1u) != 0u) p = static_cast<uint8_t>(p ^ a);
+            a = static_cast<uint8_t>((a << 1u) ^ ((a & 0x80u) != 0u ? 0x1Du : 0u));
+        }
+        return p;
+    }
+
+    static constexpr uint8_t ce_cb8(int c) noexcept {
+        constexpr uint8_t beta[8] = {1u, 215u, 78u, 10u, 197u, 72u, 9u, 250u};
+        uint8_t x = 0u;
+        for (int i = 0; i < 8; ++i) {
+            if (((c >> i) & 1) != 0) x = static_cast<uint8_t>(x ^ beta[i]);
+        }
+        return x;
+    }
+
+    static constexpr uint16_t ce_mul16(uint16_t a, uint16_t b) noexcept {
+        const uint8_t al = static_cast<uint8_t>(a & 0xFFu);
+        const uint8_t ah = static_cast<uint8_t>(a >> 8u);
+        const uint8_t bl = static_cast<uint8_t>(b & 0xFFu);
+        const uint8_t bh = static_cast<uint8_t>(b >> 8u);
+        const uint8_t t = ce_mul8(al, bl);
+        const uint8_t h = ce_mul8(ah, bh);
+        return static_cast<uint16_t>(
+            static_cast<uint8_t>(t ^ ce_mul8(h, 0x20u)) |
+            (static_cast<uint16_t>(static_cast<uint8_t>(ce_mul8(al ^ ah, bl ^ bh) ^ t)) << 8u));
+    }
+
+    consteval Philch16GfniMaps() {
+        for (int c = 0; c < 256; ++c) {
+            uint8_t prod = 1u;
+            uint8_t v = 0u;
+            for (int i = 0; i < 8; ++i) {
+                if (((c >> i) & 1) != 0) v = static_cast<uint8_t>(v ^ prod);
+                prod = static_cast<uint8_t>(prod ^ static_cast<uint8_t>(prod << 1u));
+            }
+            iso[c] = v;
+            r_cantor[ce_cb8(c)] = static_cast<uint8_t>(c);
+        }
+        for (int k = 0; k < 16; ++k) {
+            coset_pw[k][0] = static_cast<uint16_t>(ce_cb8(k)) << 8u;
+            for (int i = 1; i < 6; ++i) {
+                coset_pw[k][i] = ce_mul16(coset_pw[k][i - 1], coset_pw[k][i - 1]);
+            }
+        }
+    }
+};
+
+static_assert(sizeof(Philch16GfniMaps) == 704u, "Philch16GfniMaps must be 704 bytes");
+alignas(64) static constexpr Philch16GfniMaps kPhilch16Maps{};
+
+static CHEETAH_FORCE_INLINE __m256i philch16_shift_step_gfni(__m256i v, uint32_t i) noexcept {
+    switch (i) {
+        case 0u: return _mm256_srli_epi16(v, 8);
+        case 1u: return _mm256_srli_epi32(v, 16);
+        case 2u: return _mm256_srli_epi64(v, 32);
+        case 3u: return _mm256_srli_si256(v, 8);
+        default: return _mm256_permute2x128_si256(v, v, 0x81);
+    }
+}
+
+CHEETAH_NOINLINE uint32_t locate_roots_philch16_gfni(
+    const uint16_t* p_monic,
+    uint32_t deg,
+    uint32_t n_par,
+    uint32_t* out_coords) noexcept {
+    if (deg < 5u || deg > 32u || n_par < 256u || n_par > 4096u || (n_par & 255u) != 0u) {
+        return ~uint32_t{0u};
+    }
+
+    alignas(32) uint8_t base_lo[32]{};
+    alignas(32) uint8_t base_hi[32]{};
+    for (uint32_t j = 0u; j < deg; ++j) {
+        base_lo[j] = static_cast<uint8_t>(p_monic[j] & 0xFFu);
+        base_hi[j] = static_cast<uint8_t>(p_monic[j] >> 8u);
+    }
+    if (deg < 32u) {
+        base_lo[deg] = 1u;
+    }
+
+    const __m128i mat_alpha20 = gf256_mulmat_128(0x20u);
+    const uint32_t n_cosets = n_par >> 8u;
+    uint32_t total = 0u;
+
+    for (uint32_t k = 0u; k < n_cosets; ++k) {
+        alignas(32) uint8_t a_lo[32];
+        alignas(32) uint8_t a_hi[32];
+        if (k == 0u) {
+            std::memcpy(a_lo, base_lo, 32u);
+            std::memcpy(a_hi, base_hi, 32u);
+        } else {
+            __m256i vlo = _mm256_load_si256(reinterpret_cast<const __m256i*>(base_lo));
+            __m256i vhi = _mm256_load_si256(reinterpret_cast<const __m256i*>(base_hi));
+            for (uint32_t i = 0u; i < 5u && (uint32_t{1u} << i) <= deg; ++i) {
+                const uint16_t c = kPhilch16Maps.coset_pw[k][i];
+                const uint8_t c0 = static_cast<uint8_t>(c & 0xFFu);
+                const uint8_t c1 = static_cast<uint8_t>(c >> 8u);
+                const uint8_t k1 = static_cast<uint8_t>(
+                    _mm_cvtsi128_si32(gf256_mul_m128(_mm_cvtsi32_si128(c1), mat_alpha20)));
+                const uint8_t k2 = static_cast<uint8_t>(c0 ^ c1);
+                const __m256i slo = philch16_shift_step_gfni(vlo, i);
+                const __m256i shi = philch16_shift_step_gfni(vhi, i);
+                const __m256i p1 = gf256_mul_m256(shi, gf256_mulmat_256(k1));
+                const __m256i p2 = gf256_mul_m256(_mm256_xor_si256(slo, shi), gf256_mulmat_256(k2));
+                if (c0 == 0u) {
+                    vlo = _mm256_xor_si256(vlo, p1);
+                    vhi = _mm256_xor_si256(vhi, p2);
+                } else {
+                    const __m256i p0 = gf256_mul_m256(slo, gf256_mulmat_256(c0));
+                    vlo = _mm256_xor_si256(vlo, _mm256_xor_si256(p0, p1));
+                    vhi = _mm256_xor_si256(vhi, _mm256_xor_si256(p0, p2));
+                }
+            }
+            _mm256_store_si256(reinterpret_cast<__m256i*>(a_lo), vlo);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(a_hi), vhi);
+            if (deg == 32u) {
+                const uint16_t c5 = kPhilch16Maps.coset_pw[k][5];
+                a_lo[0] ^= static_cast<uint8_t>(c5 & 0xFFu);
+                a_hi[0] ^= static_cast<uint8_t>(c5 >> 8u);
+            }
+        }
+
+        alignas(32) char iso_lo[32];
+        for (uint32_t j = 0u; j < deg; ++j) {
+            iso_lo[j] = static_cast<char>(kPhilch16Maps.iso[a_lo[j]]);
+        }
+
+        uint8_t hits_y[33];
+        uint32_t n_hits = 0u;
+        const __m256i z = _mm256_setzero_si256();
+
+        for (uint32_t half = 0u; half < 2u; ++half) {
+            const uint8_t* yp = kPhilch16Maps.iso + static_cast<size_t>(half) * 128u;
+            const __m256i yv0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(yp + 0u));
+            const __m256i yv1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(yp + 32u));
+            const __m256i yv2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(yp + 64u));
+            const __m256i yv3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(yp + 96u));
+            const __m256i cd1 = _mm256_set1_epi8(iso_lo[deg - 1u]);
+            __m256i lv0 = _mm256_xor_si256(yv0, cd1);
+            __m256i lv1 = _mm256_xor_si256(yv1, cd1);
+            __m256i lv2 = _mm256_xor_si256(yv2, cd1);
+            __m256i lv3 = _mm256_xor_si256(yv3, cd1);
+            for (int j = static_cast<int>(deg) - 2; j >= 0; --j) {
+                const __m256i cj = _mm256_set1_epi8(iso_lo[j]);
+                lv0 = _mm256_xor_si256(cj, _mm256_gf2p8mul_epi8(lv0, yv0));
+                lv1 = _mm256_xor_si256(cj, _mm256_gf2p8mul_epi8(lv1, yv1));
+                lv2 = _mm256_xor_si256(cj, _mm256_gf2p8mul_epi8(lv2, yv2));
+                lv3 = _mm256_xor_si256(cj, _mm256_gf2p8mul_epi8(lv3, yv3));
+            }
+            auto extract_hits = [&](__m256i v, uint32_t base) noexcept {
+                uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, z)));
+                while (mask != 0u) {
+                    if (n_hits <= deg) {
+                        hits_y[n_hits] = static_cast<uint8_t>(base + ctz32(mask));
+                    }
+                    ++n_hits;
+                    mask &= (mask - 1u);
+                }
+            };
+            const uint32_t b32 = half * 128u;
+            extract_hits(lv0, b32 + 0u);
+            extract_hits(lv1, b32 + 32u);
+            extract_hits(lv2, b32 + 64u);
+            extract_hits(lv3, b32 + 96u);
+        }
+        if (n_hits > deg) return deg + 1u;
+
+        for (uint32_t idx = 0u; idx < n_hits; ++idx) {
+            const uint8_t y = hits_y[idx];
+            const __m128i y_iso = _mm_set1_epi8(static_cast<char>(kPhilch16Maps.iso[y]));
+            __m128i v = _mm_cvtsi32_si128(static_cast<int>(kPhilch16Maps.iso[a_hi[deg - 1u]]));
+            for (int j = static_cast<int>(deg) - 2; j >= 0; --j) {
+                v = _mm_xor_si128(
+                    _mm_gf2p8mul_epi8(v, y_iso),
+                    _mm_cvtsi32_si128(static_cast<int>(kPhilch16Maps.iso[a_hi[j]])));
+            }
+            if ((_mm_cvtsi128_si32(v) & 0xFF) == 0) {
+                if (total >= deg) return deg + 1u;
+                out_coords[total++] = (k << 8u) | kPhilch16Maps.r_cantor[y];
+            }
+        }
+    }
+    return total;
+}
+
 static constexpr ShardECKernelTable kShardECGfniTable = {
     "AVX2+GFNI",
     &xor_and_or_reduce_gfni,
@@ -2767,6 +2964,9 @@ static constexpr ShardECKernelTable kShardECGfniTable = {
     &scale4_gf32_gfni,
     &r2_bfly_gf8_gfni,
     &r2_bfly_gf16_gfni,
+    nullptr,
+    nullptr,
+    &locate_roots_philch16_gfni,
 };
 
 CHEETAH_NOINLINE_COLD void scale_gf32_whi0_cold(

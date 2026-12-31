@@ -195,10 +195,31 @@ For degree $`L\ge5`$ the [root search](../../src/internal/shard_ec/shard_ec.cpp)
 | Situation | Search |
 | --- | --- |
 | $`N\le256`$ | Evaluate on the byte field and filter a 256-bit root mask when available, or use Horner evaluation at the transmitted points. |
+| Standard `PHILCH16` with $`5\le L\le32`$, $`256\le M\le4{,}096`$ | Shift the monic locator onto each 256-point byte coset, evaluate its monic byte projection across $`F_8`$, and filter hits on the $`u`$ component. |
 | Larger $`N`$ with $`L`$ up to the cutoff | Split factors by binary coordinate using polynomial GCDs. |
 | Larger $`N`$ above the cutoff | Convert to the LCH basis and evaluate on selected power-of-two cosets. |
 
 The cutoff is 128 for a 32-bit field with a domain larger than 65,536, and 64 otherwise. For `DIRECT` the domain here is the field. For a transform code it is the parent domain. The decoder needs exactly $`L`$ distinct results that map to transmitted, unerased indices.
+
+### How does subfield projection test a 256-point coset?
+
+In standard `PHILCH16` with parent domain $`M\le4{,}096`$, every coordinate $`c=256k+r`$ ($`0\le k\lt M/256`$, $`0\le r\lt256`$) maps to $`\omega_c=y+s_k`$, where $`y=\mathrm{cb}_8(r)\in F_8`$ and $`s_k=\mathrm{cb}_8(k)u`$. Applying binary Taylor shifts $`X\mapsto X+s_k`$ to the monic locator $`\Lambda`$ produces a shifted monic polynomial
+
+```math
+a(X)=\Lambda(X+s_k)=X^L+\sum_{j=0}^{L-1}(a_{j,0}+a_{j,1}u)X^j.
+```
+
+Because $`y^j\in F_8`$ for every $`y\in F_8`$ and $`\{1,u\}`$ is an $`F_8`$-basis of $`F_{16}`$, evaluating at $`y\in F_8`$ splits into two byte polynomials:
+
+```math
+a(y)=A_0(y)+uA_1(y)=0
+\iff
+A_0(y)=0\ \text{and}\ A_1(y)=0,
+\qquad
+A_0(Y)=Y^L+\sum_{j=0}^{L-1}a_{j,0}Y^j\in F_8[Y].
+```
+
+Since $`A_0`$ remains **monic of degree $`L`$** (never identically zero), at most $`L`$ elements $`y\in F_8`$ can satisfy $`A_0(y)=0`$ on any coset. SIMD kernels evaluate $`A_0`$ across all 256 bytes simultaneously—via GFNI Horner evaluation or normal-basis cyclotomic-orbit tables combined with singleton powers—and test $`A_1(y)=0`$ only on those $`\le L`$ candidates. On non-GFNI backends at $`M=4{,}096`$ and $`L\lt11`$, the search defers to coordinate splitting instead of scanning 16 cosets.
 
 ### How does one coordinate split a factor?
 

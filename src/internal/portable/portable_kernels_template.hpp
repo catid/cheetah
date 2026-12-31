@@ -107,6 +107,10 @@ struct pk_has_simd_gf8_mac_rmw<T, decltype((void)T::kHasSimdGf8MacRmw, void())> 
     static constexpr bool value = T::kHasSimdGf8MacRmw;
 };
 
+#if !defined(CHEETAH_PK_IMPL_SCALAR)
+#include "philch16_fed8_tables.hpp"
+#endif
+
 #if defined(CHEETAH_PK_IMPL_AVX512) || defined(CHEETAH_PK_IMPL_AVX2)
 // ============================================================================
 // NW-5 (EXP-3 / S2): Tower-Native sqrt(alpha)=0x2E 5-Const-Mul 7-Pt Toom-2.5
@@ -5972,6 +5976,13 @@ struct PortableKernelImpl {
         &sec_scale4_gf32,
         &sec_r2_bfly_gf8,
         &sec_r2_bfly_gf16,
+        nullptr,
+        nullptr,
+#if !defined(CHEETAH_PK_IMPL_SCALAR)
+        &philch16_locate_roots_fed8,
+#else
+        nullptr,
+#endif
     };
 
     static const cheetah_core::shard_ec::ShardECKernelTable& shard_ec_table() noexcept {
