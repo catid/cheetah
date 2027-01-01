@@ -100,8 +100,6 @@ public:
                                        CodecWorkspace& workspace,
                                        PinnedThreadPool* pool = nullptr) const override;
 
-    const NothrowVec<uint8_t>& parity_matrix() const noexcept { return parity_mat_; }
-
 private:
     friend struct Regime0RepairAccess;
     friend struct Regime0TestAccess;
@@ -256,7 +254,6 @@ public:
 
     uint8_t alpha() const noexcept { return alpha_; }
     bool planar_altmap() const noexcept { return planar_altmap_; }
-    const NothrowVec<uint16_t>& parity_matrix() const noexcept { return parity_mat_; }
 
 private:
     friend struct Regime0RepairAccess;

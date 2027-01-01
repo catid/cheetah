@@ -152,19 +152,6 @@ struct PreparedRepairPlan {
         return codec_ptr != nullptr && owner_codec == codec_ptr;
     }
 
-    bool matches_mask(const uint8_t* mask, uint32_t n) const noexcept {
-        if (!mask || n != desc.N || desc.erased_mask.size() != static_cast<size_t>(n)) {
-            return false;
-        }
-        for (uint32_t i = 0u; i < n; ++i) {
-            const uint8_t bit = (mask[i] != 0u) ? uint8_t{1u} : uint8_t{0u};
-            if (desc.erased_mask[i] != bit) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     const RepairPlanDescriptor& descriptor() const noexcept {
         return desc;
     }

@@ -543,15 +543,6 @@ struct Regime1GF256LCH::Impl {
         return gf256_mul(eval_s(j, x), b_inv[j]);
     }
 
-    CHEETAH_NOINLINE_NOVEC uint8_t normalizer_p(
-        uint32_t idx) const noexcept {
-        uint8_t res = 1;
-        for (uint32_t j = 0; j < 8 && idx != 0; ++j, idx >>= 1) {
-            if (idx & 1u) res = gf256_mul(res, b[j]);
-        }
-        return res;
-    }
-
     // Direct GFNI SIMD locator over subspace_pt[0..n_par-1] (0 heap allocations, ~25-50x faster than scalar FWHT!).
     void eval_locator_logs(
         const uint8_t* erased_parent, uint8_t* out_logs) const noexcept {

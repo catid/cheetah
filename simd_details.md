@@ -60,7 +60,7 @@ Cheetah represents field bytes modulo `0x11D`. The matrix above already includes
 
 The substitution `p(X) → p(X + 1)` interchanges the two polynomials. Applying it twice is the identity. The variable-product helper converts both operands, multiplies and converts back using the matrix `0xFFAACC88F0A0C080`. The public bytes stay in `0x11D` representation.
 
-See [the field derivation](docs/math/01b-cauchy-and-tower-proofs.md) and the `gf256_mul_dyn_256` and `gf256_mul_dyn_512` helpers in [gf256.hpp](src/internal/core/gf256.hpp).
+See [the field derivation](docs/math/01b-cauchy-and-tower-proofs.md) and the `tower_mul_dynamic_vec` implementation in [gf65536_tower.hpp](src/internal/core/gf65536_tower.hpp).
 
 </details>
 

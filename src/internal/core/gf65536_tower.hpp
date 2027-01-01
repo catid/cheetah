@@ -53,10 +53,6 @@ static inline constexpr uint8_t tower_hi(uint16_t a) noexcept {
     return static_cast<uint8_t>(a >> 8);
 }
 
-static inline constexpr uint16_t tower_add(uint16_t a, uint16_t b) noexcept {
-    return static_cast<uint16_t>(a ^ b);
-}
-
 // Relative norm N_{GF(2^16)/GF(2^8)}(a) = a * phi_8(a) = a0*(a0^a1) ^ alpha*a1^2 in GF(2^8).
 static inline constexpr uint8_t tower_norm(uint16_t a, uint8_t alpha) noexcept {
     const uint8_t a0 = tower_lo(a);

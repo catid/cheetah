@@ -698,11 +698,7 @@ struct Regime2BTowerLCH32::Impl {
         return pt0[idx & 255u] ^ pt1[(idx >> 8u) & 255u] ^ pt2[(idx >> 16u) & 255u];
     }
 
-    inline uint32_t subspace_point(uint32_t idx) const noexcept {
-        return (pt0[idx & 255u] ^ gamma) ^ pt1[(idx >> 8u) & 255u] ^ pt2[(idx >> 16u) & 255u];
-    }
-
-    // Exact s_j(subspace_point(idx)) in O(popcount(idx >> j)) XORs!
+    // Exact s_j(point(idx) ^ gamma) in O(popcount(idx >> j)) XORs!
     inline uint32_t eval_s_subspace(uint32_t j, uint32_t idx) const noexcept {
         if (j >= n_dim) return 0u;
         uint32_t acc = 0u;
@@ -9627,22 +9623,6 @@ struct Regime2BTowerLCH32::Impl {
         nw6_extend_monic_small(buf_l, mid, fL, g, tr.v, tmp_c);
         nw6_extend_monic_small(buf_r, r_cnt, fR, g, tr.v, tmp_c);
         for (uint32_t r = 0u; r < g; ++r) out[r] = gf_mul(buf_l[r], buf_r[r]);
-    }
-
-    CHEETAH_NOINLINE void nw6_recompute_children(const Nw6Tree& tr,
-                                                 const Nw6Node& nd,
-                                                 uint32_t* pl_g,
-                                                 uint32_t* pr_g) const noexcept {
-        const uint32_t g = nd.g();
-        const uint32_t mid = nd.e_cnt >> 1u;
-        const uint32_t r_cnt = nd.e_cnt - mid;
-        const uint32_t fL = nd.fL();
-        const uint32_t fR = nd.fR();
-        uint32_t tmp_c[kNw6MaxRecomputeG];
-        nw6_eval_subprod_small(tr, nd.e_off, mid, fL, pl_g, tmp_c);
-        nw6_extend_monic_small(pl_g, mid, fL, g, tr.v, tmp_c);
-        nw6_eval_subprod_small(tr, nd.e_off + mid, r_cnt, fR, pr_g, tmp_c);
-        nw6_extend_monic_small(pr_g, r_cnt, fR, g, tr.v, tmp_c);
     }
 
     CHEETAH_NOINLINE int16_t nw6_build_node(Nw6Tree& tr,

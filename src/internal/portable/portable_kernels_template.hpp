@@ -66,18 +66,6 @@ inline uint16_t pk_tower_mul(uint16_t a, uint16_t b, uint8_t alpha) noexcept {
                                  (static_cast<uint16_t>(static_cast<uint8_t>(p0 ^ p2)) << 8));
 }
 
-inline uint16_t pk_tower_inv(uint16_t a, uint8_t alpha) noexcept {
-    if (a == 0u) return 0u;
-    const uint8_t a0 = static_cast<uint8_t>(a & 0xFFu);
-    const uint8_t a1 = static_cast<uint8_t>(a >> 8);
-    const uint8_t s = static_cast<uint8_t>(a0 ^ a1);
-    const uint8_t norm = static_cast<uint8_t>(
-        pk_gf256_mul(a0, s) ^ pk_gf256_mul(alpha, pk_gf256_sq(a1)));
-    const uint8_t inv_n = pk_gf256_inv(norm);
-    return static_cast<uint16_t>(pk_gf256_mul(s, inv_n) |
-                                 (static_cast<uint16_t>(pk_gf256_mul(a1, inv_n)) << 8));
-}
-
 inline TowerTwiddle pk_make_twiddle(uint16_t w, uint8_t alpha) noexcept {
     const uint8_t w0 = static_cast<uint8_t>(w & 0xFFu);
     const uint8_t w1 = static_cast<uint8_t>(w >> 8);
@@ -478,9 +466,6 @@ CHEETAH_FORCE_INLINE __m512i pk_toom7_mul512_lut(__m512i x, __m512i tl, __m512i 
     const __m512i lo = _mm512_and_si512(x, mask0f);
     const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(x, 4), mask0f);
     return _mm512_xor_si512(_mm512_shuffle_epi8(tl, lo), _mm512_shuffle_epi8(th, hi));
-}
-CHEETAH_FORCE_INLINE __m512i pk_toom7_mul512(__m512i x, uint8_t c, __m512i mask0f) noexcept {
-    return pk_toom7_mul512_lut(x, pk_toom7_lut512_lo(c), pk_toom7_lut512_hi(c), mask0f);
 }
 
 CHEETAH_NOINLINE void pk_toom7_avx512_eval_strip256(
@@ -1355,12 +1340,6 @@ CHEETAH_NOINLINE void pk_sub16_avx2_precomp_exec(
 
 inline uint32_t pk_min_u32(uint32_t a, uint32_t b) noexcept { return (a < b) ? a : b; }
 inline size_t pk_min_sz(size_t a, size_t b) noexcept { return (a < b) ? a : b; }
-inline uint32_t pk_ctz_u32(uint32_t x) noexcept {
-    uint32_t k = 0;
-    if (x == 0u) return 32u;
-    while ((x & 1u) == 0u) { x >>= 1u; ++k; }
-    return k;
-}
 
 inline void pk_fwht_mod65535_u16(uint16_t* arr, uint32_t n) noexcept {
     if (n == 0u || (n & (n - 1u)) != 0u) return;

@@ -133,36 +133,4 @@ inline void xor_tail_out(uint8_t* dst_tail,
     }
 }
 
-// Quarter-plane 64B helpers for GF(2^32) tail_bytes <= 64 ([16 b0 | 16 b1 | 16 b2 | 16 b3]).
-inline void stage_tail_in_gf32_q64(uint8_t* dst_pkt64,
-                                   const uint8_t* src_tail,
-                                   uint32_t tail_bytes,
-                                   bool planar_altmap = true) noexcept {
-    std::memset(dst_pkt64, 0, 64u);
-    if (!src_tail || tail_bytes == 0u) return;
-    if (!planar_altmap || tail_bytes == 64u) {
-        std::memcpy(dst_pkt64, src_tail, tail_bytes);
-        return;
-    }
-    const size_t h = static_cast<size_t>(tail_bytes) >> 2u;
-    for (size_t p = 0u; p < 4u; ++p) {
-        std::memcpy(dst_pkt64 + p * 16u, src_tail + p * h, h);
-    }
-}
-
-inline void commit_tail_out_gf32_q64(uint8_t* dst_tail,
-                                     const uint8_t* src_pkt64,
-                                     uint32_t tail_bytes,
-                                     bool planar_altmap = true) noexcept {
-    if (!dst_tail || !src_pkt64 || tail_bytes == 0u) return;
-    if (!planar_altmap || tail_bytes == 64u) {
-        std::memcpy(dst_tail, src_pkt64, tail_bytes);
-        return;
-    }
-    const size_t h = static_cast<size_t>(tail_bytes) >> 2u;
-    for (size_t p = 0u; p < 4u; ++p) {
-        std::memcpy(dst_tail + p * h, src_pkt64 + p * 16u, h);
-    }
-}
-
 }  // namespace cheetah_core

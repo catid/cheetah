@@ -294,10 +294,7 @@ public:
 
     uint32_t expected() const noexcept { return expected_; }
 
-    // Observable arrival and futex-waiter counts for deterministic synchronization tests.
-    [[nodiscard]] uint32_t arrived_count() const noexcept {
-        return arrived_.load(std::memory_order_acquire) & ~kAbortedBit;
-    }
+    // Observable futex-waiter count for deterministic synchronization tests.
     [[nodiscard]] uint32_t waiting_threads() const noexcept {
         return waiters_.load(std::memory_order_acquire);
     }

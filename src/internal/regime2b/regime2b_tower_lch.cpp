@@ -581,15 +581,6 @@ struct Regime2BTowerLCH::Impl {
         return tower_mul(eval_s(j, x), b_inv[j], alpha);
     }
 
-    CHEETAH_NOINLINE_NOVEC uint16_t normalizer_p(
-        uint32_t idx) const noexcept {
-        uint16_t res = 1;
-        for (uint32_t j = 0; j < 16 && idx != 0; ++j, idx >>= 1) {
-            if (idx & 1u) res = tower_mul(res, b[j], alpha);
-        }
-        return res;
-    }
-
     CHEETAH_NOINLINE_NOVEC bool init(
         const ScheduleConfig& cfg, bool nt_stores, LCHProfile force_profile) {
         N = cfg.N;

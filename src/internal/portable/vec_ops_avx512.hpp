@@ -126,10 +126,6 @@ CHEETAH_FORCE_INLINE __m512i avx512_broadcast_16B(const uint8_t* ptr) noexcept {
     return _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
 }
 
-CHEETAH_FORCE_INLINE __m256i avx512_broadcast_16B_256(const uint8_t* ptr) noexcept {
-    return _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
-}
-
 CHEETAH_FORCE_INLINE Avx512LutPair avx512_load_lut(const NibblePair* tbl, uint8_t c) noexcept {
     const NibblePair* e = &tbl[c];
     return Avx512LutPair{

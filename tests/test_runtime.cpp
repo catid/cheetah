@@ -132,12 +132,6 @@ inline CheetahResult plan_correct_s(const CheetahPlan* p, size_t s,
     }
     return ::cheetah_plan_correct(p, s, shards.data(), erased.data(), flags, rep, ws, ws_bytes);
 }
-inline CheetahResult plan_update_single_s(const CheetahPlan* p, size_t s, uint32_t idx,
-                                          const void* old_d, const void* new_d,
-                                          void* const* rec, void* ws, size_t ws_bytes) noexcept {
-    CheetahParityUpdate u{old_d, new_d, idx};
-    return ::cheetah_plan_update_parity(p, s, &u, 1u, rec, ws, ws_bytes);
-}
 inline CheetahResult plan_update_delta_s(const CheetahPlan* p, size_t s, uint32_t idx,
                                          const void* delta,
                                          void* const* rec, void* ws, size_t ws_bytes) noexcept {

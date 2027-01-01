@@ -156,40 +156,6 @@ struct ReusableCpuSet {
         if (err_out) *err_out = rc;
         return rc == 0;
     }
-
-    bool pin_many(const std::vector<int>& cpu_ids, int* err_out = nullptr) noexcept {
-        if (err_out) *err_out = 0;
-        if (!valid() || cpu_ids.empty()) {
-            if (err_out) *err_out = EINVAL;
-            return false;
-        }
-        cpu_set_t* s = dyn_set ? dyn_set : &stack_set;
-        if (dyn_set) {
-            CPU_ZERO_S(set_bytes, s);
-        } else {
-            CPU_ZERO(s);
-        }
-        bool any = false;
-        for (int c : cpu_ids) {
-            if (c < 0 || static_cast<size_t>(c) >= ncpus) {
-                if (err_out) *err_out = EINVAL;
-                return false;
-            }
-            if (dyn_set) {
-                CPU_SET_S(static_cast<size_t>(c), set_bytes, s);
-            } else {
-                CPU_SET(c, s);
-            }
-            any = true;
-        }
-        if (!any) {
-            if (err_out) *err_out = EINVAL;
-            return false;
-        }
-        const int rc = set_current_affinity(set_bytes, s);
-        if (err_out) *err_out = rc;
-        return rc == 0;
-    }
 };
 
 int linux_sched_getaffinity_cb(size_t set_sz, cpu_set_t* set, void*) noexcept {

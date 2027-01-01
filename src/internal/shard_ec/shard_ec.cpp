@@ -1983,18 +1983,6 @@ struct PolyArena {
         return trim(out);
     }
 
-    PolySpan slice_low(PolySpan a, size_t max_len) noexcept {
-        a = trim(a);
-        const size_t n = std::min(a.len, max_len);
-        if (n == 0u) return PolySpan{top, 0u};
-        PolySpan out = alloc_uninit(n);
-        if (oom) return PolySpan{};
-        std::memcpy(ptr_of(out.off), ptr_of(a.off), n * f.sym_bytes);
-        out = trim(out);
-        top = out.off + out.len;
-        return out;
-    }
-
     PolySpan square_char2(PolySpan a) noexcept {
         a = trim(a);
         if (a.empty()) return PolySpan{top, 0u};
