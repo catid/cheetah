@@ -603,6 +603,76 @@ struct Sve2Ops : NeonSve2BaseOps {
 
         const size_t step = vl * 2u;
         size_t pos = 0u;
+#if defined(CHEETAH_SVE2_EXTRAS)
+        // Keep the four output rows in registers across all columns.
+        // Each table pair serves four vectors before loading the next row.
+        if constexpr (Rows == 4 && !Row0Ones && !Rmw) {
+            const svuint8_t zero = svdup_n_u8(0);
+            for (; len - pos >= 4 * vl; pos += 4 * vl) {
+                const size_t cur = offset + pos;
+                svuint8_t out00 = zero, out01 = zero, out02 = zero, out03 = zero;
+                svuint8_t out10 = zero, out11 = zero, out12 = zero, out13 = zero;
+                svuint8_t out20 = zero, out21 = zero, out22 = zero, out23 = zero;
+                svuint8_t out30 = zero, out31 = zero, out32 = zero, out33 = zero;
+                if (col0_is_ones) {
+                    const uint8_t* first = srcs[0] + cur;
+                    out00 = out10 = out20 = out30 = svld1_u8(pt, first);
+                    out01 = out11 = out21 = out31 = svld1_u8(pt, first + vl);
+                    out02 = out12 = out22 = out32 = svld1_u8(pt, first + 2 * vl);
+                    out03 = out13 = out23 = out33 = svld1_u8(pt, first + 3 * vl);
+                }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                for (uint32_t j = j_start; j < num_src; ++j) {
+                    const uint8_t* src = srcs[j] + cur;
+                    CHEETAH_ASM_KEEP("+r"(src));
+                    const svuint8_t x0 = svld1_u8(pt, src);
+                    const svuint8_t x1 = svld1_u8(pt, src + vl);
+                    const svuint8_t x2 = svld1_u8(pt, src + 2 * vl);
+                    const svuint8_t x3 = svld1_u8(pt, src + 3 * vl);
+                    svuint8_t l0 = svand_u8_x(pt, x0, m0f), h0 = svlsr_n_u8_x(pt, x0, 4);
+                    svuint8_t l1 = svand_u8_x(pt, x1, m0f), h1 = svlsr_n_u8_x(pt, x1, 4);
+                    svuint8_t l2 = svand_u8_x(pt, x2, m0f), h2 = svlsr_n_u8_x(pt, x2, 4);
+                    svuint8_t l3 = svand_u8_x(pt, x3, m0f), h3 = svlsr_n_u8_x(pt, x3, 4);
+                    auto row = [&](uint8_t coeff, svuint8_t& w, svuint8_t& x, svuint8_t& y, svuint8_t& z) {
+                        // Limit live lookup results to two vectors at a time.
+                        // Clang otherwise schedules lookups across rows and spills.
+                        auto keep = [&]() {
+#if defined(__clang__)
+                            CHEETAH_ASM_KEEP("+w"(w), "+w"(x), "+w"(y), "+w"(z),
+                                             "+w"(l0), "+w"(h0), "+w"(l1), "+w"(h1),
+                                             "+w"(l2), "+w"(h2), "+w"(l3), "+w"(h3));
+#endif
+                        };
+                        const svuint8x2_t t = sve2_load_lut(pt, coeff);
+                        w = sve2_gf8_mac_nibbles(w, l0, h0, t);
+                        x = sve2_gf8_mac_nibbles(x, l1, h1, t);
+                        keep();
+                        y = sve2_gf8_mac_nibbles(y, l2, h2, t);
+                        z = sve2_gf8_mac_nibbles(z, l3, h3, t);
+                        keep();
+                    };
+                    row(m0[j], out00, out01, out02, out03);
+                    row(m1[j], out10, out11, out12, out13);
+                    row(m2[j], out20, out21, out22, out23);
+                    row(m3[j], out30, out31, out32, out33);
+                }
+                auto store = [&](uint8_t* dst, svuint8_t a, svuint8_t b, svuint8_t c, svuint8_t d) {
+                    svst1_u8(pt, dst, a);
+                    svst1_u8(pt, dst + vl, b);
+                    svst1_u8(pt, dst + 2 * vl, c);
+                    svst1_u8(pt, dst + 3 * vl, d);
+                };
+                store(dsts[0] + cur, out00, out01, out02, out03);
+                store(dsts[1] + cur, out10, out11, out12, out13);
+                store(dsts[2] + cur, out20, out21, out22, out23);
+                store(dsts[3] + cur, out30, out31, out32, out33);
+            }
+        }
+#endif
         for (; pos + step <= len; pos += step) {
             const size_t cur = offset + pos;
             svuint8_t d0a, d0b;
