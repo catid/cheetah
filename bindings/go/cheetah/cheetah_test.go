@@ -792,9 +792,19 @@ func TestOptionsDefaultSingleThreadedVsAutoThreads(t *testing.T) {
 		t.Fatalf("NewPlan(AutoThreads: true): %v", err)
 	}
 	defer pAuto.Close()
-	if runtime.NumCPU() > 1 && pAuto.NumThreads() <= 1 {
-		t.Fatalf("NewPlan(AutoThreads: true, HintShardBytes: 1MiB).NumThreads() = %d on %d-CPU host, want > 1",
-			pAuto.NumThreads(), runtime.NumCPU())
+	if pAuto.NumThreads() == 0 {
+		t.Fatal("automatic plan returned zero threads")
+	}
+	if runtime.NumCPU() > 1 && pAuto.NumThreads() == 1 {
+		// NumCPU counts SMT siblings. Check the native physical-core policy.
+		pool, err := cheetah.NewThreadPool(0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		if pool.NumThreads() > 1 {
+			t.Fatalf("automatic plan used one thread with a %d-thread automatic pool", pool.NumThreads())
+		}
 	}
 
 	// 5. Starting from DefaultOptions() and setting AutoThreads = true must also enable auto-pool

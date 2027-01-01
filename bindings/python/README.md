@@ -1,5 +1,7 @@
 # Cheetah for Python
 
+For a standard library build, set `CHEETAH_LIB_PATH` to the installed shared library and add `bindings/python` to `PYTHONPATH`. Use `from cheetah_ctypes import encode, recover` for copying, byte-oriented erasure recovery. Pass `None` for missing shards.
+
 What can you recover from four bytes of data and two bytes of parity? With the default `4+2` plan you can lose any two bytes if you know which ones are missing. Or you can find and correct one wrong byte without knowing its position.
 
 ## How do I try it?

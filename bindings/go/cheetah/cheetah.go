@@ -1264,8 +1264,8 @@ func NewPlan(originalCount, recoveryCount uint32, opts *Options) (*Plan, error) 
 	}
 	st := &planState{
 		raw:       rawPlan,
-		k:         originalCount,
-		r:         recoveryCount,
+		k:         uint32(C.cheetah_plan_original_count(rawPlan)),
+		r:         uint32(C.cheetah_plan_recovery_count(rawPlan)),
 		g:         g,
 		poolOwner: poolSt,
 	}

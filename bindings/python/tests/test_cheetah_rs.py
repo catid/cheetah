@@ -45,7 +45,7 @@ def test_metadata_and_diagnostics():
     assert cheetah.MAX_SHARDS == 16_777_216
     assert cheetah.SPIN_HOLD_OFF == 0xFFFFFFFF
 
-    # Removed legacy CHEETAH_1.x symbols must not exist
+    # Removed CHEETAH_1.x symbols must not exist
     for removed in ("GRANULARITY", "is_supported", "DataCorruptedError", "UpdateKind", "DecodeFlags"):
         assert not hasattr(cheetah, removed)
 
@@ -2120,7 +2120,7 @@ def test_isa_engine_and_status_enum_parity():
 
 
 def test_scratch_for_plan_ignores_max_updates_without_update_op():
-    """Astra Round-2 P1 regression: Scratch.for_plan must not reserve update metadata when OpMask.UPDATE is omitted."""
+    """Scratch.for_plan must not reserve update metadata when OpMask.UPDATE is omitted."""
     plan = cheetah.Plan(4, 2)
     non_update_mask = (
         cheetah.OpMask.ENCODE

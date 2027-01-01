@@ -1945,8 +1945,8 @@ static PyObject* Plan_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     self->closing = 0;
     self->is_threaded = (tp != NULL || resolved_threads > 1u || opts.num_threads > 1u) ? 1 : 0;
     self->owner_pid = creator_pid;
-    self->k = k_u32;
-    self->r = r_u32;
+    self->k = cheetah_plan_original_count(raw_plan);
+    self->r = cheetah_plan_recovery_count(raw_plan);
     const size_t gran = cheetah_plan_granularity(raw_plan);
     self->granularity = (gran > 0u) ? gran : 1u;
     return (PyObject*)self;

@@ -413,6 +413,10 @@ export class CheetahStripeSession {
       }
       this._planPtr = wasm.dataView.getUint32(this._metaPtr + 32, true);
 
+      if ((wasm.exports.cheetah_plan_original_count(this._planPtr) >>> 0) !== this.K ||
+          (wasm.exports.cheetah_plan_recovery_count(this._planPtr) >>> 0) !== this.R) {
+        throw new Error("Cheetah plan geometry mismatch");
+      }
       const opMask =
         this.R > 0
           ? CHEETAH_OP.ALL

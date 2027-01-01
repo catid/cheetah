@@ -7,6 +7,6 @@ Name: cheetah
 Description: High-throughput MDS Reed-Solomon erasure coding and shard-level error correction
 Version: @PROJECT_VERSION@
 URL: https://github.com/catid/cheetah
-Libs: -L${libdir} -lcheetah
+Libs: -L${libdir} -lcheetah@CHEETAH_PC_RUNTIME@
 Libs.private: @CHEETAH_PC_LIBS_PRIVATE@
 Cflags: -I${includedir}

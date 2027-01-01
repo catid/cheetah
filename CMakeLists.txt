@@ -2243,6 +2243,10 @@ if(CHEETAH_INSTALL AND NOT _cheetah_pgo_mode STREQUAL "GENERATE")
         list(REMOVE_DUPLICATES _cheetah_pc_private_list)
     endif()
     string(JOIN " " CHEETAH_PC_LIBS_PRIVATE ${_cheetah_pc_private_list})
+    if(NOT BUILD_SHARED_LIBS AND CHEETAH_PC_LIBS_PRIVATE)
+        set(CHEETAH_PC_RUNTIME " ${CHEETAH_PC_LIBS_PRIVATE}")
+        set(CHEETAH_PC_LIBS_PRIVATE "")
+    endif()
     configure_file(
         cmake/cheetah.pc.in
         ${CMAKE_CURRENT_BINARY_DIR}/cheetah.pc

@@ -56,6 +56,7 @@ Issues = "https://github.com/catid/cheetah/issues"
 test = ["pytest>=7", "numpy>=1.24"]
 
 [tool.setuptools]
+py-modules = ["cheetah_ctypes"]
 package-dir = { "" = "." }
 packages = ["cheetah_rs"]
 include-package-data = true
