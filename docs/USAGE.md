@@ -54,6 +54,9 @@ cc recover.o -o recover `pkg-config --libs --static cheetah`
 | `CHEETAH_BUILD_EXAMPLES=OFF` | Omit the three example programs. |
 | `CHEETAH_BUILD_CLI=OFF` | Omit the `cheetah` executable. |
 | `CHEETAH_INSTALL=OFF` | Omit installation rules, useful for an embedded build. |
+| `CHEETAH_ENABLE_CUDA=OFF` | Set to `ON` for the [CUDA library](CUDA_AND_COMPANIONS.md). |
+| `CHEETAH_ENABLE_KVRS=OFF` | Set to `ON` for soft decoding. With CUDA enabled this also builds `cheetah_kvrs_cuda`. |
+| `CHEETAH_SVE2=OFF` | Linux AArch64 alias for `CHEETAH_SVE2_EXTRAS`. Controls optional two-table strips within the [SVE2 backend](../simd_details.md). |
 | `CHEETAH_PGO_MODE=OFF` | Use the default build without profile-guided optimization. |
 
 The library sets instruction flags separately for each backend. Leave architecture-wide flags such as `-march=native` off the library build. The [hardware guide](../simd_details.md) covers runtime detection and isolation.
@@ -517,6 +520,8 @@ With Clang and a WASI sysroot, run the [build script](../scripts/build_wasm.sh) 
 WASI_SYSROOT=/path/to/wasi-sysroot bash scripts/build_wasm.sh
 node bindings/wasm/test_node.mjs
 ```
+
+The CMake switch `CHEETAH_WASM_RELAXED_SIMD` defaults to `OFF`. TypeScript users can load the [NodeNext declarations](../bindings/wasm/cheetah.d.mts).
 
 The output directory is `build-wasm/dist`. Use `cheetah_simd128.wasm` on a runtime that supports SIMD128 and `cheetah_scalar.wasm` otherwise, or set `WASM_RELAXED_SIMD=ON` when building to emit `cheetah_relaxed_simd128.wasm` and probe tiers automatically with `loadCheetahWasmAuto`. Save this example as `recover.mjs` in the repository root.
 

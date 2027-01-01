@@ -86,9 +86,9 @@ The [length tables](benchmark_tables.md#what-if-a-packet-ends-between-cache-line
 
 ## How far does the code scale?
 
-The [codec guide](../codec_details.md) walks through the four engines. The diagram draws on several runs. For example, `256+64` reached **426.5 GB/s** on warm 64 KiB shards with 64 threads in the [object storage suite](../results/vs_actual_leopard.csv). The cold result was **130.43 GB/s**.
+The [codec guide](../codec_details.md) walks through the four engines. The diagram shows automatic selection with parity. In the measurements, `256+64` reached **426.5 GB/s** on warm 64 KiB shards with 64 threads in the [object storage suite](../results/vs_actual_leopard.csv). The cold result was **130.43 GB/s**.
 
-![The four engines and example rates for each one](charts/cheetah_architecture.png)
+![Engine selection, field widths and parity operations](charts/cheetah_architecture.png)
 
 The [power-of-two sweep](../results/full_range_16m.csv) keeps three data shards per parity shard. At `1,536+512`, four losses touch only a small fraction of the stripe. They take a different recovery path from a large burst.
 

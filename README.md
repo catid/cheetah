@@ -155,12 +155,13 @@ The first two charts cover rotating buffers and large datasets. The `10+6` compa
 ## Where can I start?
 
 - **Integrate Cheetah** using [C11](include/cheetah.h), [C++20](include/cheetah.hpp), the [CLI and build guide](docs/USAGE.md) or the [examples](examples/).
+- **Use a GPU or soft information** with the [CUDA and Koetter–Vardy companions](docs/CUDA_AND_COMPANIONS.md). Both build options default to off.
 - **Use a binding** for [Python](bindings/python/README.md) (`pip install purrfec-cheetah`, `import cheetah_rs`), [Rust](bindings/rust/README.md), [Go](bindings/go/README.md) or [WebAssembly](bindings/wasm/cheetah.mjs). See [SwiftPM, iOS and Android](docs/USAGE.md#which-platforms-and-bindings-can-i-use).
 - **Check the reasoning** in the [five-minute overview](math.md) and [detailed derivations](math_details.md). The Lean 4 projects cover 44 theorem statements, [38 about coding and recovery](proofs/tower_lch_shard_ec/README.md) and [six about sub-block witnesses](proofs/subblock_witness_bounds/README.md).
 
 ## Credits and license
 
-Christopher A. Taylor created Cheetah. Jeff Reid contributed insights on direct byte kernels and Cantor-basis updates. AI tools assisted with algorithm exploration, proof search and benchmarking. See the [references](docs/math/08-references.md), [technical paper](docs/papers/01_block_tower_storage_fec.pdf) ([source](docs/papers/01_block_tower_storage_fec.tex), [TDCommons](https://www.tdcommons.org/dpubs_series/14269), [Zenodo](https://doi.org/10.5281/zenodo.25497474)), and [December 2026 addendum](https://doi.org/10.5281/zenodo.25765389).
+Christopher A. Taylor created Cheetah. Jeff Reid contributed insights on direct byte kernels and Cantor-basis updates. AI tools assisted with algorithm exploration, proof search and benchmarking. See the [references](docs/math/08-references.md), [technical paper](docs/papers/01_block_tower_storage_fec.pdf) ([source](docs/papers/01_block_tower_storage_fec.tex), [TDCommons](https://www.tdcommons.org/dpubs_series/14269), [Zenodo](https://doi.org/10.5281/zenodo.25497474)), and [December 2026 addendum](https://doi.org/10.5281/zenodo.25765389) ([TDCommons #14576](https://www.tdcommons.org/dpubs_series/14576)).
 
 **S.-J. Lin** and his coauthors laid the foundation for Cheetah's fast Reed–Solomon decoding. Their work on the novel polynomial basis and additive FFTs underpins `GF256_LCH`, `PHILCH16` and `PHILCH32`.
 

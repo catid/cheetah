@@ -97,6 +97,12 @@ At a partial checkpoint of length $`p`$, early acceptance requires $`0\lt 2L\lt 
 
 To turn the locator into indices, the decoder checks that it finds exactly $`L`$ distinct roots corresponding to transmitted, unerased shards. It can solve degrees one through four directly. For larger degrees it uses a small-domain scan, monic subfield projection across 256-point byte cosets, polynomial splitting or evaluation over cosets. [Root extraction](07b-shard-ec-solvers-and-roots-proofs.md) explains the choices.
 
+### When can a short shard use direct moments?
+
+The [bounded-distance decoder](../../src/internal/shard_ec/shard_ec.cpp) has a direct-moment path for high-rate `GF256_LCH` stripes. It requires one complete slice of at most 4 KiB per shard, no spillover or known erasures, collaborative decoding disabled and $`T=R`$ with $`R`$ equal to 8 or 16. This is a solver inside the transform engine. It does not change the stored parity to the `DIRECT` format.
+
+Clean and single-error checks run first. A narrow prefix can also run first above 2,048 bytes with AVX-512+GFNI or 512 bytes on other backends. The direct path combines contributions from paired points $`x`$ and $`x+1`$ to form moments. It finds roots from a nonzero byte column with Berlekamp–Massey, removes their contributions across columns and uses the resulting triangular system to recover magnitudes.
+
 ## What if a projection hides an error?
 
 Suppose the same shard has two bad bytes, each off by `01`. XORing the two symbol columns gives a projected error of `00`. That shard vanishes from this projection.

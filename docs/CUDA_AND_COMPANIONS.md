@@ -9,6 +9,8 @@ library with a C99 header. The CPU target and its wire format stay unchanged.
 | `CHEETAH_ENABLE_KVRS` | `cheetah_kvrs` | `cheetah/cheetah_kvrs.h` |
 | Both | `cheetah_kvrs_cuda` | `cheetah/cheetah_kvrs_cuda.h` |
 
+Both options default to `OFF`. The three companion headers declare seven CUDA functions, four CPU soft-decoder functions and three CUDA soft-decoder functions. They are separate from the 30 functions in the core [ELF export map](../cmake/cheetah.map).
+
 ## Build and link
 
 For soft decoding on the CPU, configure with `-DCHEETAH_ENABLE_KVRS=ON`.
@@ -37,6 +39,8 @@ target_link_libraries(client PRIVATE cheetah::cheetah_kvrs
 
 ## Device stripes
 
+Use at least one data shard and one parity shard, with at most 65,536 shards in total. Above 256 shards, the [device API](../include/cheetah/cheetah_cuda.h) requires an even byte count per shard.
+
 Create one plan per concurrent stream. Allocate a contiguous, 16-byte aligned
 device stripe with data shards first and parity last. Use the split kernel for
 large stripes with 64 parity shards and 128-byte multiples. The tensor memory
@@ -51,6 +55,8 @@ indices for unknown errors. Outside that bound, use an independent integrity
 check before trusting any repair.
 
 ## Soft decoding
+
+The [CPU interface](../include/cheetah/cheetah_kvrs.h) accepts `5 ≤ k ≤ n − 5` and `n ≤ 512`. Round the smaller of `k` and `n − k` up to a power of two. Its sum with the larger side must fit in the field. Supply 1–16 distinct hypotheses per coordinate and a cost from `k` through 8,192.
 
 The Koetter–Vardy companion takes a row of symbol hypotheses and probabilities
 per coordinate. Give the highest probability first. For a 64-symbol word
