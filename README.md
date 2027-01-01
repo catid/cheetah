@@ -9,7 +9,6 @@
 - **Repair mixed damage.** Six parity shards cover six erasures, three unknown errors or two of each. Each unknown error costs two parity shards. Keep an independent integrity check for damage beyond this limit.
 - **Update one shard.** At `1,000+64` with 4 KiB shards, applying one XOR delta ran at **60.4×** the stripe rate of a full encode on one thread.
 - **Scale across cores.** With 64 threads and warm `1,536+512` stripes of 64 KiB shards, Cheetah measured **163.55 GB/s** for encode and **159.76 GB/s** for recovery. Leopard 2 GFNI measured 32.11 and 72.23 GB/s.
-- **Control memory.** Reuse a plan and caller-owned scratch for allocation-free native coding.
 - **Use it commercially.** The BSD-3-Clause codec comes with the author’s [royalty-free patent grant](PATENTS.md).
 
 ![Encode and recovery of shuffled data losses on 64 threads with 64 KiB shards](docs/charts/headline_large_mt_a_enc_dec.png)
