@@ -83,7 +83,7 @@ c++ -std=c++20 -Iinclude recover.cpp build/libcheetah.a -pthread -o recover
 
 The program prints `11 22 33 44 44 83`. Reuse the plan across stripes, with separate scratch and output buffers for concurrent calls. The native coding operations allocate no heap memory after setup.
 
-## How does one codec handle packets and large archives?
+## How does one codec handle packets and large datasets?
 
 For a handful of parity shards, Cheetah can multiply the data by a small matrix directly. For wider codes, an additive fast Fourier transform shares work across many parity equations. Two larger fields extend the same idea to **16,777,216 total shards**.
 
@@ -123,9 +123,9 @@ The table compares **encode / recovery** rates in GB/s with 64 KiB shards. Recov
 | `64+16` | Cold storage | 64 | 142.26 / 132.41 | 44.18 / 63.45 | 3.22× / 2.09× |
 | `192+64` | Warm scaling | 1 | 24.97 / 25.14 | 19.36 / 8.04 | 1.29× / 3.13× |
 | `1,536+512` | Warm scaling | 64 | 163.55 / 159.76 | 32.11 / 72.23 | 5.09× / 2.21× |
-| `12,288+4,096` | Archive | 64 | 69.65 / 72.99 | 16.52 / 11.72 | 4.22× / 6.23× |
-| `24,672+8,224` | Archive | 64 | 48.07 / 43.36 | 6.28 / 3.17 | 7.65× / 13.69× |
-| `49,152+16,384` | Archive | 64 | 45.04 / 46.44 | 6.72 / 4.70 | **6.70× / 9.87×** |
+| `12,288+4,096` | Long-term storage | 64 | 69.65 / 72.99 | 16.52 / 11.72 | 4.22× / 6.23× |
+| `24,672+8,224` | Long-term storage | 64 | 48.07 / 43.36 | 6.28 / 3.17 | 7.65× / 13.69× |
+| `49,152+16,384` | Long-term storage | 64 | 45.04 / 46.44 | 6.72 / 4.70 | **6.70× / 9.87×** |
 
 Speedups use the [unrounded rates](results/vs_actual_leopard.csv). On `10+4`, Cheetah used 14 threads and Leopard used 16.
 
@@ -141,9 +141,9 @@ The charts show [scaling runs](docs/BENCHMARKS.md#how-does-cheetah-compare-with-
 
 ### Storage workloads and Intel ISA-L
 
-The first two charts cover rotating buffers and large archives. The `10+6` comparison forces `DIRECT`. The default `10+6` plan uses `GF256_LCH`.
+The first two charts cover rotating buffers and large datasets. The `10+6` comparison forces `DIRECT`. The default `10+6` plan uses `GF256_LCH`.
 
-| Cold object storage | Archives and checkpoints |
+| Cold object storage | Long-term storage and checkpoints |
 | :---: | :---: |
 | ![Cold storage throughput](docs/charts/headline_large_workloads_a_storage.png) | ![Archival throughput for 1–4 GiB stripes](docs/charts/headline_large_workloads_b_archival.png) |
 

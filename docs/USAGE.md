@@ -65,9 +65,9 @@ The library sets instruction flags separately for each backend. Leave architectu
 <details>
 <summary>Can I use a prebuilt CLI on Linux?</summary>
 
-From [Releases](https://github.com/catid/cheetah/releases), download `SHA256SUMS.txt` and one archive ending in `-linux-x86_64.tar.gz` or `-linux-arm64.tar.gz` to a fresh directory. Run `sha256sum --check --ignore-missing SHA256SUMS.txt` there. Check that the chosen filename reports `OK`.
+From [Releases](https://github.com/catid/cheetah/releases), download `SHA256SUMS.txt` and one package ending in `-linux-x86_64.tar.gz` or `-linux-arm64.tar.gz` to a fresh directory. Run `sha256sum --check --ignore-missing SHA256SUMS.txt` there. Check that the chosen filename reports `OK`.
 
-Extract the archive and run `./bin/cheetah selftest` from the extracted directory. In the examples below, substitute `./bin/cheetah` for `./build/cheetah`.
+Extract the package and run `./bin/cheetah selftest` from the extracted directory. In the examples below, substitute `./bin/cheetah` for `./build/cheetah`.
 
 The [release workflow](../.github/workflows/release.yml) links `libstdc++` and `libgcc` statically and checks that the binary requires no glibc symbol newer than `GLIBC_2.35`.
 

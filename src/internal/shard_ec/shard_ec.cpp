@@ -15545,6 +15545,7 @@ struct PlanCorrectPreparedCtx {
     bool locate_only = false;
     bool collaborative_irs = false;
     bool done_early = false;
+    CheetahCpuIsa isa = CHEETAH_ISA_AUTO;
 };
 
 static CHEETAH_NOINLINE void query_codec_gran_and_corr_ok(const IErasureCodec* codec,
@@ -16715,10 +16716,157 @@ static CHEETAH_NOINLINE CheetahResult execute_plan_correct_mode2(
     }
 }
 
+// For an unpunctured high-rate Cantor code the parity differences have
+// unit dual weights. Convert them in place to moments sum_r Y[r] x[r]^i.
+// Pair x with x+1. Their common y = x*x+x is the Cantor point at index
+// r >> 1. The two outputs are the sum and the x-weighted sum of the pair.
+static void small_lch_moments(const ShardECKernelTable& kt, uint8_t* rows,
+                              size_t width, uint32_t R) noexcept {
+    for (uint32_t step = 1u; step < R; step *= 2u) {
+        const size_t len = step * width;
+        for (uint32_t r = 0u; r < R / step; r += 2u) {
+            uint8_t* a = rows + r * len;
+            kt.mem_xor(a, a + len, len);
+            if (r != 0u) kt.scale_gf8(a + len, a, len, kGF8Tbl.cb8_fwd[r], true);
+        }
+    }
+    // Undo the triangular change of basis. In y^i the powers x^(i+j)
+    // have odd coefficients exactly when j is a bitwise subset of i.
+    for (uint32_t step = R / 4u; step != 0u; step /= 2u) {
+        const size_t len = step * width;
+        for (uint32_t p = 2u; p < R / step; ++p) {
+            const uint32_t i = p >> 1u;
+            for (uint32_t j = i; j != 0u; j = (j - 1u) & i) {
+                kt.mem_xor(rows + p * len, rows + (p - j) * len, len);
+            }
+        }
+    }
+}
+
+// Single-lane Berlekamp-Massey followed by a Chien search. Reverse the
+// locator so that parity coordinate zero is an ordinary root.
+static uint32_t small_lch_roots(const ShardECModel& model, const ShardECKernelTable& kt,
+                                ShardECWorkView& ws, const uint8_t* lane, size_t width,
+                                uint32_t d, uint8_t* roots) noexcept {
+    const uint32_t n = model.R - d;
+    uint8_t seq[16];
+    for (uint32_t i = 0u; i < n; ++i) seq[i] = lane[i * width];
+    PolyArena arena{};
+    arena.init(model.f, ws.ov2_arena, ws.ov2_arena_bytes);
+    BmArenaState bm{};
+    if (!bm.init(arena, n)) return 0u;
+    bm_advance_specialized<8u>(arena, bm, seq, n);
+    const uint32_t L = bm.L;
+    if (L == 0u || d + L > model.R / 2u || bm.c_len > L + 1u) return 0u;
+    const uint8_t* c = arena.ptr_of(bm.C.off);
+    uint8_t poly[9]{};
+    for (uint32_t i = 0u; i < bm.c_len; ++i) poly[L - i] = c[i];
+
+    uint32_t found = 0u;
+    if (L == 1u) {
+        roots[found++] = poly[0];
+    } else if (kt.eval_poly_gf8_256) {
+        uint64_t bits[4];
+        kt.eval_poly_gf8_256(poly, L + 1u, bits);
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            for (uint64_t v = bits[i]; v; v &= v - 1u) {
+                if (found >= L) return 0u;
+                roots[found++] = static_cast<uint8_t>(64u * i + static_cast<uint32_t>(std::countr_zero(v)));
+            }
+        }
+    } else {
+        for (uint32_t i = 0u; i < model.N; ++i) {
+            const uint8_t x = kGF8Tbl.cb8_fwd[i];
+            uint8_t a = 1u;
+            for (uint32_t j = L; j > 0u; --j) a = gf256_mul(a, x) ^ poly[j - 1u];
+            if (a == 0u) roots[found++] = x;
+        }
+    }
+    return found == L ? L : 0u;
+}
+
+static CHEETAH_NOINLINE CheetahResult correct_small_lch(
+    const ShardECKernelTable& kt, PlanCorrectPreparedCtx& ctx) noexcept {
+    ShardECWorkView& ws = ctx.ws;
+    const ShardECModel& model = *ws.model_storage;
+    // The syndrome tile includes the zero-padded GF8 tail. Only the
+    // caller's actual bytes participate in alias checks and commit.
+    const size_t width = ctx.s_phys;
+    const uint32_t R = model.R;
+    auto row = [&](uint32_t i) { return ws.syn_buf + i * width; };
+    auto reject = [&]() {
+        write_report_failure(ctx.out_report, 0u);
+        return CHEETAH_UNCORRECTABLE;
+    };
+    small_lch_moments(kt, ws.syn_buf, width, R);
+    uint8_t roots[8];
+    uint32_t slots[8];
+    uint32_t d = 0u;
+    for (;;) {
+        // Check every remaining row, including when the zeroth moment cancels.
+        const size_t pos = kt.first_nonzero_lane_gf8(row(d), (R - d) * width);
+        if (pos == kNoBadLane) break;
+        if (d == R / 2u) return reject();
+        const uint32_t count = small_lch_roots(model, kt, ws, row(d) + pos % width,
+                                                width, d, roots + d);
+        if (count == 0u) return reject();
+        for (uint32_t k = 0u; k < count; ++k, ++d) {
+            const uint8_t x = roots[d];
+            if (!model.coord_to_slot(kGF8Tbl.cb8_inv[x], slots[d])) return reject();
+            for (uint32_t i = 0u; i < d; ++i) {
+                if (roots[i] == x) return reject();
+            }
+            // Freeze row d, annihilate x in every lane. The remaining
+            // support has at most R/2-d-1 roots and R-d-1 moments.
+            for (uint32_t r = R - 1u; r > d; --r) {
+                kt.scale_gf8(row(r), row(r - 1u), width, x, true);
+            }
+        }
+    }
+
+    uint32_t sorted[8];
+    std::memcpy(sorted, slots, d * sizeof(uint32_t));
+    sort_u32_iterative(sorted, d);
+    if (!ctx.locate_only) {
+        uint32_t nd = 0u;
+        while (nd < d && sorted[nd] < model.K) ++nd;
+        uint32_t parity[8];
+        for (uint32_t i = nd; i < d; ++i) parity[i - nd] = sorted[i] - model.K;
+        bool borrowed = false;
+        if (!validate_writable_commit_disjoint(
+                model.K, R, ctx.buffer_bytes, ctx.original_data, ctx.recovery_data,
+                ctx.recovered_original, ctx.recovered_recovery, ctx.correct_all,
+                sorted, nd, parity, d - nd, ctx.meta, nullptr, 0u, borrowed)) {
+            return CHEETAH_INVALID_ARGUMENT;
+        }
+        // Frozen row i has coefficient product_{h<i} (x[j] ^ x[h])
+        // for error j >= i. All diagonal factors are nonzero.
+        for (uint32_t j = d; j-- > 0u;) {
+            uint8_t diag = 1u, coeff[8];
+            for (uint32_t i = 0u; i < j; ++i) {
+                coeff[i] = diag;
+                diag = gf256_mul(diag, roots[j] ^ roots[i]);
+            }
+            if (diag != 1u) kt.scale_gf8(row(j), row(j), width, gf256_inv(diag), false);
+            for (uint32_t i = 0u; i < j; ++i) {
+                kt.scale_gf8(row(i), row(j), width, coeff[i], true);
+            }
+            const uint32_t slot = slots[j];
+            if (slot < model.K || ctx.correct_all) {
+                void* dst = slot < model.K ? ctx.original_data[slot] : ctx.recovery_data[slot - model.K];
+                kt.mem_xor(static_cast<uint8_t*>(dst), row(j), ctx.buffer_bytes);
+            }
+        }
+    }
+    write_report_success(ctx.out_report, sorted, d, 0u);
+    return CHEETAH_SUCCESS;
+}
+
 struct Mode1Pass1Outcome {
     Algo06Candidate algo06_cand{};
     size_t          dirty_tile_count = 0u;
     bool            any_nz = false;
+    bool            small_lch = false;
     bool            algo06_alive = false;
     bool            nw3_alive = false;
     bool            q1_alive = false;
@@ -16803,6 +16951,14 @@ static inline CheetahResult run_mode1_pass1_scan(
                         handled_fast = true;
                     }
                 }
+                // Only after the clean and single-error checks. At wider
+                // strides try the narrow prefix first for low error counts.
+                const bool small_lch = !handled_fast && slen == s_phys &&
+                    buffer_bytes <= 4096u && s == 0u && !ctx.collaborative_irs &&
+                    desc.family == ShardECFamily::Regime1GF8LCH && desc.is_highrate &&
+                    !desc.has_spillover && model.T == R && (R == 8u || R == 16u);
+                const size_t crossover = ctx.isa == CHEETAH_ISA_AVX512_GFNI ? 2048u : 512u;
+                if (small_lch && buffer_bytes <= crossover) nw3_m1_alive = false;
                 if (!handled_fast && nw3_m1_alive) {
                     if (!nw3_m1_cand.valid) {
                         if (identify_nw3_candidate(model, kt, ws.syn_buf, syn_stride, off, slen,
@@ -16814,7 +16970,7 @@ static inline CheetahResult run_mode1_pass1_scan(
                         } else {
                             nw3_m1_alive = false;
                             nw3_m1_cand = Nw3Candidate{};
-                            if (!q1_m1_alive && need_pass1_proj) {
+                            if (!small_lch && !q1_m1_alive && need_pass1_proj) {
                                 std::memset(ws.proj_cols, 0,
                                             static_cast<size_t>(R) * model.f.sym_bytes);
                                 proj_active = true;
@@ -16834,6 +16990,11 @@ static inline CheetahResult run_mode1_pass1_scan(
                         backfill_mode1_projections(model, kt, ws, s_phys, syn_stride, t_idx, need_pass1_proj, proj_active, pool);
                         handled_fast = true;
                     }
+                }
+                if (small_lch && !handled_fast) {
+                    out_p1.small_lch = true;
+                    out_p1.any_nz = true;
+                    return CHEETAH_SUCCESS;
                 }
                 if (!handled_fast && q1_m1_alive) {
                     if (!q1_m1_cand.valid) {
@@ -16962,6 +17123,8 @@ static CHEETAH_NOINLINE CheetahResult finish_mode1_phase2_from_blob(
         write_report_success(out_report, nullptr, 0u, s);
         return CHEETAH_SUCCESS;
     }
+
+    if (p1.small_lch) return correct_small_lch(kt, ctx);
 
     // --- Mode 1 Fastpath 1: RAID-5 (R == 1) ---
     if (R == 1u) {
@@ -17689,6 +17852,7 @@ CheetahResult execute_plan_correct(const IErasureCodec* codec,
     if (!ctx->ws.part.is_mode1) {
         return execute_plan_correct_mode2(codec, kt, pool, *ctx);
     }
+    ctx->isa = resolved_isa;
     if (const CheetahResult p1_rc = run_mode1_phase1_into_blob(codec, kt, pool, *ctx);
         p1_rc != CHEETAH_SUCCESS) {
         return p1_rc;
