@@ -9,10 +9,10 @@ if(BUILD_SHARED_LIBS AND NOT DEFINED ANDROID_STL AND NOT DEFINED CMAKE_ANDROID_S
 endif()
 
 # Versioning axes:
-#   - Shared-library SONAME / CMake VERSION: 3.1.0 (SOVERSION 3 => libcheetah.so.3, CHEETAH_2.0 + CHEETAH_2.1 ABI)
+#   - Shared-library SONAME / CMake VERSION: 3.2.0 (SOVERSION 3 => libcheetah.so.3, CHEETAH_2.0 + CHEETAH_2.1 ABI)
 #   - ELF symbol-version nodes (cmake/cheetah.map): 30 total exports (27 CHEETAH_2.0 + 3 CHEETAH_2.1)
 project(cheetah
-    VERSION 3.1.0
+    VERSION 3.2.0
     DESCRIPTION "Cheetah-RS: High-Throughput Reed-Solomon Erasure Coding (Direct GFNI + Subfield-Collapsed Tower-LCH)"
     LANGUAGES C CXX
 )
