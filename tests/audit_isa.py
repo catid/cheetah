@@ -3646,7 +3646,7 @@ WASM_FLOAT_MNEM_RE = re.compile(
     r"i32\.reinterpret_f32|i64\.reinterpret_f64|f32\.reinterpret_i32|f64\.reinterpret_i64)"
 )
 WASM_DISASM_INSN_RE = re.compile(
-    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s+([A-Za-z0-9_.]+)"
+    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s+([A-Za-z][A-Za-z0-9_.]*)"
 )
 
 
@@ -3702,9 +3702,13 @@ def _is_wasm_relaxed_simd(raw_hex: str, mnem: str) -> bool:
         return True
     bs = [int(x, 16) for x in raw_hex.split()]
     if bs and bs[0] == 0xFD and len(bs) > 1:
-        subop, _ = _wasm_uleb128(bytes(bs[1:]), 0)
-        if 0x100 <= subop <= 0x11F:
-            return True
+        val = 0
+        shift = 0
+        for b in bs[1:]:
+            val |= (b & 0x7F) << shift
+            if (b & 0x80) == 0:
+                return 0x100 <= val <= 0x11F
+            shift += 7
     return False
 
 
@@ -3828,7 +3832,9 @@ def run_wasm_audit(args: argparse.Namespace, build_dir: Path, source_dir: Path, 
                 simd_cnt += 1
                 if mnem in ("i8x16.swizzle", "i8x16.relaxed_swizzle"):
                     swiz_cnt += 1
-                if _is_wasm_relaxed_simd(raw_hex, mnem):
+                if _is_wasm_relaxed_simd(raw_hex, mnem) and not (
+                    tier == "wasm_simd128" and getattr(args, "allow_wasm_relaxed_simd", False)
+                ):
                     errors.append(f"Unexpected Relaxed-SIMD opcode {mnem!r} ({raw_hex}) in default WASM {tier} object {obj.name}")
                 if tier == "baseline":
                     leak_cnt += 1
@@ -3891,7 +3897,9 @@ def run_wasm_audit(args: argparse.Namespace, build_dir: Path, source_dir: Path, 
                 m_simd += 1
                 if mnem in ("i8x16.swizzle", "i8x16.relaxed_swizzle"):
                     m_swiz += 1
-                if _is_wasm_relaxed_simd(raw_hex, mnem):
+                if _is_wasm_relaxed_simd(raw_hex, mnem) and not (
+                    exp_simd and getattr(args, "allow_wasm_relaxed_simd", False)
+                ):
                     errors.append(f"{wp.name}: unexpected Relaxed-SIMD opcode {mnem!r} ({raw_hex}) in baseline SIMD128 module")
         if exp_simd and (m_simd == 0 or m_swiz == 0):
             errors.append(f"{wp.name}: expected SIMD128+swizzle, got simd={m_simd}, swizzle={m_swiz}")
@@ -4041,6 +4049,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--wasm-simd-module", action="append", default=[], help="Linked Cheetah SIMD128 .wasm module to audit.")
     parser.add_argument("--wasm-scalar-module", action="append", default=[], help="Linked Cheetah Scalar .wasm module to audit.")
+    parser.add_argument(
+        "--allow-wasm-relaxed-simd",
+        action="store_true",
+        help="Permit Relaxed-SIMD opcodes inside wasm_simd128 leaf TU and --wasm-simd-module.",
+    )
     parser.add_argument(
         "--linked-elf",
         action="append",

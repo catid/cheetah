@@ -518,7 +518,7 @@ WASI_SYSROOT=/path/to/wasi-sysroot bash scripts/build_wasm.sh
 node bindings/wasm/test_node.mjs
 ```
 
-The output directory is `build-wasm/dist`. Use `cheetah_simd128.wasm` on a runtime that supports SIMD128 and `cheetah_scalar.wasm` otherwise. Save this example as `recover.mjs` in the repository root.
+The output directory is `build-wasm/dist`. Use `cheetah_simd128.wasm` on a runtime that supports SIMD128 and `cheetah_scalar.wasm` otherwise, or set `WASM_RELAXED_SIMD=ON` when building to emit `cheetah_relaxed_simd128.wasm` and probe tiers automatically with `loadCheetahWasmAuto`. Save this example as `recover.mjs` in the repository root.
 
 ```js
 import { readFile } from "node:fs/promises"

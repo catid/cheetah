@@ -999,3 +999,14 @@ export class CheetahStripeSession {
     this._erasedPtr = 0;
   }
 }
+
+/** readBytes(filename) returns a BufferSource, or null if the variant is absent. */
+export async function loadCheetahWasmAuto(readBytes) {
+  for (const tier of ["relaxed_simd128", "simd128", "scalar"]) {
+    const bytes = await readBytes("cheetah_" + tier + ".wasm");
+    if (bytes != null && WebAssembly.validate(bytes)) {
+      return { tier, codec: await loadCheetahWasm(bytes) };
+    }
+  }
+  throw new WebAssembly.CompileError("No compatible Cheetah module");
+}

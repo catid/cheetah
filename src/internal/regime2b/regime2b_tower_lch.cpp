@@ -150,7 +150,7 @@ CHEETAH_NOINLINE_NOVEC void r2b16_raid5_xor_batch_tail(uint8_t* dst,
         return;
     }
     alignas(64) uint8_t dst_pkt[64]{};
-    alignas(64) uint8_t src_pkts[8][64];
+    alignas(64) uint8_t src_pkts[8][64]{};
     const uint8_t* sp[8];
     for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
     if (!first_batch) std::memcpy(dst_pkt, dst + tail_off, tail);

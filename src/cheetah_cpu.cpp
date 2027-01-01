@@ -395,6 +395,10 @@ uint32_t probe_cached_host_caps() noexcept {
     feat.has_sha3    = (hwcap & HWCAP_SHA3) != 0UL;
     feat.has_sve     = (hwcap & HWCAP_SVE) != 0UL;
     feat.has_sve2    = (hwcap2 & HWCAP2_SVE2) != 0UL;
+#   if defined(CHEETAH_SVE2_EXTRAS)
+    constexpr unsigned long extra = HWCAP2_SVEAES | HWCAP2_SVEPMULL | HWCAP2_SVEBITPERM;
+    feat.has_sve2 = feat.has_sve2 && feat.has_pmull && feat.has_aes && (hwcap2 & extra) == extra;
+#   endif
 #  elif defined(__FreeBSD__) || defined(__OpenBSD__)
     unsigned long hwcap = 0UL;
     unsigned long hwcap2 = 0UL;

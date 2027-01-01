@@ -240,3 +240,8 @@ export declare class CheetahStripeSession {
   ): CheetahScrubResult;
   destroy(): void;
 }
+
+/** Return null from readBytes for a tier that is not installed. */
+export function loadCheetahWasmAuto(
+  readBytes: (filename: string) => ArrayBuffer | Uint8Array | null | PromiseLike<ArrayBuffer | Uint8Array | null>
+): Promise<{ tier: "relaxed_simd128" | "simd128" | "scalar"; codec: CheetahWasmModule }>;

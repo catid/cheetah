@@ -760,6 +760,24 @@ struct Sve2Ops : NeonSve2BaseOps {
                           const uint8_t* other, const uint8_t* coeffs, bool ones, size_t len) noexcept {
         const svbool_t all = svptrue_b8();
         const svuint8_t mask = svdup_n_u8(15);
+#if defined(CHEETAH_SVE2_EXTRAS)
+        // One coefficient pair per output byte. For VL=16 only, the high
+        // table starts at index 16. The general path handles wider vectors.
+        if (svcntb() == 16 && rows == 1 && !ones) {
+            const auto table = sve2_load_lut(all, coeffs[0]);
+            for (size_t i = 0; i < len; i += 16) {
+                const auto pg = svwhilelt_b8(i, len);
+                auto x = svld1_u8(pg, src+i);
+                if (other) x = sveor_u8_x(pg, x, svld1_u8(pg, other+i));
+                const auto lo = svand_n_u8_x(pg, x, 15);
+                const auto hi = svorr_n_u8_x(pg, svlsr_n_u8_x(pg, x, 4), 16);
+                const auto y = sveor3_u8(svld1_u8(pg, dsts[0]+i),
+                    svtbl_u8(svget2_u8(table, 0), lo), svtbl2_u8(table, hi));
+                svst1_u8(pg, dsts[0]+i, y);
+            }
+            return;
+        }
+#endif
         for (uint32_t r = 0; r < rows; r += 4u) {
             const uint32_t n = rows - r;
             const bool first = ones && r == 0;

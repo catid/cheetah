@@ -3850,6 +3850,34 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
         size_t byte_off,
         size_t plane_step,
         bool first_batch) noexcept {
+#if defined(__ARM_FEATURE_SVE2)
+        // Stream a row through six live accumulators. Materializing
+        // all three evaluation planes for eight rows exhausts the
+        // vector register file before the first reduction.
+        const auto red_lo = vld1q_u8(kSplitNibbleTbl.lo[0x1Du]);
+        const auto red_hi = vld1q_u8(kSplitNibbleTbl.hi[0x1Du]);
+        const auto mask0f = vdupq_n_u8(15);
+#pragma GCC unroll 1
+        for (uint32_t r = 0; r < NR; ++r) {
+            auto l0 = vdupq_n_u8(0), h0 = l0, l1 = l0, h1 = l0, l2 = l0, h2 = l0;
+            for (uint32_t j = 0; j < count; ++j) {
+                const auto x = vld1q_u8(srcs[j] + byte_off);
+                const auto y = vld1q_u8(srcs[j] + byte_off + plane_step);
+                const size_t w = size_t(j) * 8u + r;
+                neon_pmull_p8_acc(l0, h0, vreinterpretq_p8_u8(x), neon_ld1r_p8(w3_planes[0]+w));
+                neon_pmull_p8_acc(l1, h1, vreinterpretq_p8_u8(y), neon_ld1r_p8(w3_planes[1]+w));
+                neon_pmull_p8_acc(l2, h2, vreinterpretq_p8_u8(veorq_u8(x,y)), neon_ld1r_p8(w3_planes[2]+w));
+            }
+            const auto p0 = neon_reduce_pmull_p8(l0,h0,red_lo,red_hi,mask0f);
+            const auto p1 = neon_reduce_pmull_p8(l1,h1,red_lo,red_hi,mask0f);
+            const auto p2 = neon_reduce_pmull_p8(l2,h2,red_lo,red_hi,mask0f);
+            auto* dp = dsts[r] + byte_off;
+            const auto lo = first_batch ? veorq_u8(p0,p1) : neon_xor3(p0,p1,vld1q_u8(dp));
+            const auto hi = first_batch ? veorq_u8(p0,p2) : neon_xor3(p0,p2,vld1q_u8(dp+plane_step));
+            vst1q_u8(dp,lo);
+            vst1q_u8(dp+plane_step,hi);
+        }
+#else
         alignas(16) uint8x16_t ev[3][kNeonToom7JB];
         alignas(16) uint8x16_t acc_lo[3][8];
         alignas(16) uint8x16_t acc_hi[3][8];
@@ -3888,6 +3916,7 @@ struct CHEETAH_NEON_OPS_STRUCT_NAME {
             vst1q_u8(dp, lo);
             vst1q_u8(dp + plane_step, hi);
         }
+#endif
     }
 
     template <uint32_t NR>

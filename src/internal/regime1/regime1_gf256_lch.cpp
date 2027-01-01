@@ -210,7 +210,7 @@ CHEETAH_NOINLINE_NOVEC void r1_raid5_xor_batch_tail(uint8_t* dst,
         return;
     }
     alignas(64) uint8_t dst_pkt[64]{};
-    alignas(64) uint8_t src_pkts[8][64];
+    alignas(64) uint8_t src_pkts[8][64]{};
     const uint8_t* sp[8];
     for (uint32_t u = 0u; u < 8u; ++u) sp[u] = src_pkts[u];
     if (!first_batch) {
@@ -5294,7 +5294,7 @@ struct Regime1GF256LCH::Impl {
                                                                     size_t tail_off,
                                                                     size_t tail,
                                                                     bool first_batch) noexcept {
-        if (gn == 0u) return;
+        if (gn == 0u || gn > 8u || tail == 0u || tail > 64u) return;
         if (cnt == 0u) {
             if (first_batch) {
                 for (uint32_t m = 0u; m < gn; ++m) std::memset(dsts[m] + tail_off, 0, tail);
@@ -5302,18 +5302,24 @@ struct Regime1GF256LCH::Impl {
             return;
         }
         alignas(64) uint8_t dst_pkts[8][64]{};
-        alignas(64) uint8_t src_pkts[16][64];
+        alignas(64) uint8_t src_pkts[16][64]{};
         uint8_t* dp[8];
         const uint8_t* sp[16];
+        for (uint32_t u = 0u; u < 16u; ++u) sp[u] = src_pkts[u];
         for (uint32_t m = 0u; m < gn; ++m) {
             dp[m] = dst_pkts[m];
             if (!first_batch) std::memcpy(dst_pkts[m], dsts[m] + tail_off, tail);
         }
-        for (uint32_t u = 0u; u < cnt; ++u) {
-            std::memcpy(src_pkts[u], srcs[u] + tail_off, tail);
-            sp[u] = src_pkts[u];
+        const size_t cstride = (gn == 8u) ? 8u : 4u;
+        for (uint32_t jb = 0u; jb < cnt; jb += 16u) {
+            const uint32_t jcnt = std::min<uint32_t>(16u, cnt - jb);
+            for (uint32_t u = 0u; u < jcnt; ++u) {
+                std::memcpy(src_pkts[u], srcs[jb + u] + tail_off, tail);
+            }
+            dispatch_bary_group_gf8_aligned(
+                dp, gn, sp, coeffs + static_cast<size_t>(jb) * cstride, jcnt, 0u, 64u,
+                first_batch && (jb == 0u), false);
         }
-        dispatch_bary_group_gf8_aligned(dp, gn, sp, coeffs, cnt, 0u, 64u, first_batch, false);
         for (uint32_t m = 0u; m < gn; ++m) {
             std::memcpy(dsts[m] + tail_off, dst_pkts[m], tail);
         }

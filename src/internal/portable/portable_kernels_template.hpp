@@ -3780,6 +3780,11 @@ struct PortableKernelImpl {
         else Ops::scale_buf(dst, src, len, c);
     }
 
+#if defined(__ARM_FEATURE_SVE2)
+    // Keep the single-row fallback independent of the four-row loop.
+    // Otherwise GCC carries an interleaved vector pair across its calls.
+    CHEETAH_NOINLINE
+#endif
     static void sec_scale_gf16(uint8_t* dst, const uint8_t* src, size_t len,
                                uint16_t c, uint8_t alpha,
                                bool planar_altmap, bool xor_acc) noexcept {
@@ -5049,19 +5054,41 @@ struct PortableKernelImpl {
     static void sec_eval_poly_gf8_256(const uint8_t* coeffs,
                                       size_t len,
                                       uint64_t root_bits[4]) noexcept {
-        if constexpr (Ops::kHasSimdEvalPolyGf8) {
-            Ops::eval_poly_gf8_256(coeffs, len, root_bits);
-            return;
-        }
         root_bits[0] = root_bits[1] = root_bits[2] = root_bits[3] = 0u;
-        if (len == 0u) {
+        size_t eff_len = len;
+        while (eff_len > 0u && coeffs[eff_len - 1u] == 0u) --eff_len;
+        if (eff_len == 0u) {
             root_bits[0] = root_bits[1] = root_bits[2] = root_bits[3] = ~uint64_t{0u};
             return;
         }
+        if (eff_len == 1u) {
+            return;
+        }
+        if (eff_len == 2u) {
+            const uint8_t r = pk_gf256_mul(coeffs[0], pk_gf256_inv(coeffs[1]));
+            root_bits[r >> 6u] = (uint64_t{1u} << (r & 63u));
+            return;
+        }
+#if !defined(CHEETAH_PK_IMPL_SCALAR)
+        if (eff_len <= 33u) {
+            uint8_t roots[256];
+            const uint32_t cnt = philch16_eval_all256_fed8(
+                coeffs, static_cast<uint32_t>(eff_len - 1u), roots);
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint8_t r = roots[i];
+                root_bits[r >> 6u] |= (uint64_t{1u} << (r & 63u));
+            }
+            return;
+        }
+#endif
+        if constexpr (Ops::kHasSimdEvalPolyGf8) {
+            Ops::eval_poly_gf8_256(coeffs, eff_len, root_bits);
+            return;
+        }
         for (uint32_t x = 0u; x < 256u; ++x) {
-            uint8_t acc = coeffs[len - 1u];
+            uint8_t acc = coeffs[eff_len - 1u];
             const uint8_t xb = static_cast<uint8_t>(x);
-            for (size_t j = len - 1u; j-- > 0u;) {
+            for (size_t j = eff_len - 1u; j-- > 0u;) {
                 acc = static_cast<uint8_t>(pk_gf256_mul(acc, xb) ^ coeffs[j]);
             }
             if (acc == 0u) root_bits[x >> 6u] |= (uint64_t{1u} << (x & 63u));
