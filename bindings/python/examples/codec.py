@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified 5-stage end-to-end Cheetah-RS 3.0.0 (CHEETAH_2.0) Python codec demo.
+"""Unified 5-stage end-to-end Cheetah-RS Python codec demo.
 
 Run from `bindings/python/` (with `cheetah_rs` installed):
     python3 examples/codec.py
@@ -184,7 +184,7 @@ def stage5_philch32_extreme_scale() -> None:
 
 def main() -> int:
     print(
-        f"Cheetah-RS Python v{cheetah.__version__} (CHEETAH_2.0, ISA: {cheetah.detected_isa().name})"
+        f"Cheetah-RS Python v{cheetah.__version__} (ISA: {cheetah.detected_isa().name})"
     )
     stage1_solana_agave()
     stage2_unsorted_duplicate_update_parity()

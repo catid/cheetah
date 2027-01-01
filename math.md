@@ -134,3 +134,7 @@ With two parity shards, that buys either two erasures or one unknown error. Outs
 ---
 
 [All chapters and notation](math_details.md) · [44 Lean theorems](docs/math/08-references.md#which-results-have-lean-proofs) · [Scalar guide](codec_details.md) · [SIMD guide](simd_details.md) · [Using Cheetah](docs/USAGE.md)
+
+## Papers and supporting material
+
+See the [technical paper](docs/papers/01_block_tower_storage_fec.pdf) ([source](docs/papers/01_block_tower_storage_fec.tex), [TDCommons](https://www.tdcommons.org/dpubs_series/14269), [Zenodo](https://doi.org/10.5281/zenodo.25497474)), and [December 2026 addendum](https://doi.org/10.5281/zenodo.25765389) ([TDCommons #14576](https://www.tdcommons.org/dpubs_series/14576)).

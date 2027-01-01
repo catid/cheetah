@@ -310,7 +310,7 @@ func stage3PhiLCH16AndPhiLCH32() error {
 }
 
 func Run() error {
-	fmt.Printf("Cheetah-RS Go v3.0.0 (CHEETAH_2.0) demo (detected ISA: %s)\n", cheetah.DetectedISA())
+	fmt.Printf("Cheetah-RS Go demo (detected ISA: %s)\n", cheetah.DetectedISA())
 	if err := stage1SolanaAgave(); err != nil {
 		return err
 	}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-healing file protection CLI & demo built on Cheetah-RS 3.0.0 (CHEETAH_2.0).
+"""Self-healing file protection CLI & demo built on Cheetah-RS.
 
 Usage:
     python3 examples/file_protect.py demo

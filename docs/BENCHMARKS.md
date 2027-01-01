@@ -26,7 +26,7 @@ Rotating through a large set of buffers brought the rates down to **24.55 and 42
 <details>
 <summary>How were the measurements collected?</summary>
 
-The host was an AMD Ryzen Threadripper 9980X with 64 physical Zen 5 cores, 128 hardware threads and eight chiplets with 32 MiB of L3 each. The build used GCC 13.3 with `-O3`. Single-thread runs pinned to an isolated physical core (CPU 3 or CPU 62, with its SMT sibling idle) and eight-thread runs placed on one chiplet (CPUs 56–63). Wider runs spread across chiplets.
+The host was an AMD Ryzen Threadripper 9980X with 64 physical Zen 5 cores, 128 hardware threads and eight chiplets with 32 MiB of L3 each. The build used GCC 13.3 with `-O3`. Placement varied by run. For example, the [focused measurements](benchmark_tables.md#folding-blocks-during-encoding) used CPU 8 for one thread and CPUs 8–15 on one chiplet for eight threads.
 
 The comparison harness used 64-byte-aligned buffers, warmup and median times from `CLOCK_MONOTONIC_RAW`. It took 3–9 samples, with at least 15 for short unbatched calls. All 1,206 rows in the [Leopard dataset](../results/vs_actual_leopard.csv) have `verified_all_5_patterns = 1`. The 282 Cheetah rows and the reference rows are separate runs.
 
@@ -82,7 +82,9 @@ For the Solana Agave lengths below, `32+32` accepts each payload directly. The o
 
 The [length tables](benchmark_tables.md#what-if-a-packet-ends-between-cache-lines) also cover `DIRECT` and `PHILCH16`. The tower engines require whole field elements. A length of 1,228 B is even and divisible by four.
 
-![Parity updates and the cost of unpadded and rounded shard lengths](charts/cheetah_v11_update_odd_s.png)
+The chart derives the full encode rate from each XOR delta measurement and its paired speedup. For the 923 B case that gives 24.36 GB/s. The separate length test measured 24.27 GB/s.
+
+![Parity updates and the cost of unpadded and rounded shard lengths](charts/cheetah_parity_updates.png)
 
 ## How far does the code scale?
 
@@ -128,9 +130,9 @@ A check reports whether all parity agrees. If a check fails and the bad indices 
 
 All rows above use 64 threads and AVX-512+GFNI. The last row also measured **72.87 GB/s** correcting 16 unknown errors. With 64 B shards, the clean check took **59.44×** the encode time. Measure the operation your application actually calls.
 
-On a `4,032+64` `PHILCH16` stripe with 4 KiB shards, locating and repairing 32 unknown errors (`2e = R`) ran at **23.15 and 21.52 GB/s** on one thread (`1.18×` encode time) and **127.68 and 100.69 GB/s** on eight threads. With 64 B shards on one thread, locating 32 unknown errors took **17.6 µs** on `960+64` and **37.0 µs** on `4,032+64`.
+On a `4,032+64` `PHILCH16` stripe with 4 KiB shards, locating and repairing 32 unknown errors (`2e = R`) ran at **23.15 and 21.52 GB/s** on [one thread](../results/shard_ec_benchmarks.csv). Location took 1.10× the encode time and correction took 1.18×. On [eight threads](benchmark_tables.md#unknown-corruptions) the rates were **127.68 and 100.69 GB/s**, respectively. With 64 B shards on one thread, locating 32 unknown errors took **17.6 µs** on `960+64` and **37.0 µs** on `4,032+64`.
 
-These are whole-shard [error correction results](../results/shard_ec_benchmarks.csv). The [sub-block scrubber](USAGE.md#how-do-i-scrub-part-of-a-shard) has its own workspace and optional witness tags.
+These results cover whole-shard correction. The [sub-block scrubber](USAGE.md#how-do-i-scrub-part-of-a-shard) has its own workspace and optional witness tags.
 
 ![Clean verification and correction compared with encoding and repair](charts/cheetah_shard_ec.png)
 

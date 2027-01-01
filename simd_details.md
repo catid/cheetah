@@ -10,7 +10,8 @@ The plan chooses a wire format and a CPU backend separately. A receiver can reco
 | --- | --- |
 | Field arithmetic | Byte shuffles or GFNI implement multiplication by a constant over the `0x11D` field. The larger fields combine products of smaller elements. |
 | Transforms | Each vector operates on adjacent byte positions. The tower kernels can use smaller fields for stages whose coefficients lie in a subfield. |
-| Short shards | The [direct-moment solver](docs/math/07-shard-ec-solvers-and-repair.md) works on GF(2⁸) syndromes. Discovering a bad position in one byte column lets the solver eliminate it across the shard. |
+| Short shards | The [direct-moment solver](docs/math/07-shard-ec-solvers-and-repair.md) uses GF(2⁸) syndromes for eligible `GF256_LCH` shards up to 4 KiB. Discovering a bad position in one byte column lets the solver eliminate it across the shard. |
+| Root search | For standard Cantor `PHILCH16`, the [subfield projection](docs/math/07b-shard-ec-solvers-and-roots-proofs.md) can use [Fedorenko orbit tables](src/internal/portable/philch16_fed8_tables.hpp) over GF(2⁸) with nibble multiplies for singleton powers. For stripes above 256 shards, this path considers locator degrees 5–32 and parent transform domains of 512, 1,024, 2,048 or 4,096 points. |
 | Scrubbing | The [VAES kernel](src/internal/scrub/scrub_kernels_vaes.cpp) processes four 16-byte lanes in parallel and applies two AES rounds per 64-byte chunk. |
 
 ## 1. Which bytes go in a vector?
@@ -289,7 +290,7 @@ The [SVE2 matrix kernel](src/internal/portable/kernels_sve2.cpp) can accumulate 
 
 NEON with SHA3 requires the SHA3 extension. The [portable factory](src/internal/portable/portable_codecs.cpp) can select optional polynomial multiply routines under `NEON` when the build and CPU support them.
 
-For [WebAssembly](docs/USAGE.md#webassembly-from-node), select a module the runtime can load. A runtime without SIMD128 needs `cheetah_scalar.wasm`. It can reject a SIMD module during validation, before any C++ dispatcher runs.
+For [WebAssembly](docs/USAGE.md#webassembly-from-node), select a module the runtime can load. Relaxed SIMD is opt-in (`CHEETAH_WASM_RELAXED_SIMD=OFF` by default). A runtime without SIMD128 needs `cheetah_scalar.wasm`. It can reject a SIMD module during validation, before any C++ dispatcher runs.
 
 </details>
 

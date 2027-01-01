@@ -1,4 +1,4 @@
-//! End-to-end CHEETAH_2.0 Rust demonstration across Solana Agave 923 B shreds,
+//! End-to-end Cheetah-RS Rust demonstration across Solana Agave 923 B shreds,
 //! unsorted + duplicate-index incremental O(R*S) parity updates, Shard-EC locate/correct,
 //! GF(2^16) PhiLCH16, and GF(2^32) PhiLCH32 (N > 65,536).
 
@@ -19,7 +19,7 @@ fn fill_pattern(buf: &mut [u8], idx: usize, salt: u64) {
 
 fn main() {
     println!(
-        "Cheetah-RS Rust v3.0.0 (CHEETAH_2.0) demo (detected ISA: {})",
+        "Cheetah-RS Rust demo (detected ISA: {})",
         detected_isa()
     );
 

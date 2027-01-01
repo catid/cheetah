@@ -19,7 +19,7 @@ A/B pairs for high-magnification social sharing):
  10. docs/charts/cheetah_architecture.png
  11. docs/charts/cheetah_shard_ec.png
  12. docs/charts/cheetah_10plus6_vs_isal.png
- 13. docs/charts/cheetah_v11_update_odd_s.png
+ 13. docs/charts/cheetah_parity_updates.png
 Plus an auto-generated Markdown tables snippet:
   - docs/benchmark_tables.md
 
@@ -1054,7 +1054,7 @@ def plot_headline_large_mt_a_enc_dec(rows: List[Dict[str, Any]], out_path: Path)
             ch_l3_peak = max((r[metric] for r in sub if r["codec_id"] == "cheetah_auto" and r["N"] <= 4096), default=0.0)
             l3_lo, l3_hi = _ratio_band(512, 4096, "leopard2_gfni")
             dr_lo, dr_hi = _ratio_band(16384, 65536, "leopard2_gfni")
-            l3_txt = f"L3 Cache Resident\nUp to {ch_l3_peak:.2f} GB/s" if ch_l3_peak > 0 else "L3 Cache Resident"
+            l3_txt = f"32–256 MiB Stripes\nUp to {ch_l3_peak:.2f} GB/s" if ch_l3_peak > 0 else "32–256 MiB Stripes"
             if l3_hi > 0:
                 l3_txt += f" ({l3_lo:.1f}×–{l3_hi:.1f}× vs Leo2-GFNI)"
             dr_txt = (
@@ -1070,8 +1070,8 @@ def plot_headline_large_mt_a_enc_dec(rows: List[Dict[str, Any]], out_path: Path)
             dr_lo, dr_hi = _ratio_band(16384, 65536, "leopard2_gfni")
             _, dr_l1_hi = _ratio_band(16384, 65536, "leopard_v1")
             l3_txt = (
-                f"L3 Cache Resident\n{l3_lo:.1f}×–{l3_hi:.1f}× vs Leo2-GFNI"
-                if l3_hi > 0 else "L3 Cache Resident"
+                f"32–256 MiB Stripes\n{l3_lo:.1f}×–{l3_hi:.1f}× vs Leo2-GFNI"
+                if l3_hi > 0 else "32–256 MiB Stripes"
             )
             dr_txt = (
                 f"1–4 GiB True DRAM\n{dr_lo:.1f}×–{dr_hi:.1f}× vs Leo2-GFNI"
@@ -1177,11 +1177,11 @@ def plot_headline_large_mt_b_random_dec(rows: List[Dict[str, Any]], out_path: Pa
     has_multi_gb = any(n >= 16384 for n in rand_ns)
     dram_desc = "Multi-GB DRAM" if has_multi_gb else "DRAM"
     if has_l3 and has_dram:
-        scope_line = f"Across L3-Resident & {dram_desc} Stripes"
+        scope_line = f"Across L3-sized & {dram_desc} Stripes"
     elif has_dram:
         scope_line = f"Across {dram_desc} Stripes"
     elif has_l3:
-        scope_line = "Across L3-Resident Stripes"
+        scope_line = "Across L3-sized Stripes"
     else:
         scope_line = "Seeded Uniform Random Erasure Decode"
     if rand_rats and min(rand_rats) > 1.0:
@@ -2212,8 +2212,8 @@ def generate_markdown_tables(
         lines.append("")
         if suite_name == "object_storage":
             lines.append(
-                "> Note: `MT` rows in this cold-storage table cap at `64T` per codec; across `results/vs_actual_leopard.csv`, "
-                "auto-tuned `MT` rows span `1T` (tiny L1/L2 stripes avoiding thread-pool overhead) up to `64T` (storage/scaling/archival) and `128T` (`200+50 1.4 KiB`)."
+                "> Cold storage runs use up to 64 threads per codec. "
+                "Check the `num_threads` column in `results/vs_actual_leopard.csv` for each run."
             )
             lines.append("")
         hdr = ["Workload", f"Cheetah AUTO ({ch_isa_hdr})", "Leopard 1 (AVX2)", "Leopard 2 (AVX2)", "Leopard 2 (256b GFNI)", "Leopard 2 (AVX-512VL)"]
@@ -2455,7 +2455,7 @@ def generate_markdown_tables(
             "Throughput values report original-payload goodput (`K·S / t_median`, SI decimal GB/s). "
             "Parenthesized ratios in **Verify (Clean)** and **Correct (`0e`)** report **operation latency divided by encode latency** (`t_op / t_enc`; `< 1.00×` is faster than encode, `> 1.00×` is slower). "
             f"Active {len(active_sec_rows)}-row dataset in [results/shard_ec_benchmarks.csv](../results/shard_ec_benchmarks.csv) "
-            "(note: `TOWER_LCH_GF65536` in historical CSV rows corresponds to `CHEETAH_ENGINE_PHILCH16` at `N <= 65,536` and `CHEETAH_ENGINE_PHILCH32` at `N > 65,536` in the `CHEETAH_2.0` ABI)."
+            "(for AUTO rows, `TOWER_LCH_GF65536` denotes `CHEETAH_ENGINE_PHILCH16` at `N <= 65,536` and `CHEETAH_ENGINE_PHILCH32` at `N > 65,536` in the `CHEETAH_2.0` ABI)."
         )
         lines.append("")
         lines.append("![Cheetah Shard-EC Performance](charts/cheetah_shard_ec.png)")
@@ -2688,7 +2688,7 @@ def generate_markdown_tables(
         lines.append(
             f"> Measured on the idle Threadripper 9980X (`GCC 13.3 -O3 -DNDEBUG`, `1T = CPU 8`, `8T = CCD1 CPUs 8..15`; "
             f"`{len(nw_verified)}/{len(next_wave_rows)}` rows `verified == 1`). "
-            "Full raw datasets archived in [results/](../results/)."
+            "See the [raw measurements](../results/)."
         )
         lines.append("")
 
@@ -3013,15 +3013,15 @@ def plot_10plus6_vs_isal(shootout_csv: Path, out_path: Path) -> None:
 
 
 # =============================================================================
-# Chart 13: Incremental Parity Updates & Arbitrary Shard Sizes (`cheetah_v11_update_odd_s.png`)
+# Chart 13: Incremental Parity Updates & Arbitrary Shard Sizes (`cheetah_parity_updates.png`)
 # =============================================================================
 
-def plot_v11_update_odd_s(v11_csv: Path, out_path: Path) -> None:
+def plot_parity_updates(v11_csv: Path, out_path: Path) -> None:
     setup_rcparams()
     with v11_csv.open("r", newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     if not rows:
-        raise ValueError(f"Empty v11 CSV: {v11_csv}")
+        raise ValueError(f"Empty parity update CSV: {v11_csv}")
 
     fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(16.0, 6.4), dpi=180)
     fig.patch.set_facecolor("#FFFFFF")
@@ -3033,7 +3033,7 @@ def plot_v11_update_odd_s(v11_csv: Path, out_path: Path) -> None:
         y=0.962,
     )
 
-    # Panel A: Incremental Parity Updates vs Full Encode (0 B Workspace)
+    # Panel A: Parity Updates (0 B Scratch) vs Full Encode
     upd_shapes = [
         ("16+4_64KB", "16+4\n64 KiB (1T)"),
         ("10+6_1MB_8T", "10+6\n1 MiB (8T)"),
@@ -3042,17 +3042,11 @@ def plot_v11_update_odd_s(v11_csv: Path, out_path: Path) -> None:
         ("1000+64_4KB", "1000+64\n4 KiB (1T)"),
     ]
     upd_rows = [r for r in rows if r.get("suite") == "update_parity"]
-    enc_lookup = {
-        r["shape"]: float(r["throughput_gbs"])
-        for r in rows
-        if r.get("op") == "encode"
-    }
-
     def get_upd(shp: str, op_name: str, u_str: str) -> Tuple[float, float]:
         for r in upd_rows:
             if r.get("shape") == shp and r.get("op") == op_name and r.get("U") == u_str:
                 return float(r["throughput_gbs"]), float(r["speedup_vs_encode"])
-        return 0.0, 1.0
+        raise ValueError(f"Missing parity update row: {shp}, {op_name}, U={u_str}")
 
     xa = np.arange(len(upd_shapes))
     wa = 0.155
@@ -3062,13 +3056,14 @@ def plot_v11_update_odd_s(v11_csv: Path, out_path: Path) -> None:
         u1_tp, _ = get_upd(shp, "update_parity", "1")
         u2_tp, _ = get_upd(shp, "update_parity_batch", "2")
         u4_tp, _ = get_upd(shp, "update_parity_batch", "4")
-        b_tp = enc_lookup.get(shp, (d_tp / d_sp) if d_sp > 0.0 else 0.0)
+        # The length sweep times a separate encode even when the shape matches.
+        b_tp = d_tp / d_sp
         base_vals.append(b_tp)
         u4_vals.append(u4_tp)
         u2_vals.append(u2_tp)
         u1_vals.append(u1_tp)
         ud_vals.append(d_tp)
-        ud_sp.append((d_tp / b_tp) if b_tp > 0.0 else d_sp)
+        ud_sp.append(d_sp)
 
     ax_a.bar(xa - 2.0 * wa, base_vals, width=wa, color="#7F8C9A", edgecolor="#475569", linewidth=0.55, label="Full Re-Encode (baseline)", zorder=3)
     ax_a.bar(xa - 1.0 * wa, u4_vals, width=wa, color="#2997E8", edgecolor="#475569", linewidth=0.55, label="4 changes", zorder=3)
@@ -3080,7 +3075,7 @@ def plot_v11_update_odd_s(v11_csv: Path, out_path: Path) -> None:
     ax_a.set_ylim(10.0, 12500.0)
     ax_a.set_yticks([10, 30, 100, 300, 1000, 3000])
     ax_a.get_yaxis().set_major_formatter(FuncFormatter(lambda v, _: f"{int(v):,d}"))
-    ax_a.set_title("A. Incremental Parity Updates vs Full Encode (0 B Workspace)", fontsize=11.8, fontweight="bold", color="#0F172A", pad=9)
+    ax_a.set_title("A. Parity Updates (0 B Scratch) vs Full Encode", fontsize=11.8, fontweight="bold", color="#0F172A", pad=9)
     ax_a.set_ylabel("Effective Stripe Goodput (GB/s, log scale)", fontsize=10.5, fontweight="bold", color="#1E293B")
     ax_a.set_xticks(xa)
     ax_a.set_xticklabels([lbl for _, lbl in upd_shapes], fontsize=9.5, color="#1E293B")
@@ -3103,14 +3098,14 @@ def plot_v11_update_odd_s(v11_csv: Path, out_path: Path) -> None:
                 color="#991B1B",
             )
 
-    # Panel B: Zero-Padding Arbitrary Sizes (32+32 Solana Agave, 1T GF256_LCH)
+    # Panel B: Exact vs Rounded Lengths (32+32 Agave, 1T GF256_LCH)
     agave_specs = [
         ("32+32_923B", "923 B\n(odd)", True),
-        ("32+32_960B", "960 B\n(pad64)", False),
+        ("32+32_960B", "960 B\n(rounded)", False),
         ("32+32_987B", "987 B\n(odd)", True),
-        ("32+32_1024B", "1,024 B\n(pad64)", False),
+        ("32+32_1024B", "1,024 B\n(rounded)", False),
         ("32+32_1228B", "1,228 B\n(unpadded)", True),
-        ("32+32_1280B", "1,280 B\n(pad64)", False),
+        ("32+32_1280B", "1,280 B\n(rounded)", False),
     ]
     agave_lut = {
         (r["shape"], r["op"]): float(r["throughput_gbs"])
@@ -3119,10 +3114,10 @@ def plot_v11_update_odd_s(v11_csv: Path, out_path: Path) -> None:
     }
     xb = np.arange(len(agave_specs))
     wb = 0.19
-    enc_b = [agave_lut.get((shp, "encode"), 0.0) for shp, _, _ in agave_specs]
-    dec_b = [agave_lut.get((shp, "decode_burst"), 0.0) for shp, _, _ in agave_specs]
-    ver_b = [agave_lut.get((shp, "verify_clean"), 0.0) for shp, _, _ in agave_specs]
-    cor_b = [agave_lut.get((shp, "correct_1e"), 0.0) for shp, _, _ in agave_specs]
+    enc_b = [agave_lut[(shp, "encode")] for shp, _, _ in agave_specs]
+    dec_b = [agave_lut[(shp, "decode_burst")] for shp, _, _ in agave_specs]
+    ver_b = [agave_lut[(shp, "verify_clean")] for shp, _, _ in agave_specs]
+    cor_b = [agave_lut[(shp, "correct_1e")] for shp, _, _ in agave_specs]
 
     for xi, (_, _, shaded) in enumerate(agave_specs):
         if shaded:
@@ -3136,7 +3131,7 @@ def plot_v11_update_odd_s(v11_csv: Path, out_path: Path) -> None:
     ymax_b = max([1.0, *enc_b, *dec_b, *ver_b, *cor_b])
     ax_b.set_ylim(0.0, ymax_b * 1.24)
     ax_b.set_xlim(-0.55, len(agave_specs) - 0.45)
-    ax_b.set_title("B. Zero-Padding Arbitrary Sizes (32+32 Solana Agave, 1T GF256_LCH)", fontsize=11.8, fontweight="bold", color="#0F172A", pad=9)
+    ax_b.set_title("B. Exact vs Rounded Lengths (32+32 Agave, 1T GF256_LCH)", fontsize=11.8, fontweight="bold", color="#0F172A", pad=9)
     ax_b.set_ylabel("Goodput (GB/s)", fontsize=10.5, fontweight="bold", color="#1E293B")
     ax_b.set_xticks(xb)
     ax_b.set_xticklabels([lbl for _, lbl, _ in agave_specs], fontsize=9.3, color="#1E293B")
@@ -3148,13 +3143,13 @@ def plot_v11_update_odd_s(v11_csv: Path, out_path: Path) -> None:
         if ev > 0.0:
             ax_b.text(xi - 1.5 * wb, ev + ymax_b * 0.018, f"{ev:.1f}", ha="center", va="bottom", fontsize=8.3, fontweight="bold", color="#991B1B")
         if cv > 0.0:
-            ax_b.text(xi + 1.5 * wb, cv + ymax_b * 0.018, f"{cv:.1f}", ha="center", va="bottom", fontsize=8.3, fontweight="bold", color="#92400E")
+            ax_b.text(xi + 1.75 * wb, cv + ymax_b * 0.018, f"{cv:.1f}", ha="center", va="bottom", fontsize=8.3, fontweight="bold", color="#92400E")
 
     fig.text(
         0.5,
         0.022,
-        "Panel A: Effective stripe goodput (K*S/t) for 1..4 shard updates vs full encode (0 B caller workspace; annotations show delta speedup & GB/s).\n"
-        "Panel B: Native 1-byte granularity on Solana Agave 32+32 odd/unpadded shard sizes (shaded) vs 64B-padded baselines — 0 wire padding bytes. Source: parity update and shard length measurements.",
+        "Panel A: Stripe goodput (K × S / time). Full encode is inferred from the measured XOR delta rate and its paired speedup.\n"
+        "Panel B: Shaded groups use exact payload lengths. The adjacent groups use lengths rounded up to a multiple of 64 bytes.",
         ha="center",
         va="bottom",
         fontsize=8.6,
@@ -3414,7 +3409,7 @@ def run_self_test() -> None:
             for shp, sb, su in (("32+32_923B", 923, "agave_odd_s"), ("32+32_960B", 960, "agave_padded64"), ("32+32_987B", 987, "agave_odd_s"), ("32+32_1024B", 1024, "agave_padded64"), ("32+32_1228B", 1228, "agave_odd_s"), ("32+32_1280B", 1280, "agave_padded64")):
                 for op, tp in (("encode", 25.0), ("decode_burst", 22.0), ("verify_clean", 21.0), ("correct_1e", 9.0)):
                     w.writerow({"suite": su, "shape": shp, "K": 32, "R": 32, "shard_bytes": sb, "engine": "GF256_LCH", "isa": "AVX512_GFNI", "threads": 1, "op": op, "U": 0, "throughput_gbs": tp, "speedup_vs_encode": 1.0})
-        plot_v11_update_odd_s(v11_mock, tdir / "v11_cap.png")
+        plot_parity_updates(v11_mock, tdir / "v11_cap.png")
 
         generate_markdown_tables(loaded, tdir / "tables.md", full_rows=fr_rows, nogfni_rows=ng_rows, shard_ec_rows=sec_rows)
         for fn in (
@@ -3572,8 +3567,8 @@ def main() -> int:
         print(f"Wrote {args.out_charts / 'cheetah_10plus6_vs_isal.png'}")
         chart_cnt += 1
     if v11_p.exists():
-        plot_v11_update_odd_s(v11_p, args.out_charts / "cheetah_v11_update_odd_s.png")
-        print(f"Wrote {args.out_charts / 'cheetah_v11_update_odd_s.png'}")
+        plot_parity_updates(v11_p, args.out_charts / "cheetah_parity_updates.png")
+        print(f"Wrote {args.out_charts / 'cheetah_parity_updates.png'}")
         chart_cnt += 1
     plot_cheetah_architecture(args.out_charts / "cheetah_architecture.png")
     print(f"Wrote {args.out_charts / 'cheetah_architecture.png'}")
