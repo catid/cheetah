@@ -40,18 +40,15 @@ import argparse
 import csv
 import json
 import math
-import os
 import re
 import sys
 import tempfile
-from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import matplotlib.patches as patches
 from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
 from matplotlib.ticker import FuncFormatter
 import numpy as np

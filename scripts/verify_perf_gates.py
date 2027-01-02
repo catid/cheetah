@@ -51,7 +51,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 FROZEN_MAX_NOISE_PCT = 5.0
 FROZEN_LOSS_CLIFF_MIN_RATIO = 0.70
